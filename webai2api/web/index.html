@@ -31,15 +31,11 @@
 <div id="loginView" class="login-wrap">
   <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <h1>webai2api</h1>
-  <p>网页版 AI · 一键变 API</p>
   <div class="card hyalite" style="padding:22px">
-    <label class="fld" style="text-align:left"><span>管理员密码</span>
-      <input type="password" id="loginPw" placeholder="默认 admin" onkeydown="if(event.key==='Enter')doLogin()">
-    </label>
-    <label class="chk" style="text-align:left;margin:4px 0 12px"><input type="checkbox" id="loginNoPw"> 免密登录（勾选后本次及以后都不用输密码）</label>
+    <input type="password" id="loginPw" placeholder="密码" onkeydown="if(event.key==='Enter')doLogin()">
+    <label class="chk" style="text-align:left;margin:12px 0"><input type="checkbox" id="loginNoPw"> 免密登录</label>
     <button class="btn block" id="loginBtn" onclick="doLogin()">登录</button>
   </div>
-  <p class="hint" style="margin-top:16px">首次使用默认密码 admin，登录后请尽快修改</p>
 </div>
 
 <div id="mainView" style="display:none">
@@ -130,11 +126,9 @@
             <div class="num" id="ovTotal">0</div>
             <div class="foot" id="ovTokFoot">输入 – · 输出 –</div></div>
           <div class="stat"><div class="lbl">近 24h Token</div>
-            <div class="num" id="ov24">0</div>
-            <div class="foot">不受时间筛选影响</div></div>
+            <div class="num" id="ov24">0</div></div>
           <div class="stat"><div class="lbl">可用账号</div>
-            <div class="num" id="ovAcc">0</div>
-            <div class="foot">已启用</div></div>
+            <div class="num" id="ovAcc">0</div></div>
         </div>
       </div>
       <div class="card">
@@ -186,10 +180,7 @@
 
     <div id="tab-accounts" class="tabpane">
       <div class="card">
-        <div class="card-head"><h2>账号</h2><span class="hint-dot" tabindex="0" aria-label="账号说明"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.6" r="0.6" fill="currentColor" stroke="none"/></svg></span>
-          <div class="hint-pop">每个账号独立存储、互不干扰，也不影响你自己浏览器里的登录状态。<br>
-          <b>用法：</b>点右上角「添加账号」只填<b>名称</b> → 保存 → 回列表点该账号的<b>「浏览器登录」</b>，在弹出的内置浏览器里登录 DeepSeek 即可，凭证会<b>自动抓取</b>。<br>
-          「清浏览器痕迹」：删除本机残留的一次性登录目录与旧版默认浏览器存储（不影响账号凭证与千问中继登录态）。</div>
+        <div class="card-head"><h2>账号</h2>
           <div class="sp"></div>
           <button class="btn sm gray" onclick="cleanupBrowserResidue(this)">清浏览器痕迹</button>
           <button class="btn sm" id="checkAllBtn" onclick="checkAllAcc()">检查全部凭证</button>
@@ -204,7 +195,6 @@
         <div class="card-head"><h2>风险指标</h2><div class="sp"></div>
           <button class="btn gray sm" onclick="loadRisk()">刷新</button>
         </div>
-        <p class="card-sub">会话创建量、缓存命中率、限流次数为<b>当日累计，跨重启保留，每日 0 点归零</b>。<b>命中率持续为 0 说明会话复用失效</b>，是最需要关注的信号。</p>
         <div class="tbl-scroll">
           <table id="riskTable"><thead><tr>
             <th>账号</th><th>日用量</th><th>会话创建</th><th>缓存命中率</th><th>活跃会话</th><th>上游请求</th><th>限流</th><th>出口</th>
@@ -219,7 +209,6 @@
           <button class="btn gray sm" onclick="discoverModels()">↻ 刷新模型</button>
           <button class="btn sm" onclick="saveModelsConfig()">保存</button>
         </div>
-        <p class="card-sub">这里改模型<b>不用改代码、不用重新打包、不用重启</b>，保存后即时生效。上游出了新模型，可点「刷新模型」从用量/账号记录里自动补齐，或直接手动加。</p>
         <div id="modelCfgBox" class="model-cfg-grid"><div class="muted">加载中…</div></div>
       </div>
     </div>
@@ -227,9 +216,9 @@
     <div id="tab-keys" class="tabpane">
       <div class="card">
         <div class="card-head"><h2>API Key</h2><div class="sp"></div>
+          <code class="endpoint" id="baseHint">/v1</code>
           <button class="btn sm" onclick="openKeyModal()"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>生成 Key</button>
         </div>
-        <p class="card-sub">生成 Key 后填进你的客户端（opencode / Claude Code / ZCode 等）即可使用。接口地址：<b id="baseHint">/v1</b></p>
         <div class="tbl-scroll tall">
           <table id="keyTable"><thead><tr><th>名称</th><th>创建时间</th><th>状态</th><th>最近使用</th><th style="text-align:right">操作</th></tr></thead><tbody></tbody></table>
         </div>
@@ -239,11 +228,10 @@
     <div id="tab-connect" class="tabpane">
       <div class="card">
         <div class="card-head"><h2>OpenAI 兼容</h2><div class="sp"></div>
-          <span class="muted" style="font-size:12.5px">接口地址 <b id="baseHint2">/v1</b> · 可用模型 <b id="modelHint">—</b></span>
+          <span class="muted" style="font-size:12.5px"><code class="endpoint" id="baseHint2">/v1</code> · <b id="modelHint">—</b> 个模型</span>
         </div>
         <div class="set-group">
-          <div class="set-group-title">opencode <span class="tag off" id="ocStatusTag" style="display:none;margin-left:6px"></span></div>
-          <p class="hint" style="margin-bottom:8px">opencode 不会自动识别模型能力（上下文 / 推理 / 图片），直接复制下面这段完整配置（已带好能力值），粘进 <code>~/.config/opencode/opencode.jsonc</code> 的 providers 里：</p>
+          <div class="set-group-title">opencode <code class="path">~/.config/opencode/opencode.jsonc</code><span class="tag off" id="ocStatusTag" style="display:none;margin-left:6px"></span></div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">API Key
             <div class="sel sel-sm" id="sel-ocKeySel" style="min-width:220px">
               <select id="ocKeySel" class="sel-native" onchange="onOcKeyChange()"></select>
@@ -261,7 +249,6 @@
         </div>
         <div class="set-group" style="margin-top:18px">
           <div class="set-group-title">WorkBuddy</div>
-          <p class="muted" style="margin:-2px 0 12px">WorkBuddy 仅支持 OpenAI 兼容协议，且每个提供商填一个模型——在「添加模型 → 自定义」里按下表逐条填写，<b>高级配置勾上「工具调用」</b>，输入/输出留默认：</p>
           <div class="guide">
             <div class="guide-row"><span>接口地址</span><code id="wbBase">/v1/chat/completions</code><button class="btn gray sm" onclick="copyText(document.getElementById('wbBase').textContent)">复制</button></div>
             <div class="guide-row"><span>API Key</span><code id="wbKeyHint">在上方列表中选择或生成</code><button class="btn gray sm" onclick="copyText(window.__wbKey||'')">复制</button></div>
@@ -271,7 +258,6 @@
         </div>
         <div class="set-group" style="margin-top:18px">
           <div class="set-group-title">通用 OpenAI 兼容客户端</div>
-          <p class="muted" style="margin:-2px 0 12px">在任意支持「自定义提供商 / OpenAI 兼容」的客户端里新建提供商，按下表填写：</p>
           <div class="guide">
             <div class="guide-row"><span>提供商 ID</span><code>webai2api</code><button class="btn gray sm" onclick="copyText('webai2api')">复制</button></div>
             <div class="guide-row"><span>显示名称</span><code>webai2api</code><button class="btn gray sm" onclick="copyText('webai2api')">复制</button></div>
@@ -282,22 +268,19 @@
             </div>
             <div class="guide-row"><span>请求头</span><code>留空</code></div>
           </div>
-          <p class="muted" style="margin:12px 0 0">模型列表按本机可用模型动态生成。通过界面添加模型时客户端只保存名称，<b>不会自动带上上下文 / 推理能力</b>；需要完整能力请用上方「opencode」配置片段。GLM 模型需要先在「账号」页登录智谱账号。</p>
         </div>
       </div>
       <div class="card">
         <div class="card-head"><h2>Anthropic 兼容</h2><div class="sp"></div>
-          <span class="muted" style="font-size:12.5px">走 <code>/v1/messages</code> 端点，工具调用 / 流式 / 思考均已支持</span>
+          <code class="endpoint">/v1/messages</code>
         </div>
         <div class="set-group">
           <div class="set-group-title">Claude Code</div>
-          <p class="hint" style="margin-bottom:8px">把 env 段写进 <code>~/.claude/settings.json</code>（或设为系统环境变量）：</p>
           <pre id="claudeSnippet" class="code-pre"></pre>
           <button class="btn sm" onclick="copyText(document.getElementById('claudeSnippet').textContent)" style="margin-top:10px">复制配置</button>
         </div>
         <div class="set-group" style="margin-top:18px">
           <div class="set-group-title">ZCode</div>
-          <p class="hint" style="margin-bottom:8px">自定义模型模板里选 <code>anthropic-messages</code> 协议，baseUrl 与 apiKey 按下面填写：</p>
           <pre id="zcodeSnippet" class="code-pre"></pre>
           <button class="btn sm" onclick="copyText(document.getElementById('zcodeSnippet').textContent)" style="margin-top:10px">复制配置</button>
         </div>
@@ -362,16 +345,16 @@
           <div class="set-group">
             <div class="set-group-title">额度</div>
             <div class="fld-row">
-              <label class="fld"><span>上下文长度（tokens，上限 1,000,000）</span>
+              <label class="fld"><span>上下文长度</span>
                 <input id="setDsContext" inputmode="numeric" placeholder="1000000" max="1000000" data-cap="1000000"></label>
-              <label class="fld"><span>最大输出（tokens，上限 384,000）</span>
+              <label class="fld"><span>最大输出</span>
                 <input id="setDsOutput" inputmode="numeric" placeholder="384000" max="384000" data-cap="384000"></label>
             </div>
           </div>
           <div class="set-group">
             <div class="set-group-title">性能</div>
-            <label class="chk"><input type="checkbox" id="setCache"> 启用会话缓存：多轮只发增量，更快、更不易被限流</label>
-            <label class="chk"><input type="checkbox" id="setSearch"> 联网搜索：模型按需检索，不是每次都搜</label>
+            <label class="chk"><input type="checkbox" id="setCache"> 会话缓存</label>
+            <label class="chk"><input type="checkbox" id="setSearch"> 联网搜索</label>
           </div>
           <div class="set-group">
             <div class="set-group-title">风控 / 高级</div>
@@ -382,7 +365,7 @@
                 <input id="setAntiMax" placeholder="3.0"></label>
             </div>
             <details class="adv" style="margin-top:10px">
-              <summary>高级（PoW WASM 路径，一般不用改）</summary>
+              <summary>高级</summary>
               <div class="adv-body">
                 <label class="fld"><span>PoW WASM 文件路径（留空 = 用内置默认）</span>
                   <input id="setWasm" placeholder="./sha3_wasm_bg.wasm"></label>
@@ -399,16 +382,16 @@
           <div class="set-group">
             <div class="set-group-title">额度</div>
             <div class="fld-row">
-              <label class="fld"><span>上下文长度（tokens，上限 1,000,000）</span>
+              <label class="fld"><span>上下文长度</span>
                 <input id="setGlmContext" inputmode="numeric" placeholder="1000000" max="1000000" data-cap="1000000"></label>
-              <label class="fld"><span>最大输出（tokens，上限 128,000）</span>
+              <label class="fld"><span>最大输出</span>
                 <input id="setGlmOutput" inputmode="numeric" placeholder="128000" max="128000" data-cap="128000"></label>
             </div>
           </div>
           <div class="set-group">
             <div class="set-group-title">性能</div>
-            <label class="chk"><input type="checkbox" id="setGlmCache"> 启用会话缓存：多轮复用同一会话，更快、更省</label>
-            <label class="chk"><input type="checkbox" id="setGlmSearch"> 联网搜索：模型按需检索</label>
+            <label class="chk"><input type="checkbox" id="setGlmCache"> 会话缓存</label>
+            <label class="chk"><input type="checkbox" id="setGlmSearch"> 联网搜索</label>
           </div>
           <div class="set-group">
             <div class="set-group-title">风控</div>
@@ -418,13 +401,6 @@
               <label class="fld"><span>防风控延迟上限（秒）</span>
                 <input id="setGlmAntiMax" placeholder="3.0"></label>
             </div>
-          </div>
-          <div class="set-group">
-            <div class="set-group-title">思考强度</div>
-            <span class="hint" style="display:block;line-height:1.9">
-              在客户端里选（opencode 的推理强度下拉）：<br>
-              <b>Low</b>（或不选）→ 快速&nbsp;·&nbsp;<b>Medium / High</b> → 深度&nbsp;·&nbsp;<b>Max</b> → 极致
-            </span>
           </div>
           <div class="btn-row">
             <button class="btn" onclick="saveGlmSettings()">保存</button>
@@ -436,16 +412,16 @@
           <div class="set-group">
             <div class="set-group-title">额度</div>
             <div class="fld-row">
-              <label class="fld"><span>上下文长度（tokens，上限 1,000,000）</span>
+              <label class="fld"><span>上下文长度</span>
                 <input id="setKimiContext" inputmode="numeric" placeholder="262144" max="1000000" data-cap="1000000"></label>
-              <label class="fld"><span>最大输出（tokens，上限 65,536）</span>
+              <label class="fld"><span>最大输出</span>
                 <input id="setKimiOutput" inputmode="numeric" placeholder="32768" max="65536" data-cap="65536"></label>
             </div>
           </div>
           <div class="set-group">
             <div class="set-group-title">性能</div>
-            <label class="chk"><input type="checkbox" id="setKimiCache"> 启用会话缓存：多轮复用同一会话，更快、更省</label>
-            <label class="chk"><input type="checkbox" id="setKimiSearch"> 联网搜索：模型按需检索</label>
+            <label class="chk"><input type="checkbox" id="setKimiCache"> 会话缓存</label>
+            <label class="chk"><input type="checkbox" id="setKimiSearch"> 联网搜索</label>
           </div>
           <div class="set-group">
             <div class="set-group-title">风控</div>
@@ -455,15 +431,6 @@
               <label class="fld"><span>防风控延迟上限（秒）</span>
                 <input id="setKimiAntiMax" placeholder="3.0"></label>
             </div>
-          </div>
-          <div class="set-group">
-            <div class="set-group-title">思考强度</div>
-            <span class="hint" style="display:block;line-height:1.9">
-              在客户端里选（opencode 的推理强度下拉）：<br>
-              在客户端里选（opencode 的推理强度下拉）。Kimi 三档：<b>标准</b>（不思考）/ <b>进阶</b> / <b>极致</b>。<br>
-              <b>Low</b>→标准 · <b>Medium / High</b>→进阶 · <b>Max</b>→极致<br>
-              注：<b>kimi-k2.6</b>（网页"快速"模型）没有极致档，选极致自动降为进阶。
-            </span>
           </div>
           <div class="btn-row">
             <button class="btn" onclick="saveKimiSettings()">保存</button>
@@ -475,16 +442,16 @@
           <div class="set-group">
             <div class="set-group-title">额度</div>
             <div class="fld-row">
-              <label class="fld"><span>上下文长度（tokens，上限 1,000,000）</span>
+              <label class="fld"><span>上下文长度</span>
                 <input id="setQwenContext" inputmode="numeric" placeholder="262144" max="1000000" data-cap="1000000"></label>
-              <label class="fld"><span>最大输出（tokens，上限 65,536）</span>
+              <label class="fld"><span>最大输出</span>
                 <input id="setQwenOutput" inputmode="numeric" placeholder="65536" max="65536" data-cap="65536"></label>
             </div>
           </div>
           <div class="set-group">
             <div class="set-group-title">性能</div>
-            <label class="chk"><input type="checkbox" id="setQwenCache"> 启用会话缓存：多轮复用同一会话，更快、更省</label>
-            <label class="chk"><input type="checkbox" id="setQwenSearch"> 联网搜索：模型按需检索</label>
+            <label class="chk"><input type="checkbox" id="setQwenCache"> 会话缓存</label>
+            <label class="chk"><input type="checkbox" id="setQwenSearch"> 联网搜索</label>
           </div>
           <div class="set-group">
             <div class="set-group-title">风控</div>
@@ -494,15 +461,6 @@
               <label class="fld"><span>防风控延迟上限（秒）</span>
                 <input id="setQwenAntiMax" placeholder="3.0"></label>
             </div>
-          </div>
-          <div class="set-group">
-            <div class="set-group-title">思考强度</div>
-            <span class="hint" style="display:block;line-height:1.9">
-              在客户端里选（opencode 的推理强度下拉）。<br>
-              <b>qwen3.7-plus</b> / <b>qwen3.8-max</b>：自动 / 思考 / 快速 三档
-              （<b>Medium</b>→自动 · <b>High / Max</b>→思考 · <b>Low</b>→快速）。<br>
-              <b>qwen3.8-omni-flash</b> 只有 思考 / 快速 两档（无自动）。
-            </span>
           </div>
           <div class="btn-row">
             <button class="btn" onclick="saveQwenSettings()">保存</button>
@@ -523,9 +481,8 @@
 
       <div class="card">
         <div class="card-head"><h2>通用 / 数据</h2></div>
-        <label class="fld"><span>用量数据保留天数（0 = 永久保留）</span>
-          <input id="setRetain" placeholder="0" inputmode="numeric">
-          <span class="hint" style="display:block;margin-top:6px">每 6 小时自动清理超过该天数的历史记录；改完保存后立即生效，无需重启。</span></label>
+        <label class="fld"><span>用量数据保留天数</span>
+          <input id="setRetain" placeholder="0 = 永久" inputmode="numeric"></label>
         <div class="fld-row" style="align-items:center;gap:10px;margin-bottom:16px">
           <button class="btn gray sm" onclick="cleanUsageNow()">立即清理历史用量</button>
           <span class="hint" id="usageDbHint" style="margin:0"></span>
@@ -536,9 +493,9 @@
 
         <div class="set-group" style="margin-top:18px">
           <div class="set-group-title">系统 · 常规</div>
-          <label class="chk"><input type="checkbox" id="setTray" onchange="saveTray()"> 显示系统托盘图标（可打开面板 / 退出）</label>
+          <label class="chk"><input type="checkbox" id="setTray" onchange="saveTray()"> 系统托盘</label>
           <label class="chk"><input type="checkbox" id="setAutostart" onchange="saveAutostart()"> 开机自动启动</label>
-          <label class="chk"><input type="checkbox" id="setNoPw" onchange="saveNoPw()"> 免密登录（本机自用方便，任何本机程序都能无密码进面板）</label>
+          <label class="chk"><input type="checkbox" id="setNoPw" onchange="saveNoPw()"> 免密登录</label>
         </div>
         <div class="set-group" style="margin-top:14px">
           <div class="set-group-title">系统 · 维护与危险操作</div>
@@ -629,15 +586,10 @@
         <span id="proxyTestResult" class="muted" style="font-size:12px"></span>
       </div>
     </div>
-    <div class="hint" id="accEgressHint" style="margin:0 0 14px">
-      登录、健康检查、聊天请求都会走同一个出口，避免「登录一个 IP、请求另一个 IP」的异常指纹。
-    </div>
     <details class="adv" id="accAdv">
-      <summary>手动填写凭证（不推荐）</summary>
+      <summary>手动填写凭证</summary>
       <div class="adv-body">
-        <p class="hint">仅当内置浏览器不可用时才需要。在 chat.deepseek.com 按 F12 → Application → Local Storage 取
-          <code>userToken</code>（→auth_token）/ <code>deepseek-device-id:chat</code>（→device_id）/ <code>settingsJwt</code>（→settings_token），
-          cookie 取任意请求的 Cookie 请求头整串。</p>
+        <p class="hint">浏览器登录不可用时使用；字段含义见项目文档。</p>
         <label class="fld"><span>auth_token / refresh_token</span><input id="accToken" placeholder="留空即可"></label>
         <label class="fld"><span>device_id</span><input id="accDevice" placeholder="留空即可"></label>
         <label class="fld"><span>settings_token</span><textarea id="accSettings" rows="3" placeholder="留空即可"></textarea></label>
@@ -668,7 +620,7 @@
       <button class="btn" id="keyGenBtn" onclick="createKey()">生成</button>
     </div>
     <div id="keyResult" style="display:none">
-      <p class="hint" style="margin-top:18px">复制这个 Key（仅显示一次）：</p>
+      <p class="hint" style="margin-top:18px">仅显示一次：</p>
       <div class="copy" id="keyValue"></div>
       <button class="btn sm" onclick="copyText(document.getElementById('keyValue').textContent)">复制</button>
     </div>
@@ -726,9 +678,9 @@
     <p class="modal-sub">限定这个 Key 能用哪些账号、哪些模型。不勾选表示不限制。</p>
     <label class="fld"><span>名称</span><input id="editKeyName" placeholder="例如：opencode-笔记本"></label>
     <label class="fld"><span>备注</span><input id="editKeyNote" placeholder="可选"></label>
-    <div class="fld"><span>可用账号 <span class="hint-inline">（不勾选 = 全部账号）</span></span>
+    <div class="fld"><span>可用账号 <span class="hint-inline">（默认全部）</span></span>
       <div id="editKeyAcc" class="pick-list"></div></div>
-    <div class="fld"><span>可用模型 <span class="hint-inline">（仅显示所选账号平台的模型；不勾选 = 全部）</span></span>
+    <div class="fld"><span>可用模型 <span class="hint-inline">（默认全部）</span></span>
       <div id="editKeyModel" class="pick-list"></div></div>
     </div>
     <div class="modal-foot">
@@ -778,7 +730,7 @@
       <p>本工具与 DeepSeek（深度求索）、智谱清言（智谱 AI）、Kimi（月之暗面）、通义千问（阿里巴巴）<b>没有任何隶属、合作或授权关系</b>。使用本工具可能<b>违反平台服务条款/用户协议</b>，账号被限流、封禁等后果由使用者自担。</p>
       <p>凭证只保存在本地、不会上传任何第三方；生成内容的合法性由使用者负责，对外传播 AI 生成内容须按《人工智能生成合成内容标识办法》履行标识义务。</p>
       <p>禁止：商业用途、批量注册、恶意爬取、规避付费、对外提供生成式 AI 服务、转售或出租账号与 API Key。</p>
-      <p class="hint">完整声明见仓库根目录 <code>DISCLAIMER.md</code>。如不同意上述条款，请立即停止使用并删除本工具。</p>
+      <p class="hint">详见 <code>DISCLAIMER.md</code>。</p>
     </div>
     <div class="modal-foot">
       <button class="btn" id="disclaimerAgree">已阅读并同意</button>
@@ -848,7 +800,7 @@ async function showLogin(){
   try{
     const j=await fetch('/admin/api/login/mode').then(r=>r.json());
     const c=document.getElementById('loginNoPw');
-    if(c&&j&&j.no_password){ c.checked=true; const pw=document.getElementById('loginPw'); if(pw) pw.placeholder='已开启免密，直接登录即可'; }
+    if(c&&j&&j.no_password){ c.checked=true; }
   }catch(e){}
 }
 function showMain(){document.body.classList.remove('no-scroll');document.getElementById('loginView').style.display='none';
@@ -1346,12 +1298,7 @@ function dismissAlert(id,warn){
 function renderOverview(s){
   const alerts=[];
   // Key 的每日/每月 Token 上限已随编辑弹窗四字段一并退役，不再产生额度告警
-  (s.accounts||[]).forEach(a=>{ if(a.health==='expired') alerts.push({id:'expired:'+a.id,t:`账号「${a.name}」凭证已失效，请重新登录`,w:1}); });
-  const net=s.network||{};
-  window.__clashProxy=net.clash_proxy||'';
-  if(net.tun) alerts.push({id:'tun',t:net.tun_note||`检测到 TUN 网卡「${net.tun}」：规则模式下国内站直连有效，全局模式下会走节点`,w:0});
-  const directCount=(s.accounts||[]).filter(a=>(a.egress||'system')==='direct').length;
-  if(net.tun&&directCount&&net.global_mode) alerts.push({id:'tun_direct',t:`有 ${directCount} 个账号设为「直连」：Clash 处于全局模式时它们也会走节点`,w:0});
+  (s.accounts||[]).forEach(a=>{ if(a.health==='expired') alerts.push({id:'expired:'+a.id,t:`账号「${a.name}」需要重新登录`,w:1}); });
   const ab=document.getElementById('alertBar');
   if(ab){
     // 先过滤已关闭再截断，被关掉的不占名额
@@ -1382,20 +1329,16 @@ function renderOverview(s){
     const names={deepseek:'DeepSeek',chatglm:'GLM',kimi:'Kimi',qwen:'千问'};
     const entries=Object.entries(by);
     pc.style.display=entries.length?'':'none';
-    pc.innerHTML=entries.map(([pr,v])=>
-      `<button type="button" class="plat-chip jump${v.bad?' warn':''}" onclick="jumpAccounts('${jsq(pr)}')" title="查看该平台账号">${esc(names[pr]||pr)} ${v.ok} 可用${v.bad?` · ${v.bad} 异常`:''}</button>`).join('');
+    pc.innerHTML=entries.map(([pr,v])=>{
+      const dot=v.bad?'<i class="dot-bad"></i>':'<i class="dot-ok"></i>';
+      return `<button type="button" class="plat-chip jump${v.bad?' warn':''}" onclick="jumpAccounts('${jsq(pr)}')" title="${v.bad?v.bad+' 个账号异常':''}">${dot}${esc(names[pr]||pr)} ${v.ok}</button>`;
+    }).join('');
   }
   // 今日/昨日对比并入统计卡 foot（用量页重复卡已删）
-  const td0=(s.today&&s.today.today)||{n:0,t:0};
-  const yd0=(s.today&&s.today.yesterday)||{n:0,t:0};
   document.getElementById('ovReqsFoot').textContent =
-    `${RANGE_LABEL()} · 成功率 ${t.n?rate.toFixed(1)+'%':'–'} · 今日 ${fmt(td0.n)}（昨日 ${fmt(yd0.n)}）`;
-  // 平均耗时/首字（usage.latency 随 /state 下发，此前从未消费）
-  const lat=(s.usage&&s.usage.latency)||{};
+    `成功率 ${t.n?rate.toFixed(1)+'%':'–'}`;
   document.getElementById('ovTokFoot').textContent =
-    `输入 ${fmtTok(t.p)} · 输出 ${fmtTok(t.c)} · 今日 ${fmtTok(td0.t)}`+
-    (lat.avg_ms?` · 均耗 ${(lat.avg_ms/1000).toFixed(1)}s`:'' )+
-    (lat.avg_ttft?` · 首字 ${(lat.avg_ttft/1000).toFixed(1)}s`:'');
+    `↓ ${fmtTok(t.p)} · ↑ ${fmtTok(t.c)}`;
   animateNum('ov24', fmtTokHTML((s.usage.last24h||{}).t),
              Number((s.usage.last24h||{}).t||0));
   animateNum('ovAcc', String(s.accounts.filter(a=>a.enabled).length),
@@ -2880,7 +2823,7 @@ ${lines.join(',\n')}
     window.__lastModels=models;
     rebuildSnippet();
     const mh=document.getElementById('modelHint');
-    if(mh) mh.textContent=models.join(' / ');
+    if(mh) mh.textContent=models.length;
   };
   // 应用段选记忆：激活态在首次数据加载前同步，避免“数字与选中对不上”
   document.querySelectorAll('#rangeSeg button').forEach(b=>b.classList.toggle('active',b.dataset.range===RANGE));
