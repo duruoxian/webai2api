@@ -1,8 +1,10 @@
-"""exe 入口：启动 webai2api 服务，并用原生窗口打开管理面板。
+"""exe 入口：启动 webai2api 服务，后台常驻 + 系统托盘。
 
 - 服务（uvicorn）跑在后台线程；
-- 主线程用 pywebview 打开原生窗口（Windows 走 WebView2）；
-- 若原生窗口不可用，回退到系统默认浏览器。
+- 主线程跑系统托盘（pystray），面板用系统默认浏览器打开——不加载
+  pywebview/WebView2 主窗口，省内存、启动更快；
+- --background：静默启动（开机自启用），只驻托盘、不弹浏览器；
+- 登录抓凭证 / 千问中继仍按需启动各自的 WebView2 子进程，不受影响。
 """
 from __future__ import annotations
 
@@ -173,6 +175,9 @@ def main() -> None:
     root.setLevel(logging.INFO)
     root.handlers = [log_handler]
 
+    # 静默后台模式（开机自启用）：只驻托盘，不弹浏览器
+    BACKGROUND = "--background" in sys.argv[1:]
+
     # 内置浏览器登录辅助模式：<exe> --login <account_id>
     if len(sys.argv) >= 3 and sys.argv[1] == "--login":
         from webai2api.login_webview import run_webview_login
@@ -314,47 +319,32 @@ def main() -> None:
     except Exception:
         pass
 
-    # 主线程打开原生窗口
-    # 托盘（可选，设置里开关）
+    # 纯后台常驻：面板用系统浏览器打开（不再创建 pywebview/WebView2 主窗口），
+    # 主线程跑托盘。--background 静默启动时连浏览器都不弹。
     try:
-        from webai2api.tray import start_tray
-        start_tray(admin_url, logger)
+        from webai2api.tray import run_tray
+
+        if not BACKGROUND:
+            import webbrowser
+
+            try:
+                webbrowser.open(admin_url)
+            except Exception:  # noqa: BLE001
+                pass
+        quit_requested = run_tray(admin_url, base_url, logger)
+        if not quit_requested:
+            # 托盘被禁用或不可用：服务必须继续常驻，不能被误退出
+            logger.info("托盘未启用/不可用，服务后台常驻")
+            while True:
+                time.sleep(3600)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("托盘启动失败: %s", exc)
+        logger.error("托盘主循环异常: %s", exc, exc_info=True)
+        while True:
+            time.sleep(3600)
 
-    try:
-        import webview
-
-        from webai2api.paths import resource_path, user_data_dir
-
-        webview.create_window(
-            WINDOW_TITLE, admin_url,
-            width=1180, height=800, min_size=(900, 600),
-            background_color="#eceef1",
-        )
-        icon = resource_path("assets", APP_ICON_NAME)
-        # private_mode=False：pywebview 默认隐私模式会丢弃 localStorage，
-        # 面板主题（wapi_theme）/登录态每次重开都被清空。存储指向数据目录
-        # 的 panel_profile，与登录窗口（子进程、独立一次性目录）互不影响。
-        webview.start(
-            private_mode=False,
-            storage_path=str(user_data_dir() / "panel_profile"),
-            icon=str(icon) if icon.exists() else None,
-        )
-        logger.info("窗口已关闭，退出")
-        _graceful_exit()
-    except Exception as exc:  # noqa: BLE001
-        logger.error("原生窗口启动失败，回退浏览器: %s", exc, exc_info=True)
-
-    # 回退：系统默认浏览器 + 主线程常驻
-    import webbrowser
-
-    try:
-        webbrowser.open(admin_url)
-    except Exception:
-        pass
-    while True:
-        time.sleep(3600)
+    # 用户点托盘「退出」→ 落盘退出
+    logger.info("托盘退出，服务关闭")
+    _graceful_exit()
 
 
 if __name__ == "__main__":

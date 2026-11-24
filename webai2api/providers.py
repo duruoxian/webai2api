@@ -9,6 +9,7 @@ from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
 from .adapters.qwen.pool import build_pool as build_qwen_pool
 from .store import Store
+from . import models_config
 
 DEFAULT_MODEL = "deepseek-chat"
 
@@ -26,9 +27,9 @@ MAX_LIMITS: dict[str, dict[str, int]] = {
     "qwen": {"context": 1_000_000, "output": 65_536},
 }
 
-# 每个 provider 的默认模型清单（账号侧没配置时的兜底）
-# 注意：qwen3.8-max 在网页反代下稳定性差（实测语序混乱/逻辑不连贯，
-# 模型自身问题，适配层无法修复），标记为实验性；生产用途建议 qwen3.7-plus。
+# 每个 provider 的默认模型清单（账号侧没配置时的兜底）。
+# 注意：这里是「代码内兜底」，运行时以 data/models.json 为准（改模型不重打包）。
+# qwen3.8-max 在网页反代下稳定性差（实测语序混乱/逻辑不连贯），生产建议 qwen3.7-plus。
 PROVIDER_MODELS: dict[str, list[str]] = {
     "deepseek": ["deepseek-chat", "deepseek-reasoner"],
     "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
@@ -36,7 +37,7 @@ PROVIDER_MODELS: dict[str, list[str]] = {
     "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
 }
 
-# 模型名前缀 → provider（全仓唯一权威表；admin_api / 面板兜底都从这里取值）
+# 模型名前缀 → provider（代码内兜底；运行时以 data/models.json 的 prefixes 为准）。
 MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
     ("glm", "chatglm"),
     ("kimi", "kimi"),
@@ -54,10 +55,14 @@ PUBLIC_PROVIDERS: tuple[str, ...] = ("deepseek", "chatglm", "kimi", "qwen")
 
 def infer_provider(model: str | None) -> str:
     m = (model or "").strip().lower()
-    for prefix, prov in MODEL_PREFIXES:
-        if m.startswith(prefix):
-            return prov
-    return DEFAULT_PROVIDER
+    # 运行时读外置配置（支持面板自定义前缀/新平台），失败回退代码内表。
+    try:
+        return models_config.provider_for(m)
+    except Exception:  # noqa: BLE001
+        for prefix, prov in MODEL_PREFIXES:
+            if m.startswith(prefix):
+                return prov
+        return DEFAULT_PROVIDER
 
 
 def model_capabilities(model: str | None) -> dict:
@@ -81,7 +86,22 @@ def model_capabilities(model: str | None) -> dict:
 def model_limits(model: str | None) -> dict:
     return dict(DEFAULT_LIMITS.get(infer_provider(model), DEFAULT_LIMITS["deepseek"]))
 
-# 兼容旧引用
+def _all_provider_models() -> dict[str, list[str]]:
+    """运行时清单：外置配置 ∪ 代码兜底（配置缺某平台时用代码清单补上）。"""
+    out: dict[str, list[str]] = {}
+    try:
+        out = {k: list(v) for k, v in models_config.all_models().items()}
+    except Exception:  # noqa: BLE001
+        pass
+    for prov, ids in PROVIDER_MODELS.items():
+        cur = out.setdefault(prov, [])
+        for mid in ids:
+            if mid not in cur:
+                cur.append(mid)
+    return out
+
+
+# 兼容旧引用（静态快照；动态清单请用 ProviderRegistry.model_catalog）
 MODELS = [
     {"id": mid, "object": "model", "owned_by": f"{prov}-web"}
     for prov, ids in PROVIDER_MODELS.items()
@@ -117,7 +137,7 @@ class ProviderRegistry:
         active = active or set(PUBLIC_PROVIDERS)
         active &= set(PUBLIC_PROVIDERS)
         for prov in active:
-            for mid in PROVIDER_MODELS.get(prov, []):
+            for mid in _all_provider_models().get(prov, []):
                 if mid not in seen:
                     seen.add(mid)
                     out.append(self._model_entry(mid, prov))

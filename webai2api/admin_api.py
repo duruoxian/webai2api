@@ -158,6 +158,14 @@ def create_admin_router(
             + " 需要对应平台的账号；请先勾选该平台的账号，或取消这些模型。"
         )
 
+    @router.get("/login/mode")
+    async def login_mode():
+        """登录页公开读取：是否已开启免密（不含任何敏感信息，无需鉴权）。"""
+        enabled = str(await run_in_threadpool(
+            store.get_setting, "no_password_login", "false"
+        )).strip().lower() in ("1", "true", "yes", "on")
+        return {"ok": True, "no_password": enabled}
+
     @router.post("/login")
     async def login(request: Request):
         if toks.rate_limited():
@@ -167,7 +175,14 @@ def create_admin_router(
             return {"ok": False, "error": "请求格式错误"}
         pw = str(body.get("password", ""))
         expect = await run_in_threadpool(store.get_setting, "admin_password", "admin")
-        if not hmac.compare_digest(
+        no_pw = str(body.get("no_password", "")).strip().lower() in ("1", "true", "yes", "on")
+        # 免密登录：必须已在设置里开启，且客户端显式声明 no_password。
+        # 开关默认关；只有先用密码登录进面板才能打开它。
+        enabled = str(await run_in_threadpool(
+            store.get_setting, "no_password_login", "false"
+        )).strip().lower() in ("1", "true", "yes", "on")
+        bypass = bool(no_pw and enabled)
+        if not bypass and not hmac.compare_digest(
             pw.encode("utf-8"), str(expect).encode("utf-8")
         ):
             toks.note_fail()
@@ -176,6 +191,7 @@ def create_admin_router(
         return {
             "ok": True,
             "token": toks.issue(),
+            "no_password": bypass,
             # 必须 encode：str 对 str 的 compare_digest 遇非 ASCII 密码
             # 抛 TypeError → 正确密码也 500，面板永久锁死（2026-11-01 审计）
             "default_password": hmac.compare_digest(
@@ -766,6 +782,8 @@ def create_admin_router(
         for k in (
             "deepseek_wasm_path",
             "admin_password",
+            "tray_enabled",
+            "no_password_login",
             "deepseek_anti_min",
             "deepseek_anti_max",
             "glm_base_url",
@@ -918,6 +936,57 @@ def create_admin_router(
             "has_provider": info["has_provider"],
         }
 
+    # ── 模型配置（外置清单 / 内链映射 / 别名 / 自动发现）──
+    @router.get("/models/config")
+    async def get_models_config(request: Request):
+        g = _guard(request)
+        if g:
+            return g
+        from . import models_config
+
+        cfg = await run_in_threadpool(models_config.load, True)
+        return {
+            "ok": True,
+            "config": cfg,
+            "path": str(models_config.config_path()),
+            "discoverers": sorted(models_config._DISCOVERERS),
+        }
+
+    @router.post("/models/config")
+    async def save_models_config(request: Request):
+        g = _guard(request)
+        if g:
+            return g
+        from . import models_config
+
+        b = await _json(request)
+        if not isinstance(b, dict) or "config" not in b:
+            return {"ok": False, "error": "请求格式错误，需要 config 字段"}
+        new_cfg = b["config"]
+        if not isinstance(new_cfg, dict):
+            return {"ok": False, "error": "config 必须是对象"}
+        try:
+            saved = await run_in_threadpool(models_config.save, new_cfg)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("保存模型配置失败: %s", exc)
+            return {"ok": False, "error": f"保存失败：{exc}"}
+        # 刷新账号池，让新模型的默认选择即时生效
+        try:
+            registry.refresh()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "config": saved}
+
+    @router.post("/models/discover")
+    async def discover_models(request: Request):
+        g = _guard(request)
+        if g:
+            return g
+        from . import models_config
+
+        result = await run_in_threadpool(models_config.discover_all)
+        return {"ok": True, **result}
+
     return router
 
 
@@ -927,6 +996,7 @@ STATE_SETTING_DEFAULTS = {
     "deepseek_session_cache": "true",
     "deepseek_default_model": "deepseek-chat",
     "tray_enabled": "true",
+    "no_password_login": "false",
     "deepseek_search": "false",
     "deepseek_anti_min": "1.5",
     "deepseek_anti_max": "3.0",

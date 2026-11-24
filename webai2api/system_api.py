@@ -42,36 +42,17 @@ def _exe_path() -> str:
 
 
 def autostart_enabled() -> bool:
-    return os.name == "nt" and os.path.exists(_startup_lnk())
+    from . import autostart
+
+    return autostart.is_enabled()
 
 
 def set_autostart(enabled: bool) -> bool:
-    """写入/删除启动目录快捷方式。"""
-    if os.name != "nt":
-        return False
-    lnk = _startup_lnk()
-    if not enabled:
-        try:
-            os.remove(lnk)
-        except FileNotFoundError:
-            pass
-        return False
-    os.makedirs(_startup_dir(), exist_ok=True)
-    exe = _exe_path()
-    workdir = os.path.dirname(exe)
-    ps = (
-        "$ws=New-Object -ComObject WScript.Shell;"
-        f"$s=$ws.CreateShortcut('{lnk}');"
-        f"$s.TargetPath='{exe}';"
-        f"$s.WorkingDirectory='{workdir}';"
-        f"$s.IconLocation='{exe},0';"
-        "$s.Save()"
-    )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        capture_output=True, timeout=20, **_hidden_kwargs(),
-    )
-    return os.path.exists(lnk)
+    """统一走 autostart 模块（HKCU Run + 迁移旧 .lnk）。"""
+    from . import autostart
+
+    res = autostart.enable() if enabled else autostart.disable()
+    return bool(res.get("ok"))
 
 
 def create_system_router(store: Store, logger: Logger) -> APIRouter:

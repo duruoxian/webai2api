@@ -4,51 +4,24 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>webai2api</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%23000'/><path d='M28 68 L50 30 L72 68' stroke='white' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='white'/><path d='M28 68 L50 30 L72 68' stroke='black' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <link rel="stylesheet" href="/admin/static/app.css?v=0.1.53">
 <script>
-/* 主题：在首次绘制前定下来，避免闪白 */
+/* 主题：只保留白 / 黑两套，首次绘制前定下来避免闪白 */
 (function(){
+  var t='light';
   try{
-    var t = localStorage.getItem('wapi_theme');
-    var KNOWN = ['light','dark','mono-light','mono-dark','custom'];
-    if (KNOWN.indexOf(t) < 0) t = 'mono-light';
-    // 铁律：只有「自定义」主题才允许自定义底色生效。
-    // 预设主题下历史遗留的 wapi_custom_bg 一律忽略并清掉——
-    // 之前出现过「主题=极简白、背景却是深色」的矛盾，根源就在这里。
-    var cb = localStorage.getItem('wapi_custom_bg');
-    if (t !== 'custom' && cb) {
-      try { localStorage.removeItem('wapi_custom_bg'); } catch (e) {}
-      cb = null;
-    }
-    document.documentElement.setAttribute('data-theme', t);
-    var a = localStorage.getItem('wapi_accent');
-    if (['blue','violet','pink','red','green','orange','cyan'].indexOf(a) >= 0)
-      document.documentElement.setAttribute('data-accent', a);
-    var p = localStorage.getItem('wapi_pattern');
-    if (['lines','grid','dots','cross','waves','weave','veil'].indexOf(p) >= 0)
-      document.documentElement.setAttribute('data-pattern', p);
-    if (cb && t === 'custom') {
-      document.documentElement.style.setProperty('--bg', cb);
-      // 亮底/暗底决定卡片与文字明暗（与 JS 侧 applyCustomBg 同算法）
-      var h = String(cb).replace('#','');
-      if (h.length === 3) h = h.charAt(0)+h.charAt(0)+h.charAt(1)+h.charAt(1)+h.charAt(2)+h.charAt(2);
-      if (/^[0-9a-fA-F]{6}$/.test(h)) {
-        var c = [0,2,4].map(function(i){ return parseInt(h.substr(i,2),16)/255; })
-          .map(function(v){ return v<=0.03928 ? v/12.92 : Math.pow((v+0.055)/1.055,2.4); });
-        var lum = 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2];
-        document.documentElement.setAttribute('data-bgmode', lum > 0.42 ? 'light' : 'dark');
-      }
-    }
-    // 主题切换后没有自定义底色时，输入框/预览色要跟着主题走
-    document.addEventListener('DOMContentLoaded', function(){
-      if (window.renderBgPick) renderBgPick();
-      var f = window.applyTheme;
-      if (typeof f === 'function') {
-        window.applyTheme = function(t){ var r = f.apply(this, arguments); if (window.renderBgPick) renderBgPick(); return r; };
-      }
+    var saved=localStorage.getItem('wapi_theme');
+    if(saved==='dark') t='dark';
+  }catch(e){}
+  document.documentElement.setAttribute('data-theme',t);
+  // 清掉历史遗留的自定义主题 / 纹理 / 强调色存值，避免残留样式
+  try{
+    ['wapi_theme','wapi_custom_bg','wapi_pattern','wapi_accent'].forEach(function(k){
+      if(k!=='wapi_theme') localStorage.removeItem(k);
     });
-  }catch(e){ document.documentElement.setAttribute('data-theme','mono-light'); }
+    if(['light','dark'].indexOf(saved)<0) localStorage.setItem('wapi_theme',t);
+  }catch(e){}
 })();
 </script>
 <script src="/admin/static/hyalite.js?v=0.1.53"></script>
@@ -56,13 +29,14 @@
 <body>
 
 <div id="loginView" class="login-wrap">
-  <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+  <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <h1>webai2api</h1>
   <p>网页版 AI · 一键变 API</p>
   <div class="card hyalite" style="padding:22px">
     <label class="fld" style="text-align:left"><span>管理员密码</span>
       <input type="password" id="loginPw" placeholder="默认 admin" onkeydown="if(event.key==='Enter')doLogin()">
     </label>
+    <label class="chk" style="text-align:left;margin:4px 0 12px"><input type="checkbox" id="loginNoPw"> 免密登录（勾选后本次及以后都不用输密码）</label>
     <button class="btn block" id="loginBtn" onclick="doLogin()">登录</button>
   </div>
   <p class="hint" style="margin-top:16px">首次使用默认密码 admin，登录后请尽快修改</p>
@@ -72,7 +46,7 @@
   <div class="wrap">
     <div class="tabs-bar hyalite">
       <div class="brand">
-        <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
         <span class="brand-name">webai2api</span>
       </div>
       <div class="seg">
@@ -82,6 +56,9 @@
       <button data-tab="accounts" onclick="switchTab('accounts')">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>
         账号</button>
+      <button data-tab="models" onclick="switchTab('models')">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5M3 17l9 5 9-5"/></svg>
+        模型</button>
       <button data-tab="keys" onclick="switchTab('keys')">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3m-3 0 3 3m-5 1 2 2"/></svg>
         API Key</button>
@@ -233,6 +210,17 @@
             <th>账号</th><th>日用量</th><th>会话创建</th><th>缓存命中率</th><th>活跃会话</th><th>上游请求</th><th>限流</th><th>出口</th>
           </tr></thead><tbody></tbody></table>
         </div>
+      </div>
+    </div>
+
+    <div id="tab-models" class="tabpane">
+      <div class="card">
+        <div class="card-head"><h2>模型清单</h2><div class="sp"></div>
+          <button class="btn gray sm" onclick="discoverModels()">↻ 刷新模型</button>
+          <button class="btn sm" onclick="saveModelsConfig()">保存</button>
+        </div>
+        <p class="card-sub">这里改模型<b>不用改代码、不用重新打包、不用重启</b>，保存后即时生效。上游出了新模型，可点「刷新模型」从用量/账号记录里自动补齐，或直接手动加。</p>
+        <div id="modelCfgBox" class="model-cfg-grid"><div class="muted">加载中…</div></div>
       </div>
     </div>
 
@@ -530,51 +518,6 @@
             <span class="setup-label">主题</span>
             <div class="theme-list" id="themeChips" role="radiogroup" aria-label="主题"></div>
           </div>
-
-          <div class="setup-row" id="customBgRow">
-            <span class="setup-label">自定义背景</span>
-            <div class="setup-control">
-              <button type="button" class="swatch-btn" id="bgSwatch" onpointerdown="toggleMiniPicker(event)" aria-label="选择背景颜色" aria-expanded="false">
-                <span class="swatch-fill" id="pickerFace"></span>
-              </button>
-              <input class="field-input" id="bgHex" maxlength="7" placeholder="#FAFAFA" spellcheck="false"
-                     aria-label="背景颜色十六进制值"
-                     onchange="applyCustomHex(this.value)"
-                     onkeydown="if(event.key==='Enter'){applyCustomHex(this.value);this.blur();}">
-              <button type="button" class="link-btn" onclick="resetCustomBg()" id="bgResetBtn">恢复主题色</button>
-              <!-- 隐藏的原生取色器：仅用于「更多颜色」兜底 / 吸管 -->
-              <input type="color" id="bgPick" value="#fafafa" class="sr-color"
-                     oninput="applyCustomBg(this.value)" onchange="renderBgPick()" aria-hidden="true" tabindex="-1">
-            </div>
-          </div>
-
-          <!-- 调色板：独立整行展开（不参与上面的两列网格，避免被塞成窄条） -->
-          <div class="mini-picker" id="miniPicker" hidden>
-            <div class="mp-head">
-              <span class="mp-title">选一个背景色</span>
-              <button type="button" class="mp-x" onclick="closeMiniPicker()" aria-label="关闭">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-              </button>
-            </div>
-            <div class="mp-presets" id="mpPresets" role="radiogroup" aria-label="预设背景色" hidden></div>
-            <div class="mp-ramp">
-              <span class="mp-ramp-label">明度</span>
-              <input type="range" id="mpLight" min="4" max="96" value="96" aria-label="明度">
-            </div>
-            <div class="mp-ramp">
-              <span class="mp-ramp-label">色相</span>
-              <input type="range" id="mpHue" min="0" max="360" value="0" aria-label="色相">
-            </div>
-            <div class="mp-foot">
-              <button type="button" class="mp-more" onclick="openNativePicker()">更多颜色…</button>
-              <span class="mp-hex" id="mpHex"></span>
-            </div>
-          </div>
-
-          <div class="setup-row">
-            <span class="setup-label">背景纹理</span>
-            <div class="chip-seg" id="patternChips" role="radiogroup" aria-label="背景纹理"></div>
-          </div>
         </div>
       </div>
 
@@ -595,6 +538,7 @@
           <div class="set-group-title">系统 · 常规</div>
           <label class="chk"><input type="checkbox" id="setTray" onchange="saveTray()"> 显示系统托盘图标（可打开面板 / 退出）</label>
           <label class="chk"><input type="checkbox" id="setAutostart" onchange="saveAutostart()"> 开机自动启动</label>
+          <label class="chk"><input type="checkbox" id="setNoPw" onchange="saveNoPw()"> 免密登录（本机自用方便，任何本机程序都能无密码进面板）</label>
         </div>
         <div class="set-group" style="margin-top:14px">
           <div class="set-group-title">系统 · 维护与危险操作</div>
@@ -897,20 +841,36 @@ function apiOk(j,okMsg){
   if(j&&(j.ok===undefined||j.ok)){ if(okMsg) toast(okMsg); return true; }
   toast((j&&j.error)||'操作失败'); return false;
 }
-function showLogin(){document.body.classList.add('no-scroll');document.getElementById('loginView').style.display='flex';
-  document.getElementById('mainView').style.display='none';closeRowMenus();}
+async function showLogin(){
+  document.body.classList.add('no-scroll');document.getElementById('loginView').style.display='flex';
+  document.getElementById('mainView').style.display='none';closeRowMenus();
+  // 已开启免密时自动勾选，用户直接点登录即可
+  try{
+    const j=await fetch('/admin/api/login/mode').then(r=>r.json());
+    const c=document.getElementById('loginNoPw');
+    if(c&&j&&j.no_password){ c.checked=true; const pw=document.getElementById('loginPw'); if(pw) pw.placeholder='已开启免密，直接登录即可'; }
+  }catch(e){}
+}
 function showMain(){document.body.classList.remove('no-scroll');document.getElementById('loginView').style.display='none';
   document.getElementById('mainView').style.display='block';}
 async function doLogin(){
   const btn=document.getElementById('loginBtn')||document.querySelector('#loginView button.btn');
   const pw=document.getElementById('loginPw').value;
+  const noPw=!!(document.getElementById('loginNoPw')&&document.getElementById('loginNoPw').checked);
   if(btn){btn.disabled=true;btn.textContent='登录中…';}
   try{
-    const r=await fetch('/admin/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});
+    const r=await fetch('/admin/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:pw,no_password:noPw})});
     let j=null; try{ j=await r.json(); }catch(e){}
-    if(j&&j.ok){TOKEN=j.token;localStorage.setItem('wapi_token',TOKEN);showMain();refresh();loadOcStatus();
-      if(j.default_password) setTimeout(()=>toast('当前仍是默认密码 admin，建议到「设置」里修改'),1500);
-      else toast('已登录');}
+    if(j&&j.ok){
+      TOKEN=j.token;localStorage.setItem('wapi_token',TOKEN);
+      // 勾选了免密：把开关写到服务端，以后登录页无需再输密码
+      if(noPw){ try{ await fetch('/admin/api/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},body:JSON.stringify({no_password_login:'true'})}); }catch(e){} }
+      showMain();refresh();loadOcStatus();
+      if(j.no_password) toast('已免密登录');
+      else if(j.default_password) setTimeout(()=>toast('当前仍是默认密码 admin，建议到「设置」里修改'),1500);
+      else toast('已登录');
+    }
     else toast((j&&j.error)||('登录失败（HTTP '+r.status+'）'));
   }catch(e){ toast('网络错误：'+(e.message||e)); }
   finally{ if(btn){btn.disabled=false;btn.textContent='登录';} }
@@ -961,8 +921,80 @@ function switchTab(name){
   document.querySelectorAll('.tabpane').forEach(p=>p.classList.toggle('active',p.id==='tab-'+name));
   requestAnimationFrame(()=>document.querySelectorAll('.seg').forEach(segSlide));
   if(name==='accounts') loadRisk();
+  if(name==='models') loadModelsConfig();
   // 切页回到顶部，避免停在上一页的滚动位置
   try{ window.scrollTo({top:0, behavior:'auto'}); }catch(e){ window.scrollTo(0,0); }
+}
+/* ── 模型清单管理（外置配置，改完不重打包）── */
+let MODEL_CFG=null;
+const MODEL_PROVS={deepseek:'DeepSeek',chatglm:'智谱 GLM',kimi:'Kimi',qwen:'通义千问'};
+async function loadModelsConfig(){
+  const box=document.getElementById('modelCfgBox');
+  if(!box) return;
+  try{
+    const j=await api('/models/config');
+    if(!j||!j.ok){ box.innerHTML='<div class="muted">加载失败</div>'; return; }
+    MODEL_CFG=j.config;
+    renderModelsConfig();
+  }catch(e){ box.innerHTML='<div class="muted">加载失败：'+(e.message||e)+'</div>'; }
+}
+function escHtml(s){ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function renderModelsConfig(){
+  const box=document.getElementById('modelCfgBox');
+  if(!box||!MODEL_CFG) return;
+  const cfg=MODEL_CFG;
+  let h='';
+  Object.keys(MODEL_PROVS).forEach(p=>{
+    const list=(cfg.models&&cfg.models[p])||[];
+    h+='<div class="model-cfg-card"><div class="model-cfg-head"><b>'+MODEL_PROVS[p]+'</b>'
+      +'<span class="muted" style="font-size:12px;margin-left:6px">'+p+'</span></div>'
+      +'<textarea class="model-list" data-prov="'+p+'" rows="4" placeholder="每行一个模型名">'+escHtml(list.join('\n'))+'</textarea>'
+      +'<div class="model-cfg-sub">兜底模型 <input class="model-fallback" data-prov="'+p+'" value="'+escHtml((cfg.fallbacks&&cfg.fallbacks[p])||'')+'" placeholder="未知模型时优先用"></div>'
+      +'</div>';
+  });
+  h+='<div class="model-cfg-card wide"><div class="model-cfg-head"><b>内部模型 ID 映射</b><span class="muted" style="font-size:12px;margin-left:6px">每行 对外名=上游内部ID（一般只有 Kimi 需要）</span></div>'
+    +'<textarea class="model-map" rows="4" placeholder="kimi-k4=k4-agent">'
+    +escHtml(Object.entries(cfg.internal_map||{}).map(([k,v])=>k+'='+v).join('\n'))+'</textarea></div>';
+  h+='<div class="model-cfg-card wide"><div class="model-cfg-head"><b>别名</b><span class="muted" style="font-size:12px;margin-left:6px">每行 别名=对外模型名</span></div>'
+    +'<textarea class="model-alias" rows="3" placeholder="latest=kimi-k3">'
+    +escHtml(Object.entries(cfg.aliases||{}).map(([k,v])=>k+'='+v).join('\n'))+'</textarea></div>';
+  box.innerHTML=h;
+}
+function parseKV(text){
+  const out={};
+  String(text||'').split(/\r?\n/).forEach(line=>{
+    const i=line.indexOf('=');
+    if(i>0){ const k=line.slice(0,i).trim(),v=line.slice(i+1).trim(); if(k) out[k]=v; }
+  });
+  return out;
+}
+async function saveModelsConfig(){
+  if(!MODEL_CFG){ toast('尚未加载'); return; }
+  const cfg=JSON.parse(JSON.stringify(MODEL_CFG));
+  cfg.models=cfg.models||{}; cfg.fallbacks=cfg.fallbacks||{};
+  document.querySelectorAll('.model-list').forEach(el=>{
+    cfg.models[el.dataset.prov]=String(el.value).split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  });
+  document.querySelectorAll('.model-fallback').forEach(el=>{
+    cfg.fallbacks[el.dataset.prov]=el.value.trim();
+  });
+  cfg.internal_map=parseKV(document.querySelector('.model-map')?.value);
+  cfg.aliases=parseKV(document.querySelector('.model-alias')?.value);
+  try{
+    const j=await api('/models/config','POST',{config:cfg});
+    if(apiOk(j,'模型配置已保存，即时生效')){ MODEL_CFG=j.config; renderModelsConfig(); }
+  }catch(e){}
+}
+async function discoverModels(){
+  toast('正在刷新模型…');
+  try{
+    const j=await api('/models/discover','POST',{});
+    if(!j||!j.ok){ toast('刷新失败'); return; }
+    const added=j.added||{};
+    const total=Object.values(added).reduce((a,b)=>a+(b||[]).length,0);
+    await loadModelsConfig();
+    toast(total? ('已补齐 '+total+' 个模型'):'未发现新模型（当前已是最全）');
+  }catch(e){}
 }
 function egressTag(mode){
   const m=mode||'system';
@@ -1062,7 +1094,7 @@ const SEG_VALID={
   modelSortSeg:['token','req'],
   barWinSeg:['7','14','30','90'],
   setProvSeg:['deepseek','glm','kimi','qwen'],
-  tabs:['overview','accounts','keys','connect','usage','settings']
+  tabs:['overview','accounts','models','keys','connect','usage','settings']
 };
 function segGet(id,def){
   try{ const v=localStorage.getItem('ui.seg.'+id); return SEG_VALID[id]&&SEG_VALID[id].includes(v)?v:def; }
@@ -2411,6 +2443,11 @@ async function saveTray(){
   const j=await api('/settings','POST',{tray_enabled:on?'true':'false'});
   if(apiOk(j)) toast(on?'已开启托盘（重启后生效）':'已关闭托盘（重启后生效）');
 }
+async function saveNoPw(){
+  const on=document.getElementById('setNoPw').checked;
+  const j=await api('/settings','POST',{no_password_login:on?'true':'false'});
+  if(apiOk(j)) toast(on?'已开启免密登录':'已关闭免密登录，恢复密码校验');
+}
 async function loadSystem(){
   try{
     const j=await api('/system');
@@ -2418,6 +2455,8 @@ async function loadSystem(){
     const a=document.getElementById('setAutostart'); if(a) a.checked=!!j.autostart;
     const tr=document.getElementById('setTray');
     if(tr && LAST_STATE) tr.checked=(LAST_STATE.settings.tray_enabled||'true')!=='false';
+    const np=document.getElementById('setNoPw');
+    if(np && LAST_STATE) np.checked=(LAST_STATE.settings.no_password_login||'false')!=='false';
     const h=document.getElementById('sysHint');
     if(h) h.textContent='数据目录：'+j.data_dir+(j.backups&&j.backups.length?(' · 最近备份：'+j.backups[0].name):'');
     const u=j.usage_db;
@@ -2529,312 +2568,8 @@ function bindLimitInputs(){
   });
 }
 
-/* ── 背景纹理（强调色已撤销：按钮颜色统一跟随主题） ── */
-const PATTERNS=[
-  {id:"",name:"无纹理"},
-  {id:"lines",name:"线条"},
-  {id:"grid",name:"方格"},
-  {id:"dots",name:"圆点"},
-  {id:"cross",name:"十字"},
-  {id:"waves",name:"波纹"},
-  {id:"weave",name:"编织"},
-  {id:"veil",name:"雾面"},
-];
-/* 强调色功能下线：清掉历史存值，避免 data-accent 残留把按钮染成旧颜色 */
-try{
-  if(localStorage.getItem('wapi_accent')){
-    localStorage.removeItem('wapi_accent');
-    document.documentElement.removeAttribute('data-accent');
-  }
-}catch(e){}
-function _hexToRgb(h){
-  h=String(h||'').trim().replace('#','');
-  if(h.length===3) h=h.split('').map(c=>c+c).join('');
-  if(!/^[0-9a-fA-F]{6}$/.test(h)) return null;
-  return [parseInt(h.slice(0,2),16),parseInt(h.slice(2,4),16),parseInt(h.slice(4,6),16)];
-}
-function _luminance(rgb){
-  const f=v=>{v/=255; return v<=0.03928? v/12.92 : Math.pow((v+0.055)/1.055,2.4);};
-  return 0.2126*f(rgb[0])+0.7152*f(rgb[1])+0.0722*f(rgb[2]);
-}
-/* ── 自定义主题色：底色 + 按钮色一并推导 ──
-   按钮/强调色由「自定义底色」自动算出主色相、并按底色明暗调好饱和度与亮度，
-   保证与底色同色系、对比度够，不会出现「黄底蓝按钮」这种违和。
-   注意：极简主题的 body 写死了 background-color:#fafafa（优先级高于 --bg），
-   所以这里同时给 <html> 打 data-theme=custom + data-bgmode，由 CSS 接管底色来源。 */
-function _rgbToHsl([r,g,b]){
-  r/=255; g/=255; b/=255;
-  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
-  const l=(mx+mn)/2;
-  if(mx===mn) return [0,0,l*100];
-  const d=mx-mn;
-  const s=l>0.5 ? d/(2-mx-mn) : d/(mx+mn);
-  let h;
-  if(mx===r) h=((g-b)/d+(g<b?6:0));
-  else if(mx===g) h=(b-r)/d+2;
-  else h=(r-g)/d+4;
-  return [h*60, s*100, l*100];
-}
-function _hslToHex(h,s,l){
-  s/=100; l/=100;
-  const k=n=>(n+h/30)%12;
-  const a=s*Math.min(l,1-l);
-  const f=n=>{
-    const c=l-a*Math.max(-1,Math.min(k(n)-3,Math.min(9-k(n),1)));
-    return Math.round(c*255).toString(16).padStart(2,'0');
-  };
-  return '#'+f(0)+f(8)+f(4);
-}
-function _relativeLum(hex){
-  const rgb=_hexToRgb(hex);
-  const f=v=>{v/=255; return v<=0.03928? v/12.92 : Math.pow((v+0.055)/1.055,2.4);};
-  return 0.2126*f(rgb[0])+0.7152*f(rgb[1])+0.0722*f(rgb[2]);
-}
-function _contrast(a,b){
-  const l1=_relativeLum(a), l2=_relativeLum(b);
-  const hi=Math.max(l1,l2), lo=Math.min(l1,l2);
-  return (hi+0.05)/(lo+0.05);
-}
-/* 由底色推导按钮色：保持底色自己的色相；中性底色直接给黑白，
-   彩色底色按明暗收紧饱和 + 校验对比度，保证与底色同系不违和 */
-function _accentFromBg(hex){
-  const base=_hexToRgb(hex);
-  const [h,s]=_rgbToHsl(base);
-  const darkBg = _luminance(base)<=0.42;
-  // 近中性底色（灰/黑/白）→ 按钮走黑白，换色时只有深浅变化
-  if(s < 10){
-    return darkBg ? '#f2f2f2' : '#1d1d1f';
-  }
-  const sat = Math.max(30, Math.min(70, s + (darkBg ? 10 : 6)));
-  let light = darkBg ? 66 : 40;
-  let out = _hslToHex(h, sat, light);
-  let guard = 0;
-  while(_contrast(out, hex) < 2.2 && guard++ < 14){
-    light = darkBg ? light + 2.5 : light - 2.5;
-    if(light < 10 || light > 90) break;
-    out = _hslToHex(h, sat, light);
-  }
-  return out;
-}
-function _accentRgb(hex){
-  const rgb=_hexToRgb(hex);
-  return rgb ? `${rgb[0]},${rgb[1]},${rgb[2]}` : '0,0,0';
-}
-function _applyCustomTheme(bg){
-  const root=document.documentElement;
-  const dark = _luminance(_hexToRgb(bg))<=0.42;
-  const acc = _accentFromBg(bg);
-  root.setAttribute('data-theme','custom');
-  root.setAttribute('data-bgmode', dark?'dark':'light');
-  root.style.setProperty('--bg', bg);
-  root.style.setProperty('--accent', acc);
-  root.style.setProperty('--accent-hover', dark?_hslToHex(_rgbToHsl(_hexToRgb(acc))[0], _rgbToHsl(_hexToRgb(acc))[1], Math.min(88,_rgbToHsl(_hexToRgb(acc))[2]+7))
-                                                    :_hslToHex(_rgbToHsl(_hexToRgb(acc))[0], _rgbToHsl(_hexToRgb(acc))[1], Math.max(12,_rgbToHsl(_hexToRgb(acc))[2]-7)));
-  root.style.setProperty('--accent-rgb', _accentRgb(acc));
-  root.style.setProperty('--accent-soft', `rgba(${_accentRgb(acc)},${dark?0.22:0.12})`);
-  root.style.setProperty('--accent-grad',
-    dark ? `linear-gradient(180deg,${_hslToHex(_rgbToHsl(_hexToRgb(acc))[0],_rgbToHsl(_hexToRgb(acc))[1],Math.min(90,_rgbToHsl(_hexToRgb(acc))[2]+6))},${acc})`
-         : `linear-gradient(180deg,${acc},${_hslToHex(_rgbToHsl(_hexToRgb(acc))[0],_rgbToHsl(_hexToRgb(acc))[1],Math.max(10,_rgbToHsl(_hexToRgb(acc))[2]-6))})`);
-  root.style.setProperty('--accent-glow', `rgba(${_accentRgb(acc)},.55)`);
-  // 按钮上的文字：按按钮本身明暗决定黑/白
-  root.style.setProperty('--accent-fg', _luminance(_hexToRgb(acc))>0.55 ? '#101010' : '#ffffff');
-}
-function _clearCustomTheme(){
-  const root=document.documentElement;
-  ['--bg','--accent','--accent-hover','--accent-rgb','--accent-soft',
-   '--accent-grad','--accent-glow','--accent-fg'].forEach(v=>root.style.removeProperty(v));
-  root.removeAttribute('data-bgmode');
-  root.removeAttribute('data-theme');
-}
-function currentCustomBg(){ try{ return localStorage.getItem('wapi_custom_bg')||''; }catch(e){ return ''; } }
-function applyCustomBg(c){
-  const hex=c?('#'+String(c).replace('#','').toLowerCase()):'';
-  const rgb=hex?_hexToRgb(hex):null;
-  if(rgb){
-    _applyCustomTheme(hex);          // 底色 + 按钮色一并推导
-    try{ localStorage.setItem('wapi_custom_bg',hex); }catch(e){}
-  }else{
-    // 取消自定义：回到之前选中的四款主题之一
-    const back=(()=>{ try{ return localStorage.getItem('wapi_theme')||'mono-light'; }catch(e){ return 'mono-light'; } })();
-    applyTheme(back);
-    try{ localStorage.removeItem('wapi_custom_bg'); }catch(e){}
-  }
-  renderBgPick();
-}
-function applyCustomHex(v){
-  const rgb=_hexToRgb(v);
-  if(!rgb){ renderBgPick(); toast('色值格式不对，形如 #4a7dff'); return; }   // 非法输入：还原显示 + 提示（与 clampLimit 行为一致）
-  applyCustomBg('#'+String(v).replace('#','').toLowerCase());
-}
-/* 自定义底色如何适配卡片与文字：
-   - data-bgmode=light/dark 负责「文字/输入框/分隔线」等语义
-   - 卡片/工具栏跟随底色明暗半透明化，浮在底色上而不是贴一块纯色 */
-function resetCustomBg(){ applyCustomBg(''); }
-function themeBaseBg(){
-  // 主题自身基底色：用于「未自定义」时取色器/预览的展示值
-  try{
-    const probe=document.createElement('div');
-    probe.style.cssText='position:absolute;left:-9999px;top:0;width:0;height:0;background-color:var(--bg)';
-    document.body.appendChild(probe);
-    const v=getComputedStyle(probe).backgroundColor; probe.remove();
-    const m=v.match(/\d+/g);
-    if(m&&m.length>=3) return '#'+[0,1,2].map(i=>Number(m[i]).toString(16).padStart(2,'0')).join('');
-  }catch(e){}
-  return '#fafafa';
-}
-function renderBgPick(){
-  const cur=currentCustomBg();
-  const customTheme=currentTheme()==='custom';
-  // 显示值永远等于「页面现在的真实底色」，绝不允许和主题对不上：
-  // 预设主题 → 该主题底色；自定义 → 已选的色（未选则空着等用户调）
-  const shown = customTheme ? (cur || themeBaseBg()) : themeBaseBg();
-  const el=document.getElementById('bgPick');
-  if(el) el.value=shown;
-  const hexEl=document.getElementById('bgHex');
-  if(hexEl){
-    if(document.activeElement!==hexEl){
-      hexEl.value = (customTheme && cur) ? cur.toUpperCase() : shown.toUpperCase();
-    }
-    hexEl.placeholder = customTheme && !cur ? '拖动滑块' : '';
-    hexEl.readOnly = false;   // 随时可改：一改就自动进入自定义主题
-  }
-  const pv=document.getElementById('pickerFace');
-  if(pv) pv.style.setProperty('--pick-color',shown);
-  const rs=document.getElementById('bgResetBtn');
-  if(rs) rs.disabled = !cur;
-  const row=document.getElementById('customBgRow');
-  if(row) row.classList.toggle('is-active', customTheme);
-  const ctrl=document.querySelector('#customBgRow .setup-control');
-  if(ctrl) ctrl.classList.remove('locked');
-  const nat=document.getElementById('bgPick');
-  if(nat) nat.disabled = false;
-  renderMiniPicker(shown);
-}
-
-/* ── 迷你调色板：应用内自绘，不再弹系统那个又大又丑的原生取色器 ──
-   预设色块 + 明度/色相两条渐变滑杆 + 「更多颜色…」兜底原生吸管 */
-const MP_PRESETS=[
-  ['#ffffff','纯白'],['#f5f5f7','浅灰'],['#eceff5','雾蓝'],['#f6f2ea','米白'],
-  ['#f3e8dc','暖沙'],['#e7f0ea','淡青'],['#efeafa','淡紫'],['#f8ecec','淡粉'],
-  ['#e1ecf7','天蓝'],['#e9e5da','燕麦'],['#dfe6df','苔绿'],['#e8e4ef','藕紫'],
-  ['#3a3f47','青灰'],['#101826','深海'],['#1c1a17','暖黑'],['#050505','纯黑'],
-];
-let _mpHsl=[0,0,96];
-function _mpSync(h,s,l){
-  _mpHsl=[h,s,l];
-  const hex=_hslToHex(h,s,l).toUpperCase();
-  const light=document.getElementById('mpLight');
-  if(light){
-    // 滑杆本体画成当前色相/饱和下的明度渐变，拖动所见即所得
-    light.style.setProperty('--mp-from',_hslToHex(h,s,8));
-    light.style.setProperty('--mp-to',_hslToHex(h,s,96));
-    light.value=Math.round(l);
-  }
-  const hueEl=document.getElementById('mpHue');
-  if(hueEl) hueEl.value=Math.round(h);
-  const hexEl=document.getElementById('mpHex');
-  if(hexEl) hexEl.textContent=hex;
-  document.querySelectorAll('#mpPresets .mp-dot').forEach(d=>{
-    d.classList.toggle('on', d.dataset.hex.toUpperCase()===hex);
-  });
-}
-function renderMiniPicker(shown){
-  const rgb=_hexToRgb(shown||'#ffffff');
-  if(rgb) _mpHsl=_rgbToHsl(rgb);
-  const host=document.getElementById('mpPresets');
-  if(host && !host.children.length){
-    host.innerHTML=MP_PRESETS.map(([v,n])=>
-      `<button type="button" class="mp-dot" data-hex="${v}" title="${n} ${v}" aria-label="${n}"
-        style="--dot:${v}" onclick="pickMiniColor('${v}')"></button>`).join('');
-  }
-  _mpSync(_mpHsl[0],_mpHsl[1],_mpHsl[2]);
-}
-/* 只动滑块就是「切到自定义主题」：第一次拖动时若还在预设主题，
-   先切到自定义模式，之后底色的变化完全由滑块驱动 */
-function _ensureCustomTheme(){
-  if(document.documentElement.getAttribute('data-theme') !== 'custom'){
-    // 必须先切主题再写颜色：applyTheme('custom') 会清掉内联色，
-    // 顺序反了会把刚写入的底色一起清掉（表现为「拖了滑块没反应」）
-    applyTheme('custom');
-  }
-}
-function pickMiniColor(hex){
-  const rgb=_hexToRgb(hex);
-  if(rgb) _mpHsl=_rgbToHsl(rgb);
-  applyCustomBg('#'+String(hex).replace('#','').toLowerCase());
-}
-function toggleMiniPicker(ev){
-  // 用 pointerdown + 同步 preventDefault：不让这次事件继续走到 document 的
-  // 「点外面就收起」监听，否则会「开→立刻关」→ 表现为「点一下闪一下就没了」
-  if(ev){ ev.preventDefault(); ev.stopPropagation(); }
-  // 任何时候都能开调色板：只要开始拖滑块就自动切到「自定义」主题，
-  // 不再出现「主题说极简白、背景却是深色」这种自相矛盾的状态
-  const box=document.getElementById('miniPicker');
-  const btn=document.getElementById('bgSwatch');
-  if(!box) return;
-  const willOpen=box.hidden;
-  box.hidden=!willOpen;
-  if(btn) btn.setAttribute('aria-expanded', String(willOpen));
-  if(willOpen) renderMiniPicker(currentCustomBg()||themeBaseBg());
-}
-function closeMiniPicker(){
-  const box=document.getElementById('miniPicker');
-  if(box) box.hidden=true;
-  const btn=document.getElementById('bgSwatch');
-  if(btn) btn.setAttribute('aria-expanded','false');
-}
-function openNativePicker(){
-  const el=document.getElementById('bgPick');
-  if(!el) return;
-  // display:none 的 input 不能 showPicker，临时挂出来再弹
-  el.classList.remove('sr-color');
-  if(el.showPicker){
-    try{ el.showPicker(); el.classList.add('sr-color'); return; }
-    catch(e){}
-  }
-  el.click();
-  el.classList.add('sr-color');
-}
-function _mpBind(){
-  const light=document.getElementById('mpLight');
-  const hue=document.getElementById('mpHue');
-  if(light) light.addEventListener('input',()=>{
-    _ensureCustomTheme();
-    pickMiniColor(_hslToHex(+document.getElementById('mpHue').value, _mpHsl[1], +light.value));
-  });
-  if(hue) hue.addEventListener('input',()=>{
-    _ensureCustomTheme();
-    // 无彩底色（纯白/黑/灰，s≈0）下拖「色相」输出恒为灰——滑杆像坏了；
-    // 拖色相即视为想要彩色，饱和度兜底抬到 45（2026-11-01 审计 UI-13）
-    const s=_mpHsl[1]<12?45:_mpHsl[1];
-    pickMiniColor(_hslToHex(+hue.value, s, +document.getElementById('mpLight').value));
-  });
-  document.addEventListener('click',e=>{
-    const box=document.getElementById('miniPicker');
-    if(!box || box.hidden) return;
-    // 面板内部（预设/滑杆/更多颜色）点击都不收起；点色块本身交给 toggle
-    if(box.contains(e.target) || e.target.closest('#bgSwatch')) return;
-    closeMiniPicker();
-  });
-  document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeMiniPicker(); });
-}
-if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_mpBind);
-else _mpBind();
-function currentPattern(){try{return localStorage.getItem('wapi_pattern')||''}catch(e){return ''}}
-function applyPattern(id){
-  if(id)document.documentElement.setAttribute('data-pattern',id);
-  else document.documentElement.removeAttribute('data-pattern');
-  try{localStorage.setItem('wapi_pattern',id)}catch(e){}
-  renderPatternChips();
-}
-function renderPatternChips(){
-  const host=document.getElementById('patternChips');
-  if(!host) return;
-  const cur=currentPattern();
-  host.innerHTML=PATTERNS.map(x=>
-    `<button type="button" class="${x.id===cur?'on':''}" onclick="applyPattern('${x.id}')" aria-pressed="${x.id===cur}">${x.name}</button>`).join('');
-}
-document.addEventListener('DOMContentLoaded',()=>{renderThemeChips();renderPatternChips();renderBgPick();});
+/* ── 主题：黑白两套（背景纹理/自定义底色/强调色已全部下线） ── */
+document.addEventListener("DOMContentLoaded",()=>{if(window.renderThemeChips)renderThemeChips();});
 function openRowMenu(btn,force){
   // 单例浮层：把 .row-menu 挂到 body 并按 ⋯ 按钮位置 fixed 定位。
   // 留在原地会被 .tbl-scroll 的 overflow:auto 裁剪成一条窄缝（之前踩过的坑），
@@ -2903,46 +2638,23 @@ window.addEventListener('scroll',()=>closeRowMenus(),true);
 window.addEventListener('resize',()=>closeRowMenus());
 
 
-/* ── 主题系统：五种 —— 四个预设 + 自定义（自定义=自己选底色的主题）
-   主题切换时按钮色始终由主题本身决定（极简=黑白、液态=蓝、自定义=按底色推导同色系）── */
+/* ── 主题系统：只保留白 / 黑两套 ── */
 const THEMES=[
-  {id:'mono-light',name:'极简白', sw:'#ffffff', dark:false},
-  {id:'mono-dark', name:'极简黑', sw:'#050505', dark:true},
-  {id:'light',      name:'液态浅色', sw:'#e7edf7', dark:false},
-  {id:'dark',       name:'液态深色', sw:'#0d1015', dark:true},
+  {id:'light',name:'白色', sw:'#ffffff', dark:false},
+  {id:'dark', name:'黑色', sw:'#050505', dark:true},
 ];
-const CUSTOM_THEME={id:'custom',name:'自定义'};
-function isDarkTheme(t){
-  if(t==='custom') return _luminance(_hexToRgb(currentCustomBg()||themeBaseBg()))<=0.42;
-  const th=THEMES.find(x=>x.id===t); return th?th.dark:false;
-}
+function isDarkTheme(t){ const th=THEMES.find(x=>x.id===t); return th?th.dark:false; }
 function currentTheme(){
   const t=document.documentElement.getAttribute('data-theme');
-  if(t==='custom') return 'custom';
-  return THEMES.some(x=>x.id===t)?t:'mono-light';
+  return THEMES.some(x=>x.id===t)?t:'light';
 }
 function applyTheme(t){
+  if(!THEMES.some(x=>x.id===t)) t='light';
   const root=document.documentElement;
-  if(t==='custom'){
-    // 选「自定义」不预设任何颜色：进入自定义模式，等用户拖滑块/填色值才接管背景
-    _clearCustomTheme();
-    root.setAttribute('data-theme','custom');
-    try{ localStorage.setItem('wapi_theme','custom'); }catch(e){}
-    renderThemeChips();
-    renderBgPick();
-    tuneGlass(isDarkTheme('custom'));
-    document.body.classList.add('theme-fade');
-    clearTimeout(applyTheme._t);
-    applyTheme._t=setTimeout(()=>document.body.classList.remove('theme-fade'),460);
-    return;
-  }
-  if(!THEMES.some(x=>x.id===t)) t='mono-light';
-  _clearCustomTheme();                    // 摘掉自定义内联色与 data-bgmode
   root.setAttribute('data-theme',t);
   try{ localStorage.setItem('wapi_theme',t); }catch(e){}
   tuneGlass(isDarkTheme(t));
   renderThemeChips();
-  renderBgPick();
   document.body.classList.add('theme-fade');
   clearTimeout(applyTheme._t);
   applyTheme._t=setTimeout(()=>document.body.classList.remove('theme-fade'),460);
@@ -2951,29 +2663,13 @@ function renderThemeChips(){
   const host=document.getElementById('themeChips');
   if(!host) return;
   const cur=currentTheme();
-  const custom=currentCustomBg();
-  // 自定义项：没设过色时显示棋盘格（表示"还没选"），设过色就显示该色
   host.innerHTML=THEMES.map(x=>{
     const on=x.id===cur;
     return `<button type="button" class="theme-opt${on?' on':''}" onclick="applyTheme('${x.id}')" aria-pressed="${on}">`
       +`<span class="to-swatch" style="background:${x.sw}"></span><span class="to-name">${x.name}</span>`
       +`<span class="to-tick" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg></span>`
       +`</button>`;
-  }).join('') + (()=>{
-    const on=cur==='custom';
-    const fill = custom
-      ? `background:${custom}`
-      : 'background:repeating-conic-gradient(rgba(0,0,0,.12) 0% 25%,transparent 0% 50%) 50%/5px 5px,#fff';
-    return `<button type="button" class="theme-opt${on?' on':''}" onclick="applyTheme('custom')" aria-pressed="${on}">`
-      +`<span class="to-swatch${custom?'':' empty'}" style="${fill}"></span><span class="to-name">自定义</span>`
-      +`<span class="to-tick" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg></span>`
-      +`</button>`;
-  })();
-  // 自定义底色输入框只在「自定义」主题下可编辑
-  const row=document.getElementById('customBgRow');
-  if(row) row.classList.toggle('is-active', cur==='custom');
-  const ctrl=document.querySelector('#customBgRow .setup-control');
-  if(ctrl) ctrl.classList.toggle('locked', cur!=='custom');
+  }).join('');
 }
 /* ── 液玻璃（hyalite）：悬浮表面的边缘折射 ── */
 function glassOpts(dark){

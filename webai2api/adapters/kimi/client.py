@@ -311,7 +311,25 @@ def _internal_models(
     调用完全失效；CHAT 场景正常。
     """
     m = (model or "").strip().lower()
-    if m in _MODEL_CANDIDATES:
+    # 外置配置优先：data/models.json 的 internal_map 可为新模型指定内部 ID，
+    # 无需改代码/重打包。scenario 按已知内部 ID 集合推断。
+    configured = ""
+    try:
+        from ... import models_config
+
+        mapped = models_config.internal_id(model or "")
+        if mapped and mapped != (model or "").strip():
+            configured = mapped
+    except Exception:  # noqa: BLE001
+        pass
+    if configured:
+        lo = configured.lower()
+        scenario = (_SCENARIO_AGENT if lo in _INTERNAL_AGENT_IDS
+                    else _SCENARIO_CHAT)
+        cands = [(configured, scenario)]
+        if m in _MODEL_CANDIDATES:
+            cands += [c for c in _MODEL_CANDIDATES[m] if c[0] != configured]
+    elif m in _MODEL_CANDIDATES:
         cands = list(_MODEL_CANDIDATES[m])
     elif m in _INTERNAL_AGENT_IDS:
         cands = [(m, _SCENARIO_AGENT)]

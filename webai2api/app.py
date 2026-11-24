@@ -88,6 +88,13 @@ def start_session_cleaner(registry: ProviderRegistry, logger: logging.Logger,
 
 def build_app(store: Store, registry: ProviderRegistry, logger: logging.Logger) -> FastAPI:
     app = FastAPI(title="webai2api", version=__version__)
+    # 模型发现器：绑定 Store 并注册（外置清单的「刷新模型」用）
+    try:
+        from .model_discovery import bind_store, register_all
+        bind_store(store)
+        register_all()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("模型发现器注册失败（不影响主流程）: %s", exc)
     login_mgr = LoginManager(store, registry, logger)
     recent_errors: list[dict] = []
     # 千问中继内存看护（单例守护线程；超限且空闲时回收，见 qwen_relay）
