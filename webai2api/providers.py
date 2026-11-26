@@ -8,6 +8,7 @@ from .adapters.deepseek.pool import build_pool as build_deepseek_pool
 from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
 from .adapters.qwen.pool import build_pool as build_qwen_pool
+from .adapters.cantrust.pool import build_pool as build_cantrust_pool
 from .store import Store
 from . import models_config
 
@@ -19,12 +20,14 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "chatglm": {"context": 1_000_000, "output": 128_000},
     "kimi": {"context": 262_144, "output": 32_768},
     "qwen": {"context": 262_144, "output": 65_536},
+    "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 MAX_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 1_000_000, "output": 384_000},
     "chatglm": {"context": 1_000_000, "output": 128_000},
     "kimi": {"context": 1_000_000, "output": 65_536},
     "qwen": {"context": 1_000_000, "output": 65_536},
+    "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 
 # 每个 provider 的默认模型清单（账号侧没配置时的兜底）。
@@ -35,10 +38,15 @@ PROVIDER_MODELS: dict[str, list[str]] = {
     "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
     "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
     "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
+    "cantrust": [
+        "ct-deepseek-v4.1-flash", "ct-glm-5.3-flash", "ct-claude-haiku-5.5",
+        "ct-gpt-6-luna", "ct-mimo-v2.6-flash", "ct-hy3",
+    ],
 }
 
 # 模型名前缀 → provider（代码内兜底；运行时以 data/models.json 的 prefixes 为准）。
 MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("ct-", "cantrust"),
     ("glm", "chatglm"),
     ("kimi", "kimi"),
     ("moonshot", "kimi"),
@@ -50,7 +58,7 @@ DEFAULT_PROVIDER = "deepseek"
 
 # 对外可用的平台：DeepSeek / 智谱 / Kimi / 千问。
 # Kimi 走网页版 Connect 协议；千问走每个账号一个隐藏 WebView2 中继（绕阿里风控）。
-PUBLIC_PROVIDERS: tuple[str, ...] = ("deepseek", "chatglm", "kimi", "qwen")
+PUBLIC_PROVIDERS: tuple[str, ...] = ("deepseek", "chatglm", "kimi", "qwen", "cantrust")
 
 
 def infer_provider(model: str | None) -> str:
@@ -118,11 +126,13 @@ class ProviderRegistry:
         self.chatglm = build_chatglm_pool(store, logger)
         self.kimi = build_kimi_pool(store, logger)
         self.qwen = build_qwen_pool(store, logger)
+        self.cantrust = build_cantrust_pool(store, logger)
         self._pools: dict[str, GenericClientPool] = {
             "deepseek": self.deepseek,
             "chatglm": self.chatglm,
             "kimi": self.kimi,
             "qwen": self.qwen,
+            "cantrust": self.cantrust,
         }
 
     def model_catalog(self) -> list[dict]:

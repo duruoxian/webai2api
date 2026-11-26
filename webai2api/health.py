@@ -334,6 +334,43 @@ def _qwen_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
     }, new_token, ""
 
 
+def _cantrust_check(account: dict, timeout: int = 20) -> tuple[str, dict, str, str]:
+    """CanTrustAI：用 API Key 发一个最小 chat 请求验证凭证。
+
+    上游是标准 OpenAI 兼容网关；401/403 交由调用方归类为 authExpired。
+    """
+    from .adapters.cantrust.config import DEFAULT_BASE_URL, build_config
+
+    token = str(account.get("auth_token") or "").strip()
+    if not token:
+        raise RuntimeError("缺少 API Key，请在面板粘贴 ctai_ 开头的 Key")
+    cfg = build_config(_NullStore(), account)
+    body = json.dumps({
+        "model": "deepseek/deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{cfg.base_url or DEFAULT_BASE_URL}/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    with _open_account(account, req, timeout) as r:
+        data = json.load(r)
+    if not isinstance(data, dict) or not data.get("choices"):
+        raise RuntimeError("API Key 有效但响应异常")
+    return "ok", {"uid": token[:10] + "...", "email": "", "nickname": "CanTrustAI"}, "", ""
+
+
+class _NullStore:
+    """build_config 需要一个 get_setting；健康检查用全局默认值即可。"""
+    def get_setting(self, key: str, default: str = "") -> str:
+        return default
+
+
 def check_account(account: dict) -> tuple[str, dict, str, str]:
     provider = account.get("provider", "")
     if provider == "chatglm":
@@ -342,6 +379,8 @@ def check_account(account: dict) -> tuple[str, dict, str, str]:
         return _kimi_check(account)
     if provider == "qwen":
         return _qwen_check(account)
+    if provider == "cantrust":
+        return _cantrust_check(account)
     return _deepseek_check(account)
 
 

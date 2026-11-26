@@ -553,7 +553,7 @@
       <label class="fld"><span>名称</span><input id="accName" placeholder="例如：我的 DeepSeek"></label>
       <label class="fld"><span id="accProviderLabel">平台</span>
         <div class="sel" id="sel-accProvider">
-          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="deepseek">DeepSeek 网页版</option><option value="chatglm">智谱清言（chatglm.cn）</option><option value="kimi">Kimi 网页版（kimi.com）</option><option value="qwen">通义千问（chat.qwen.ai）</option></select>
+          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="deepseek">DeepSeek 网页版</option><option value="chatglm">智谱清言（chatglm.cn）</option><option value="kimi">Kimi 网页版（kimi.com）</option><option value="qwen">通义千问（chat.qwen.ai）</option><option value="cantrust">CanTrustAI（API 网关，填 API Key）</option></select>
           <button type="button" class="sel-btn" onclick="selToggle('accProvider')">
             <span id="lbl-accProvider">DeepSeek 网页版</span>
             <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
@@ -879,7 +879,7 @@ function switchTab(name){
 }
 /* ── 模型清单管理（外置配置，改完不重打包）── */
 let MODEL_CFG=null;
-const MODEL_PROVS={deepseek:'DeepSeek',chatglm:'智谱 GLM',kimi:'Kimi',qwen:'通义千问'};
+const MODEL_PROVS={deepseek:'DeepSeek',chatglm:'智谱 GLM',kimi:'Kimi',qwen:'通义千问',cantrust:'CanTrustAI'};
 async function loadModelsConfig(){
   const box=document.getElementById('modelCfgBox');
   if(!box) return;
@@ -2079,7 +2079,8 @@ function onProviderChange(){
   const hints={
     chatglm:'智谱清言：浏览器登录后会自动抓取 refresh_token（也可在下面手动粘贴）。',
     kimi:'Kimi：浏览器登录后会自动抓取 accessToken（Authorization Bearer；也可手动粘贴）。',
-    qwen:'通义千问：浏览器登录后会自动抓取 access_token（OpenWebUI；也可手动粘贴）。'
+    qwen:'通义千问：浏览器登录后会自动抓取 access_token（OpenWebUI；也可手动粘贴）。',
+    cantrust:'CanTrustAI：把 /dashboard/keys 创建的 ctai_ 开头的 API Key 粘贴到下面的「凭证」框。'
   };
   if(t) t.textContent = hints[p] || 'DeepSeek：浏览器登录后会自动抓取，下面的凭证可以留空。';
 }
