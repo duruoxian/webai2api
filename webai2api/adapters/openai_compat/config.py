@@ -16,6 +16,12 @@ class OpenAICompatConfig:
     api_key: str
     timeout: int = 120
     daily_request_limit: int = 0
+    # 工具协议三态（面板可切，pool.build_config 建池时从 settings 读进来；
+    # 改协议后 registry.refresh() 重建客户端即生效）：
+    #   auto   原生优先 + 文本兜底（默认，现状行为）
+    #   pseudo 强制伪桥接：tools/tool_choice 绝不上游，协议注 system、回复解析
+    #   native 纯透传：只认上游原生 tool_calls（文本标记解析也关）
+    tool_proto: str = "auto"
 
     def _root(self) -> str:
         """接口根地址：容忍用户直接粘了 ``/chat/completions`` 结尾的完整地址。"""

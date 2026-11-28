@@ -115,6 +115,56 @@ def set_provider_enabled(store, provider: str, enabled: bool) -> None:
     )
 
 
+# 自定义站点工具协议的设置键：值为 JSON 对象 {provider: proto}，
+# 存 KV settings 表。三态：auto（原生优先+文本兜底，现状）/ pseudo
+# （强制伪桥接：不给上游发 tools，协议注 system、回复文本解析）/ native
+# （纯透传）。内置五家没有这个概念（它们各有自己的工具链路）。
+COMPAT_TOOL_PROTO_KEY = "compat_tool_proto"
+
+# 合法取值（读侧回退与写侧校验共用一份）
+COMPAT_TOOL_PROTOS = ("auto", "pseudo", "native")
+
+
+def compat_tool_proto(store, prov: str) -> str:
+    """自定义站点工具协议：auto（默认）/ pseudo（强制伪桥接）/ native（纯透传）。
+
+    任何异常/脏数据/非法值都回 auto——工具协议读错顶多走错链路，
+    绝不能把聊天请求打挂；内置平台按约定返回 auto（调用方不应使用）。
+    """
+    prov = str(prov or "").strip()
+    if not prov or prov in STATIC_PROVIDERS:
+        return "auto"
+    try:
+        raw = json.loads(store.get_setting(COMPAT_TOOL_PROTO_KEY, "{}") or "{}")
+    except Exception:  # noqa: BLE001
+        return "auto"
+    if not isinstance(raw, dict):
+        return "auto"
+    val = str(raw.get(prov) or "").strip().lower()
+    return val if val in COMPAT_TOOL_PROTOS else "auto"
+
+
+def set_compat_tool_proto(store, prov: str, proto: str) -> str:
+    """写回协议；非法值抛 ValueError（调用方在端点里转 4xx 语义）。"""
+    prov = str(prov or "").strip()
+    val = str(proto or "").strip().lower()
+    if not prov:
+        raise ValueError("provider 不能为空")
+    if prov in STATIC_PROVIDERS:
+        raise ValueError("内置平台不支持切换工具协议")
+    if val not in COMPAT_TOOL_PROTOS:
+        raise ValueError(f"tool_proto 必须是 {'/'.join(COMPAT_TOOL_PROTOS)} 之一")
+    try:
+        raw = json.loads(store.get_setting(COMPAT_TOOL_PROTO_KEY, "{}") or "{}")
+    except Exception:  # noqa: BLE001
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw[prov] = val
+    store.set_setting(COMPAT_TOOL_PROTO_KEY, json.dumps(raw, ensure_ascii=False))
+    return val
+
+
 def infer_provider(model: str | None) -> str:
     m = (model or "").strip().lower()
     # 运行时读外置配置（支持面板自定义前缀/新平台），失败回退代码内表。

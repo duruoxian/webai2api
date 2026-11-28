@@ -18,13 +18,16 @@ from fastapi.responses import JSONResponse
 
 from . import __version__
 from .providers import (
+    COMPAT_TOOL_PROTOS,
     MAX_LIMITS,
     PROVIDER_META,
     PROVIDER_MODELS,
     STATIC_PROVIDERS,
     ProviderRegistry,
+    compat_tool_proto,
     infer_provider,
     provider_disabled_set,
+    set_compat_tool_proto,
     set_provider_enabled,
 )
 from .store import Store
@@ -327,6 +330,13 @@ def create_admin_router(
         api_key = str(b.get("api_key") or "").strip()
         if not base_url.startswith(("http://", "https://")):
             return {"ok": False, "error": "地址必须以 http:// 或 https:// 开头"}
+        # 工具协议三态（可选）：显式指定则校验后以请求为准
+        req_proto = str(b.get("tool_proto") or "").strip().lower()
+        if req_proto and req_proto not in COMPAT_TOOL_PROTOS:
+            return {
+                "ok": False,
+                "error": f"tool_proto 必须是 {'/'.join(COMPAT_TOOL_PROTOS)} 之一",
+            }
 
         # 先探测模型：这是「自动识别该站模型」的入口；失败才用请求里手填的清单
         probe = OpenAICompatClient(
@@ -346,6 +356,23 @@ def create_admin_router(
                          "请在 models 里手填至少一个模型名",
             }
 
+        # 顺手探测工具支持：发一个带最小 tools 的最小请求，短超时全兜底。
+        # 明确 4xx（多半是 chat-only API 不认 tools）且用户没指定协议时，
+        # 直接落 pseudo——省得用户接完站还得手动解释「这站不支持工具」。
+        tool_support = await run_in_threadpool(
+            _probe_tool_support,
+            OpenAICompatConfig(
+                provider=prov, base_url=base_url, api_key=api_key
+            ).chat_url,
+            api_key,
+            models[0],
+        )
+        if req_proto:
+            await run_in_threadpool(set_compat_tool_proto, store, prov, req_proto)
+        elif tool_support is False:
+            await run_in_threadpool(set_compat_tool_proto, store, prov, "pseudo")
+        actual_proto = await run_in_threadpool(compat_tool_proto, store, prov)
+
         acc = await run_in_threadpool(
             store.add_account,
             prov,
@@ -362,6 +389,8 @@ def create_admin_router(
             "account": _safe_account(acc),
             "models": models,
             "probed": probed,
+            "tool_support": tool_support,
+            "tool_proto": actual_proto,
         }
 
     @router.get("/providers")
@@ -397,6 +426,37 @@ def create_admin_router(
         await run_in_threadpool(set_provider_enabled, store, prov, enabled)
         logger.info("供应商开关：%s → %s", prov, "启用" if enabled else "停用")
         return {"ok": True, "provider": prov, "enabled": enabled}
+
+    @router.post("/providers/toolproto")
+    async def set_tool_proto(request: Request):
+        """自定义站点工具协议切换：auto / pseudo / native。
+
+        改完立即触发该平台的池刷新——GenericClientPool.refresh() 会重跑
+        build_config（其中从 settings 读最新协议），运行中的客户端即刻按
+        新协议工作，无需重启程序。内置五家没有这个概念，一律拒绝。
+        """
+        g = _guard(request)
+        if g:
+            return g
+        b = await _json(request)
+        if b is None:
+            return {"ok": False, "error": "请求格式错误"}
+        prov = str(b.get("provider") or "").strip().lower()
+        proto = str(b.get("proto") or "").strip().lower()
+        if prov in STATIC_PROVIDERS:
+            return {"ok": False, "error": "内置平台不支持切换"}
+        db_provs = set(await run_in_threadpool(store.list_providers))
+        if prov not in db_provs:
+            return {"ok": False, "error": "未知平台"}
+        if proto not in COMPAT_TOOL_PROTOS:
+            return {
+                "ok": False,
+                "error": f"proto 必须是 {'/'.join(COMPAT_TOOL_PROTOS)} 之一",
+            }
+        await run_in_threadpool(set_compat_tool_proto, store, prov, proto)
+        await run_in_threadpool(registry.refresh, prov)
+        logger.info("工具协议切换：%s → %s", prov, proto)
+        return {"ok": True, "provider": prov, "proto": proto}
 
     @router.put("/accounts/{account_id}")
     async def update_account(account_id: str, request: Request):
@@ -1384,7 +1444,7 @@ def _provider_cards(store, accounts: list[dict]) -> list[dict]:
         if is_custom:
             url = str(rows[0].get("base_url") or "") if rows else ""
         ids = catalog.get(prov) or PROVIDER_MODELS.get(prov) or []
-        cards.append({
+        card = {
             "id": prov,
             "name": name,
             "url": url,
@@ -1397,8 +1457,65 @@ def _provider_cards(store, accounts: list[dict]) -> list[dict]:
                 if a.get("enabled") and str(a.get("health") or "") == "ok"
             ),
             "models": len(ids),
-        })
+        }
+        if is_custom:
+            # 工具协议三态，仅自定义站点携带（内置平台没有此概念，卡片
+            # 缺这个键 = None 语义；前端据此隐藏协议选择器）
+            card["tool_proto"] = compat_tool_proto(store, prov)
+        cards.append(card)
     return cards
+
+
+def _probe_tool_support(chat_url: str, api_key: str, model: str) -> bool | None:
+    """探测自定义站点是否支持 function calling（接入面板用）。
+
+    发一个带最小 tools schema 的最小请求，10 秒短超时、全兜底：
+    HTTP 200 → True；HTTP 4xx（chat-only API 不认 tools）→ False；
+    其它异常（5xx/网络/DNS）→ None（未知，不妄下结论）。
+    """
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "noop",
+                "description": "连通性探测",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }],
+        "max_tokens": 8,
+    }
+    req = urllib.request.Request(
+        chat_url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        try:
+            resp.read()
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        return True
+    except urllib.error.HTTPError as e:
+        try:
+            e.read()
+        except Exception:  # noqa: BLE001
+            pass
+        return False if 400 <= e.code < 500 else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ── opencode 配置辅助 ──────────────────────────────

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>webai2api</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='white'/><path d='M28 68 L50 30 L72 68' stroke='black' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.1">
+<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.2">
 <script>
 /* 主题：只保留白 / 黑两套，首次绘制前定下来避免闪白 */
 (function(){
@@ -31,7 +31,7 @@
 <div id="loginView" class="login-wrap">
   <div class="brand-logo"><svg viewBox="0 0 24 24" fill="none"><path d="M5 18 L12 5 L19 18" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <h1>webai2api</h1>
-  <div class="card hyalite" style="padding:22px">
+  <div class="card hyalite" style="padding:18px">
     <input type="password" id="loginPw" placeholder="密码" onkeydown="if(event.key==='Enter')doLogin()">
     <label class="chk" style="text-align:left;margin:12px 0"><input type="checkbox" id="loginNoPw"> 免密登录</label>
     <button class="btn block" id="loginBtn" onclick="doLogin()">登录</button>
@@ -324,6 +324,28 @@
               <button class="btn gray" onclick="resetQwenSettings()">恢复默认</button>
             </div>
           </div>
+
+          <!-- 自定义站点设置区：只放一行「工具协议」（内置平台 tool_proto=None 维持现状，此块隐藏） -->
+          <div id="customToolSettings" style="display:none">
+            <div class="set-group">
+              <div class="set-group-title">设置</div>
+              <label class="fld"><span>工具协议</span>
+                <div class="sel" id="sel-toolProto">
+                  <select id="toolProto" class="sel-native" onchange="onToolProtoChange()">
+                    <option value="auto">自动（原生优先 + 文本兜底）</option>
+                    <option value="pseudo">强制伪桥接（上游不支持工具时选）</option>
+                    <option value="native">原生透传</option>
+                  </select>
+                  <button type="button" class="sel-btn" onclick="selToggle('toolProto')">
+                    <span id="lbl-toolProto">自动（原生优先 + 文本兜底）</span>
+                    <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+                  </button>
+                  <div class="sel-menu" id="menu-toolProto"></div>
+                </div>
+              </label>
+              <div class="hint">上游支持工具调用时选「自动」即可；接口报工具相关错误再试「强制伪桥接」。</div>
+            </div>
+          </div>
         </div>
       </div>
       <div class="card">
@@ -561,6 +583,20 @@
       </div>
       <label class="fld"><span>API Key</span><input id="accApiKey" placeholder="sk-..."></label>
       <label class="fld"><span>模型（可留空）</span><input id="accModels" placeholder="留空自动探测；多个用英文逗号分隔"></label>
+      <label class="fld"><span>工具协议</span>
+        <div class="sel" id="sel-accToolProto">
+          <select id="accToolProto" class="sel-native" onchange="onAccToolProtoPick()">
+            <option value="auto">自动（原生优先 + 文本兜底）</option>
+            <option value="pseudo">强制伪桥接（上游不支持工具时选）</option>
+            <option value="native">原生透传</option>
+          </select>
+          <button type="button" class="sel-btn" onclick="selToggle('accToolProto')">
+            <span id="lbl-accToolProto">自动（原生优先 + 文本兜底）</span>
+            <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="sel-menu" id="menu-accToolProto"></div>
+        </div>
+      </label>
       <div class="hint" style="margin:0 0 14px">只支持提供 <b>/chat/completions</b> 的标准 API 站。网页版（无 API）不走这条。</div>
     </div>
     <label class="fld"><span>连接方式</span>
@@ -628,7 +664,7 @@
 </div>
 
 <div id="keyDetailModal" class="modal-bg">
-  <div class="modal modal-flex" style="max-width:760px">
+  <div class="modal modal-flex" style="max-width:680px">
     <div class="modal-head">
       <h2 id="kdTitle">Key 详情</h2>
       <div class="sp"></div>
@@ -706,7 +742,7 @@
 </div>
 
 <div id="confirmModal" class="modal-bg">
-  <div class="modal" style="max-width:430px">
+  <div class="modal" style="max-width:380px">
     <div class="modal-head">
       <h2 id="confirmTitle">确认操作</h2>
       <div class="sp"></div>
@@ -720,7 +756,7 @@
 </div>
 
 <div id="disclaimerModal" class="modal-bg">
-  <div class="modal modal-flex" style="max-width:520px">
+  <div class="modal modal-flex" style="max-width:460px">
     <div class="modal-head">
       <h2>使用声明</h2>
       <div class="sp"></div>
@@ -1712,10 +1748,15 @@ function renderProviders(s){
   LAST_PROVIDER_NAMES={};
   list.forEach(p=>{ if(p&&p.id) LAST_PROVIDER_NAMES[p.id]=p.name||p.id; });
   let __sig='';let __rows='';
+  /* 状态点依据：绿=有可用账号；红=有账号确认失效/检查失败；灰=无账号或仅未检查。
+     不能拿「total>0 且 ok==0」当红——未检查的新账号会被误报（2026-11-29 QA）。 */
+  const BAD_ACC_BY_PROV={};
+  (s.accounts||[]).forEach(a=>{ if(a&&(a.health==='expired'||a.health==='error')) BAD_ACC_BY_PROV[a.provider]=(BAD_ACC_BY_PROV[a.provider]||0)+1; });
   list.forEach(p=>{
     const total=Number(p.accounts_total)||0, ok=Number(p.accounts_ok)||0;
     const models=Number(p.models)||0;
-    const dot=ok>0?'ok':(total>0?'bad':'none');
+    const bad=BAD_ACC_BY_PROV[p.id]||0;
+    const dot=ok>0?'ok':(bad>0?'bad':'none');
     const host=displayHost(p.url)||p.id;
     const en=p.enabled!==false;
     __sig+=`${p.id}|${p.name}|${host}|${total}|${ok}|${models}|${dot}|${en?1:0};`;
@@ -1723,7 +1764,7 @@ function renderProviders(s){
       ${provIcon(p.id)}
       <div class="prov-info"><b>${esc(p.name||p.id)}</b>
         <span class="prov-sub">${esc(host)} · ${total} 个账号 · ${models} 个模型</span></div>
-      <span class="pdot ${dot}" title="${ok>0?('可用 '+ok+'/'+total):(total>0?'全部账号异常':'暂无账号')}"></span>
+      <span class="pdot ${dot}" title="${ok>0?('可用 '+ok+'/'+total):(bad>0?'有账号异常':(total>0?'账号待检查':'暂无账号'))}"></span>
       <label class="switch" onclick="event.stopPropagation()" title="${swTitle(en)}">
         <input type="checkbox" ${en?'checked':''} aria-label="启用或停用供应商" onchange="toggleProv('${jsq(p.id)}',this.checked)"><span class="knob"></span></label>
       <span class="prov-arrow">›</span>
@@ -1751,15 +1792,53 @@ function renderProvDetailHead(){
     +'<div class="sp" style="flex:1"></div>'
     +'<label class="switch" title="'+swTitle(en)+'"><input type="checkbox" '+(en?'checked':'')
     +' onchange="toggleProv(\''+jsq(DETAIL_PROV)+'\',this.checked)"><span class="knob"></span></label>';
+  // 自定义站点开着时，工具协议选择随轮询对齐后端生效值
+  const cs=document.getElementById('customToolSettings');
+  if(cs&&cs.style.display!=='none') syncToolProto();
 }
 /* 平台专属设置块：随详情显隐（ID 不变，saveXxxSettings 零改动）；
-   cantrust/自定义站点 v1 无平台设置，整块隐藏 */
+   cantrust/内置平台 tool_proto=None 维持现状（隐藏）；
+   自定义站点额外显示一行「工具协议」（/state.providers[].tool_proto） */
 const PROV_SET_BLOCKS={deepseek:'dsSettings',chatglm:'glmSettings',kimi:'kimiSettings',qwen:'qwenSettings'};
+function provCardOf(pid){
+  const st=LAST_STATE||{};
+  if(!Array.isArray(st.providers)) return null;
+  return st.providers.find(x=>x&&x.id===pid)||null;
+}
 function applyProvSettingsBlock(){
   Object.entries(PROV_SET_BLOCKS).forEach(([k,id])=>{
     const el=document.getElementById(id);
     if(el) el.style.display=(k===DETAIL_PROV)?'':'none';
   });
+  const cs=document.getElementById('customToolSettings');
+  if(cs){
+    const m=provMeta(DETAIL_PROV);
+    cs.style.display=(DETAIL_PROV&&m.custom)?'':'none';
+    if(DETAIL_PROV&&m.custom) syncToolProto();
+  }
+}
+/* 工具协议：值取 card.tool_proto，缺省/旧桩按 auto 显示（不白屏） */
+function toolProtoValue(){
+  const card=provCardOf(DETAIL_PROV);
+  const tp=card&&card.tool_proto?String(card.tool_proto):'auto';
+  return ['auto','pseudo','native'].indexOf(tp)>=0?tp:'auto';
+}
+function syncToolProto(){
+  const sel=document.getElementById('toolProto');
+  if(!sel) return;
+  const host=selEl('toolProto');
+  if(host&&host.classList.contains('open')) return;  // 菜单展开时不回写
+  sel.value=toolProtoValue();
+  selSync('toolProto');
+}
+async function onToolProtoChange(){
+  const sel=document.getElementById('toolProto');
+  const want=sel?sel.value:'auto';
+  try{
+    const j=await api('/providers/toolproto','POST',{provider:DETAIL_PROV,proto:want});
+    if(apiOk(j,'工具协议已保存')){ refresh(); return; }
+    syncToolProto();   // 旧桩/失败：选择回退为当前生效值
+  }catch(e){ syncToolProto(); }
 }
 function openProvDetail(pid){
   DETAIL_PROV=pid;
@@ -2226,6 +2305,9 @@ function openAccModal(acc,presetProv){
   ['accSiteId','accBaseUrl','accApiKey','accModels'].forEach(i=>{
     const el=document.getElementById(i); if(el) el.value='';
   });
+  const tp=document.getElementById('accToolProto');
+  if(tp){ tp.value='auto'; selSync('accToolProto'); }
+  ACC_TOOL_DIRTY=false;
   const pxEl=document.getElementById('accProxy');
   if(pxEl) pxEl.value=acc?(acc.proxy||''):'';
   const eg=acc?(acc.egress||'system'):'system';
@@ -2275,6 +2357,10 @@ function onProviderChange(){
   const cw=document.getElementById('accCustomWrap');
   if(cw) cw.style.display = p==='__custom__' ? '' : 'none';
 }
+/* 自定义站点的工具协议下拉：默认自动；用户手动改过记为显式选择
+   （创建响应 tool_support=false 时只在「没显式选过」才切强制伪桥接） */
+let ACC_TOOL_DIRTY=false;
+function onAccToolProtoPick(){ ACC_TOOL_DIRTY=true; }
 /* ── 主题化确认弹窗：替代原生 confirm()，Promise 风格 ── */
 let _confirmResolve=null,_confirmYes=false;
 let _disclaimerResolve=null;
@@ -2409,11 +2495,25 @@ async function saveAccount(){
     const key=document.getElementById('accApiKey').value.trim();
     const models=document.getElementById('accModels').value.split(',').map(s=>s.trim()).filter(Boolean);
     if(!site||!base){ toast('请填写站点标识与接口地址'); return; }
+    const tpEl=document.getElementById('accToolProto');
+    // 工具协议仅在用户显式选过时才随请求发送（后端约定：字段缺省 + 探测到
+    // 上游不认 tools 时由后端自动落 pseudo）；没动过就不传，留给后端探测
+    const customBody={name:site,account_name:body.name,
+      base_url:base,api_key:key,models};
+    if(ACC_TOOL_DIRTY&&tpEl&&tpEl.value) customBody.tool_proto=tpEl.value;
     toast('正在探测该站模型…');
-    const j=await api('/providers/custom','POST',{name:site,account_name:body.name,
-      base_url:base,api_key:key,models});
+    const j=await api('/providers/custom','POST',customBody);
     if(!apiOk(j))return;
     closeModal('accModal');refresh();
+    // 契约兜底：后端探测后报告该站不支持工具调用——用户没显式选过协议时
+    // 自动切到强制伪桥接并提示；显式选了别的则尊重用户
+    if(j.tool_support===false && !ACC_TOOL_DIRTY){
+      const tp2=document.getElementById('accToolProto');
+      if(tp2) tp2.value='pseudo';
+      if(typeof selSync==='function') selSync('accToolProto');
+      toast('该站不支持工具调用，已选强制伪桥接');
+      return;
+    }
     toast(j.probed?`已接入，识别到 ${(j.models||[]).length} 个模型`:'已接入（模型清单来自手填）');
     return;
   }
@@ -3024,7 +3124,7 @@ ${lines.join(',\n')}
     document.querySelectorAll('.tabpane').forEach(p=>p.classList.toggle('active',p.id==='tab-'+tab0));
   }
   requestAnimationFrame(()=>document.querySelectorAll('.seg').forEach(segSlide));
-  ['accProvider','accEgress'].forEach(selBuild);
+  ['accProvider','accEgress','toolProto','accToolProto'].forEach(selBuild);
   await ensureDisclaimer();
   // 2026-11-28：面板无密码——启动直接进主界面，不再有登录分支
   document.body.classList.add('loading');try{await api('/state');showMain();refresh();loadOcStatus();}catch(e){showLogin();}
