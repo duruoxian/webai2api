@@ -594,7 +594,7 @@ html[data-theme=dark] .modal{border-color:rgba(255,255,255,.10)}
   color:var(--text);margin:14px 0;user-select:all;
 }
 
-.login-wrap{max-width:360px;margin:0 auto;padding:10vh 24px 40px;text-align:center;min-height:100vh;display:flex;flex-direction:column;justify-content:center}
+.login-wrap{max-width:360px;margin:0 auto;padding:10vh 24px 40px;text-align:center;min-height:100vh;display:none;flex-direction:column;justify-content:center}
 .login-wrap .brand-logo{width:60px;height:60px;border-radius:18px;margin:0 auto 20px;
   box-shadow:0 10px 30px -10px rgba(0,0,0,.20)}
 .login-wrap .brand-logo svg{width:32px;height:32px}

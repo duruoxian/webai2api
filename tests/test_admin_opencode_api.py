@@ -97,28 +97,28 @@ def _jsonc(text: str) -> dict:
     return json.loads(api._strip_jsonc_comments(text))
 
 
-# ── 鉴权 ────────────────────────────────────────────
+# ── 鉴权（2026-11-28 契约变更：面板无密码）──────────────
+# /admin/api 仅本机可达（app 中间件强制），token 校验退役。
+# 这三条原是「未登录 → 401」的守卫；现在钉住新契约：无 token 也能访问。
 @pytest.mark.parametrize(
     "path",
     [
         "/admin/api/opencode/status",
     ],
 )
-def test_status_requires_login(client, path):
+def test_status_open_without_token(client, path):
     r = client.get(path)
-    assert r.status_code == 401
-    assert r.json() == {"ok": False, "error": "未登录"}
+    assert r.status_code == 200, r.text
 
 
-def test_connect_requires_login(client):
+def test_connect_open_without_token(client):
     r = client.post("/admin/api/keys/whatever/opencode/connect")
-    assert r.status_code == 401
-    assert r.json()["ok"] is False
+    assert r.status_code != 401, "面板已无密码，不该再被登录墙拦下"
 
 
-def test_disconnect_requires_login(client):
+def test_disconnect_open_without_token(client):
     r = client.post("/admin/api/keys/whatever/opencode/disconnect")
-    assert r.status_code == 401 and r.json()["ok"] is False
+    assert r.status_code != 401, "面板已无密码，不该再被登录墙拦下"
 
 
 # ── 路由：connect ──────────────────────────────────

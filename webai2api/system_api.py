@@ -63,10 +63,8 @@ def create_system_router(store: Store, logger: Logger) -> APIRouter:
     router = APIRouter(prefix="/admin/api")
 
     def _guard(request: Request):
-        from fastapi.responses import JSONResponse
-
-        if not _TOKENS.valid(request.headers.get("x-admin-token", "")):
-            return JSONResponse(status_code=401, content={"ok": False, "error": "未登录"})
+        # 2026-11-28 用户拍板：面板无密码（同 admin_api._guard）。
+        # 本路由全部挂在 /admin/api 前缀下，由中间件限制为本机访问。
         return None
 
     @router.get("/system")

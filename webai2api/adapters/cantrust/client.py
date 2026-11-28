@@ -3,11 +3,14 @@
 上游是标准 OpenAI 兼容 API，但有硬限制：拒绝空 content、拒绝 role=tool、
 不真正产出 tool_calls。本客户端把 agent 协议压平成纯文本对话：
 
-1. 工具清单写进 system prompt，要求模型输出 <<<TOOL_CALL>>>{json}；
+1. 工具清单与调用格式由统一工具层（``tools.pipeline``）注入；
 2. 客户端历史里的 assistant.tool_calls / role=tool 全部渲染成文本轮次，
    避免空 content 触发上游 400；
-3. 上游输出经 tool_bridge.parse_tool_calls 解析成标准 tool_calls；
+3. 上游输出经工具层解析成标准 tool_calls；
 4. tool_choice=required 时若首轮没调用，追加 nudge 重试一次。
+
+与网页版平台的关键差异：上游无状态，**每轮请求都要重新注入工具清单**
+（profile 的 ``inject_scope="request"``），不能只在首轮注入。
 """
 from __future__ import annotations
 
@@ -17,9 +20,9 @@ import uuid
 from logging import Logger
 
 from .. import tool_bridge
+from ...tools.pipeline import ToolPipeline, result_budget
+from ...tools.registry import get_profile
 from .config import CanTrustConfig
-
-TOOL_MARKER = "<<<TOOL_CALL>>>"
 
 
 class CanTrustError(Exception):
@@ -29,30 +32,14 @@ class CanTrustError(Exception):
         self.kind = kind  # auth / rate_limit / content / upstream / internal
 
 
-# ── 工具提示词（对齐 webai2api 各适配器，Qwen 风格行内标记）──
-def _tool_system_prompt(tools: list) -> str:
-    lines = [
-        "You have access to tools. To call a tool, output EXACTLY ONE line in this format and nothing else:",
-        f'{TOOL_MARKER}{{"name":"tool_name","arguments":{{"param":"value"}}}}',
-        "Rules:",
-        "- Output only the tool call line, no explanation before or after.",
-        "- Use only the tool names and parameters defined below.",
-        "- If you don't need a tool, answer normally as plain text.",
-        "",
-        "Available tools:",
-    ]
-    for t in tools or []:
-        fn = t.get("function", t) if isinstance(t, dict) else {}
-        name = fn.get("name") or ""
-        desc = fn.get("description") or ""
-        params = (fn.get("parameters") or {}).get("properties") or {}
-        if not name:
-            continue
-        args = ", ".join(
-            f"{k}:{v.get('type', 'string')}" for k, v in params.items()
-        )
-        lines.append(f"- {name}({args}): {desc}")
-    return "\n".join(lines)
+def _pipeline(payload: dict) -> ToolPipeline:
+    """每个请求一份 pipeline：工具清单、tool_choice、历史都从 payload 来。"""
+    return ToolPipeline(
+        get_profile("cantrust"),
+        tools=payload.get("tools") or [],
+        tool_choice=payload.get("tool_choice"),
+        messages=payload.get("messages") or [],
+    )
 
 
 def _text_of(msg: dict) -> str:
@@ -73,6 +60,8 @@ def _flatten_messages(messages: list, tools: list) -> list[dict]:
     - assistant(空 content + tool_calls) → 文本化的工具调用行
     - role=tool → <tool_result> 块并入 user 轮
     - 其它保持原样（system/user/assistant 文本）
+
+    ``tools`` 只为保持调用方签名一致，压平逻辑本身与工具清单无关。
     """
     id2name = tool_bridge.tool_name_by_id(messages)
     out: list[dict] = []
@@ -94,14 +83,18 @@ def _flatten_messages(messages: list, tools: list) -> list[dict]:
         if role == "tool":
             name = id2name.get(m.get("tool_call_id") or "", m.get("name") or "tool")
             content = _text_of(m) or "（工具执行完成，无输出）"
-            pending_user.append(tool_bridge.render_tool_result(name, content))
+            pending_user.append(
+                tool_bridge.render_tool_result(
+                    name, content, budget=result_budget("cantrust")
+                )
+            )
             continue
         if role == "assistant":
             calls = m.get("tool_calls") or []
             text = _text_of(m)
             if calls:
                 text = (text + "\n" if text else "") + tool_bridge.render_assistant_tool_calls(
-                    calls, "", marker=TOOL_MARKER
+                    calls, "", marker=get_profile("cantrust").marker
                 )
             if text.strip():
                 flush_user()
@@ -193,21 +186,20 @@ class CanTrustClient:
         raise CanTrustError(f"CanTrustAI 请求失败: {last_exc}", 502)
 
     # ── 上游 payload ──
-    def _upstream_payload(self, payload: dict, *, force_tools: bool = False,
-                          extra_user: str = "", stream: bool = False) -> dict:
+    def _upstream_payload(self, payload: dict, pipe: ToolPipeline, *,
+                          force_tools: bool = False, extra_user: str = "",
+                          stream: bool = False) -> dict:
         model = self.config.upstream_model(payload.get("model"))
-        tools = payload.get("tools") or []
-        if payload.get("tool_choice") == "none":
-            tools = []
-        messages = _flatten_messages(payload.get("messages") or [], tools)
-        if tools:
-            sys_prompt = _tool_system_prompt(tools)
-            # 合并已有 system（追加，不覆盖）
-            sys_msgs = [m for m in messages if m.get("role") == "system"]
-            if sys_msgs:
-                sys_msgs[0]["content"] = sys_msgs[0]["content"] + "\n\n" + sys_prompt
-            else:
-                messages.insert(0, {"role": "system", "content": sys_prompt})
+        messages = _flatten_messages(payload.get("messages") or [], pipe.tools)
+        if pipe.active:
+            section = pipe.prepare().system_section
+            if section:
+                # 合并已有 system（追加，不覆盖）
+                sys_msgs = [m for m in messages if m.get("role") == "system"]
+                if sys_msgs:
+                    sys_msgs[0]["content"] = sys_msgs[0]["content"] + "\n\n" + section
+                else:
+                    messages.insert(0, {"role": "system", "content": section})
         if force_tools and extra_user:
             messages.append({"role": "user", "content": extra_user})
         body = {
@@ -223,43 +215,59 @@ class CanTrustClient:
                 body[k] = payload[k]
         return body
 
+    def _wants_nudge(self, payload: dict, pipe: ToolPipeline, calls: list) -> bool:
+        """强制工具调用但没产出：按 profile 决定要不要追加严格指令重试。"""
+        return (
+            not calls
+            and pipe.active
+            and pipe.profile.nudge == "strict"
+            and tool_bridge.is_forced_tool_choice(payload)
+        )
+
     # ── 非流式 ──
     def chat_completion(self, payload: dict) -> dict:
-        tools = payload.get("tools") or []
-        if payload.get("tool_choice") == "none":
-            tools = []
+        pipe = _pipeline(payload)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         model = payload.get("model") or self.config.default_model
 
-        def parse(resp) -> tuple[str, list]:
+        def parse(resp):
             data = json.loads(resp.read().decode("utf-8", "ignore"))
             ch = (data.get("choices") or [{}])[0]
             msg = ch.get("message") or {}
             text = msg.get("content") or ""
-            calls = tool_bridge.parse_tool_calls(
-                text, tools, marker=TOOL_MARKER, limit=1
-            ) if tools else []
-            return text, calls
+            return text, pipe.finish(text)
 
-        resp = self._post(self._upstream_payload(payload))
-        text, calls = parse(resp)
+        resp = self._post(self._upstream_payload(payload, pipe))
+        text, fin = parse(resp)
 
-        # 强制工具调用但未产出：追加 nudge 重试一次
-        if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
+        if self._wants_nudge(payload, pipe, fin.calls):
             nudge = tool_bridge.required_nudge(
-                tag=None, marker=TOOL_MARKER, dsml=False
+                tag=None, marker=pipe.profile.marker, dsml=False
             )
             resp = self._post(
-                self._upstream_payload(payload, force_tools=True, extra_user=nudge)
+                self._upstream_payload(payload, pipe, force_tools=True, extra_user=nudge)
             )
-            text, calls = parse(resp)
-            if not calls:
+            text, fin = parse(resp)
+            if not fin.calls:
                 raise CanTrustError(
                     "CanTrustAI 强制工具调用失败：模型未输出可解析的调用",
                     502, "upstream",
                 )
 
+        # 参数残缺自愈：模型漏必填项时带提示重试一次。残缺调用交给客户端执行
+        # 必然失败，而补一句「你漏了什么」通常一次就能拿回完整调用。
+        if fin.retry_hint and pipe.profile.nudge == "strict":
+            retry = self._post(
+                self._upstream_payload(
+                    payload, pipe, force_tools=True, extra_user=fin.retry_hint
+                )
+            )
+            text2, fin2 = parse(retry)
+            if fin2.calls:
+                text, fin = text2, fin2
+
+        calls = fin.calls
         if calls:
             return {
                 "id": completion_id,
@@ -278,9 +286,7 @@ class CanTrustClient:
                 "usage": _usage(payload, text),
             }
 
-        content = tool_bridge.scrub_marker_fragments(
-            tool_bridge.strip_tool_markup(text, marker=TOOL_MARKER)
-        ).strip() or "（无内容）"
+        content = fin.content or "（无内容）"
         return {
             "id": completion_id,
             "object": "chat.completion",
@@ -296,11 +302,14 @@ class CanTrustClient:
 
     # ── 流式 ──
     def stream_chat_completion(self, payload: dict):
-        """yield `data: {...}\n\n` SSE 帧；工具标记扣住不外泄，收尾解析成 tool_calls。"""
-        tools = payload.get("tools") or []
-        if payload.get("tool_choice") == "none":
-            tools = []
-        forced = bool(tools) and tool_bridge.is_forced_tool_choice(payload)
+        """yield `data: {...}\n\n` SSE 帧；工具标记扣住不外泄，收尾解析成 tool_calls。
+
+        上游本身就是非流式语义（一次性给全文），这里不做逐字切片，只在收尾
+        一次性下发——中间态扣留由工具层的解析/清洗负责。
+        """
+        pipe = _pipeline(payload)
+        forced = pipe.active and tool_bridge.is_forced_tool_choice(payload) \
+            and pipe.profile.nudge == "strict"
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         model = payload.get("model") or self.config.default_model
@@ -342,22 +351,31 @@ class CanTrustClient:
                     usage = ev["usage"]
             return text, usage
 
-        text, usage = collect(self._upstream_payload(payload, stream=True))
-        calls = tool_bridge.parse_tool_calls(
-            text, tools, marker=TOOL_MARKER, limit=1
-        ) if tools else []
+        text, usage = collect(self._upstream_payload(payload, pipe, stream=True))
+        fin = pipe.finish(text)
 
-        if not calls and forced:
+        if not fin.calls and forced:
             nudge = tool_bridge.required_nudge(
-                tag=None, marker=TOOL_MARKER, dsml=False
+                tag=None, marker=pipe.profile.marker, dsml=False
             )
             text, usage = collect(
-                self._upstream_payload(payload, force_tools=True, extra_user=nudge, stream=True)
+                self._upstream_payload(payload, pipe, force_tools=True,
+                                       extra_user=nudge, stream=True)
             )
-            calls = tool_bridge.parse_tool_calls(
-                text, tools, marker=TOOL_MARKER, limit=1
-            )
+            fin = pipe.finish(text)
 
+        # 参数残缺自愈（与 chat_completion 同策略；上游非流式语义，
+        # 此刻还没向客户端吐过正文，重试是安全的）
+        if fin.retry_hint and pipe.profile.nudge == "strict":
+            text2, usage2 = collect(
+                self._upstream_payload(payload, pipe, force_tools=True,
+                                       extra_user=fin.retry_hint, stream=True)
+            )
+            fin2 = pipe.finish(text2)
+            if fin2.calls:
+                text, fin, usage = text2, fin2, usage2
+
+        calls = fin.calls
         if calls:
             for c in calls:
                 yield chunk({
@@ -372,8 +390,6 @@ class CanTrustClient:
             return
 
         # 文本：剥掉标记后一次性下发（上游已是完整文本，逐字切分意义不大）
-        out = tool_bridge.scrub_marker_fragments(
-            tool_bridge.strip_tool_markup(text, marker=TOOL_MARKER)
-        ).strip() or "（无内容）"
+        out = fin.content or "（无内容）"
         yield chunk({"content": out})
         yield chunk({}, finish="stop", usage=usage or _usage(payload, out))

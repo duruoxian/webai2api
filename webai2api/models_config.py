@@ -171,6 +171,64 @@ def reload() -> dict:
     return load(force=True)
 
 
+def _common_model_prefix(ids: list[str]) -> str:
+    """从模型名推断路由前缀：只认以 ``-`` / ``_`` 结尾的公共前缀。
+
+    "fs-1"/"fs-2" → "fs-"（可用）；"q-1" 单项 → 空（不可用，会退到 provider 名）。
+    不推断到分隔符内部（"GLM-5.3"/"GLM-5.3-Flash" 的共同前缀 "GLM-5.3" 会把
+    GLM-5.4 之类挡在外面），宁可保守。
+    """
+    if not ids:
+        return ""
+    head = ids[0]
+    for mid in ids[1:]:
+        while head and not mid.startswith(head):
+            head = head[:-1]
+    return head if head.endswith(("-", "_")) else ""
+
+
+def register_provider(
+    name: str, models: list[str] | None = None, *, prefix: str | None = None
+) -> dict:
+    """登记一个新平台：自动补前缀映射、模型清单与兜底模型。
+
+    新站点接入时最容易漏的两项就是 ``prefixes`` 与 ``fallbacks``：
+    前者漏了模型名会被路由回退到 deepseek（请求打到别的平台），后者漏了
+    ``default_model`` 会返回空串。这里一次性补齐，幂等可重复调用。
+    站点名与模型前缀不同时（provider=``mysite``、模型=``fs-1``），前缀从
+    模型名推断，不必额外配置。
+
+    任何异常都吞掉并返回当前配置——登记失败最多让模型清单晚一步出现，
+    不该把接入流程整体打挂。
+    """
+    prov = str(name or "").strip()
+    out = load(force=True)
+    if not prov:
+        return out
+    try:
+        cfg = json.loads(json.dumps(out))  # deep copy
+        ids = [str(m).strip() for m in (models or []) if str(m).strip()]
+        head = str(prefix or "") or _common_model_prefix(ids) or prov
+        pairs = [list(p) for p in (cfg.get("prefixes") or [])]
+        if not any(str(p[1]) == prov and str(p[0]) == head for p in pairs):
+            # 同一 provider 换前缀（先按名字登记、后发现真实前缀）时替换旧项
+            pairs = [p for p in pairs if str(p[1]) != prov]
+            pairs.append([head, prov])
+        cfg["prefixes"] = pairs
+
+        if ids:
+            cur = cfg.setdefault("models", {}).setdefault(prov, [])
+            for mid in ids:
+                if mid not in cur:
+                    cur.append(mid)
+            if not str((cfg.get("fallbacks") or {}).get(prov) or ""):
+                cfg.setdefault("fallbacks", {})[prov] = ids[0]
+        return save(cfg)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("登记平台 %s 失败: %s", prov, exc)
+        return out
+
+
 def provider_models(provider: str) -> list[str]:
     return list(load().get("models", {}).get(provider, []))
 
@@ -180,11 +238,15 @@ def all_models() -> dict[str, list[str]]:
 
 
 def provider_for(model: str | None) -> str:
-    """模型名 → provider；配置里的 prefixes 优先，否则用默认表，最后 deepseek 兜底。"""
+    """模型名 → provider；配置里的 prefixes 优先，否则用默认表，最后 deepseek 兜底。
+
+    按前缀长度降序匹配：新平台可能用很短的前缀（如 ``q``），顺序遍历会让
+    它抢走已有的长前缀模型名（``qwen-1`` 被判给 ``q``，请求打到错误平台）。
+    """
     m = (model or "").strip().lower()
     cfg = load()
     pairs = cfg.get("prefixes") or DEFAULT_PREFIXES
-    for prefix, prov in pairs:
+    for prefix, prov in sorted(pairs, key=lambda p: -len(str(p[0]))):
         if m.startswith(str(prefix).lower()):
             return str(prov)
     return "deepseek"

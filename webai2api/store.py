@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     device_id    TEXT NOT NULL DEFAULT '',
     settings_token TEXT NOT NULL DEFAULT '',
     cookie       TEXT NOT NULL DEFAULT '',
+    base_url     TEXT NOT NULL DEFAULT '',
     enabled      INTEGER NOT NULL DEFAULT 1,
     note         TEXT NOT NULL DEFAULT '',
     profile      TEXT NOT NULL DEFAULT '{}',
@@ -140,6 +141,9 @@ class Store:
                 c.execute("ALTER TABLE accounts ADD COLUMN health TEXT NOT NULL DEFAULT ''")
             if "checked_at" not in acols:
                 c.execute("ALTER TABLE accounts ADD COLUMN checked_at REAL NOT NULL DEFAULT 0")
+            if "base_url" not in acols:
+                # 自定义 OpenAI 兼容站点的接口根地址（网页版适配器不用）
+                c.execute("ALTER TABLE accounts ADD COLUMN base_url TEXT NOT NULL DEFAULT ''")
             # WAL：读写并发更稳，长期跑不容易被锁住
             try:
                 c.execute("PRAGMA journal_mode=WAL")
@@ -286,21 +290,30 @@ class Store:
             c.execute(
                 """INSERT INTO accounts
                    (id, provider, name, auth_token, device_id, settings_token, cookie,
-                    enabled, note, proxy, egress, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,1,?,?,?,?,?)""",
+                    base_url, enabled, note, proxy, egress, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?)""",
                 (aid, provider, name,
                  credentials.get("auth_token", ""),
                  credentials.get("device_id", ""),
                  credentials.get("settings_token", ""),
                  credentials.get("cookie", ""),
+                 credentials.get("base_url", ""),
                  note, credentials.get("proxy", ""),
                  credentials.get("egress", "system"), t, t),
             )
         return self.get_account(aid)  # type: ignore[return-value]
 
+    def list_providers(self) -> list[str]:
+        """库里出现过的 provider（自定义站点靠它动态建池）。"""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT DISTINCT provider FROM accounts ORDER BY provider"
+            ).fetchall()
+        return [str(r[0]) for r in rows if str(r[0]).strip()]
+
     def update_account(self, account_id: str, **fields: Any) -> None:
         allowed = {"name", "auth_token", "device_id", "settings_token", "cookie",
-                   "enabled", "note", "profile", "proxy", "egress",
+                   "base_url", "enabled", "note", "profile", "proxy", "egress",
                    "health", "checked_at"}
         sets, vals = [], []
         for k, v in fields.items():

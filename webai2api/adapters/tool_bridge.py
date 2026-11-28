@@ -38,6 +38,7 @@ __all__ = [
     "text_of",
     "tool_names",
     "tool_name_by_id",
+    "budget_text",
     "render_tool_result",
     "render_dsml_tool_result",
     "render_dsml_assistant_tool_calls",
@@ -262,9 +263,37 @@ def tool_name_by_id(messages: list) -> dict:
     return out
 
 
-def render_tool_result(name: str, content: str, *, tag: str = "tool_result") -> str:
-    """把一次工具执行结果渲染成模型可读的标签块。"""
-    return f'<{tag} tool="{name}">\n{content}\n</{tag}>'
+def budget_text(content: str, budget: int = 0) -> str:
+    """工具结果按预算截断：保留头尾 + 明确告知原文规模与重读方式。
+
+    网页会话的上下文是有限资源——一次读大文件或长 diff 就把后续轮次挤爆，
+    表现是模型开始「忘事」或直接报超长。截断时保留头尾并写明原文行数：
+    模型需要完整内容时会带行范围再读一次，而不是凭残缺内容瞎猜。
+    budget <= 0 表示不限制。
+    """
+    text = content or ""
+    limit = int(budget or 0)
+    if limit <= 0 or len(text) <= limit:
+        return text
+    if limit < 256:
+        # 预算小到放不下说明文字：只截断，不加长注解（否则注解散文本更碎）
+        return text[:limit] + "\n…[已截断]…"
+    head = int(limit * 0.6)
+    tail = int(limit * 0.25)
+    lines = text.count("\n") + 1
+    marker = (
+        f"\n…[结果过长，已截断：原文 {len(text)} 字符 / {lines} 行，"
+        f"此处保留开头 {head} 与结尾 {tail} 字符。"
+        f"需要更多内容请重新读取指定行范围]…\n"
+    )
+    return text[:head] + marker + text[-tail:]
+
+
+def render_tool_result(
+    name: str, content: str, *, tag: str = "tool_result", budget: int = 0
+) -> str:
+    """把一次工具执行结果渲染成模型可读的标签块（按预算截断）。"""
+    return f'<{tag} tool="{name}">\n{budget_text(content, budget)}\n</{tag}>'
 
 
 # ── DSML（Kimi / 智谱原生工具协议）────────────────────────
@@ -543,9 +572,11 @@ def _dsml_param_value(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def render_dsml_tool_result(name: str, content: str, call_id: str = "") -> str:
+def render_dsml_tool_result(
+    name: str, content: str, call_id: str = "", *, budget: int = 0
+) -> str:
     """工具执行结果渲染成 DSML 块（与调用格式同族，模型训练时见过）。"""
-    safe = (content or "").replace("]]>", "]]]]><![CDATA[>")
+    safe = budget_text(content, budget).replace("]]>", "]]]]><![CDATA[>")
     cid = call_id or "unknown"
     return (
         f'<|DSML|tool_result call_id="{cid}" name="{name}">'
@@ -584,7 +615,8 @@ def render_assistant_tool_calls(
 
 
 def increment_text(
-    messages: list, *, result_tag: str = "tool_result", dsml: bool = False
+    messages: list, *, result_tag: str = "tool_result", dsml: bool = False,
+    budget: int = 0,
 ) -> str:
     """计算本轮应发给网页会话的增量文本。
 
@@ -622,11 +654,13 @@ def increment_text(
             if dsml:
                 parts.append(
                     render_dsml_tool_result(
-                        name, content, m.get("tool_call_id") or ""
+                        name, content, m.get("tool_call_id") or "", budget=budget
                     )
                 )
             else:
-                parts.append(render_tool_result(name, content, tag=result_tag))
+                parts.append(
+                    render_tool_result(name, content, tag=result_tag, budget=budget)
+                )
         elif role == "user":
             t = text_of(m)
             if t.strip():
@@ -1219,3 +1253,60 @@ class SeamTrimmer:
         """续写轮收尾：仍扣着的一段必然是已发尾巴内的逐字复读，丢弃。"""
         self._done = True
         return ""
+
+
+def missing_required(calls: list, tools: list) -> list:
+    """检查工具调用的必填参数是否齐全。
+
+    模型偶尔只给一半参数（``write`` 只给 content 不给 filePath）。这种调用
+    交给客户端执行必然失败，而网页模型往往在被告知「你漏了什么」后一次就
+    补齐——所以先拦下来做一次自愈重试，比让 agent 反复撞错便宜得多。
+
+    返回 ``[{"id", "name", "missing": [...]}]``；arguments 不是合法 JSON 时
+    视为「全部必填都缺」，因为调用方据此重试，比静默放行更安全。
+    """
+    schemas: dict = {}
+    for t in tools or []:
+        if isinstance(t, dict):
+            fn = t.get("function") or t
+            if fn.get("name"):
+                schemas[fn["name"]] = fn
+    out: list = []
+    for c in calls or []:
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") or {}
+        name = fn.get("name") or ""
+        schema = schemas.get(name)
+        if not schema:
+            continue
+        params = schema.get("parameters") or {}
+        required = params.get("required") or []
+        if not required:
+            continue
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            out.append({"id": c.get("id") or "", "name": name,
+                        "missing": list(required)})
+            continue
+        if not isinstance(args, dict):
+            args = {}
+        missing = [k for k in required if k not in args]
+        if missing:
+            out.append({"id": c.get("id") or "", "name": name, "missing": missing})
+    return out
+
+
+def incomplete_hint(missing: list) -> str:
+    """把缺参情况写成给模型看的重试提示（客户端原样作为一轮 user 追加）。"""
+    if not missing:
+        return ""
+    parts = [
+        f"{m.get('name')} 缺少必填参数：{', '.join(m.get('missing') or [])}"
+        for m in missing
+    ]
+    return (
+        "上一次的工具调用参数不完整：" + "；".join(parts)
+        + "。请重新输出一次完整的工具调用，参数名严格按工具定义，不要解释。"
+    )

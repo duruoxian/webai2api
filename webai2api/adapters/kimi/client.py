@@ -23,6 +23,8 @@ from collections import OrderedDict
 from logging import Logger
 
 from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
+from ...tools import prompts as tool_prompts
+from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import KimiConfig
 
 USER_AGENTS = [
@@ -211,41 +213,29 @@ TOOL_INSTRUCTION = r"""【身份与环境（最重要的前提，先读这条）
    DSML 块才算数。
 """
 
+# 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器
+tool_prompts.register_template(
+    "kimi_dsml",
+    lambda tools, profile: TOOL_INSTRUCTION.format(
+        tools=tool_prompts.render_tool_lines(tools, profile.tool_line_style),
+        marker=profile.marker,
+    ),
+)
+
 
 def _tools_prompt(tools: list) -> str:
-    lines = []
-    for t in tools or []:
-        if not isinstance(t, dict):
-            continue
-        fn = t.get("function") or t
-        name = fn.get("name") or ""
-        if not name:
-            continue
-        desc = fn.get("description") or ""
-        params = fn.get("parameters") or {}
-        lines.append(f"- {name}: {desc}")
-        props = (params.get("properties") or {}) if isinstance(params, dict) else {}
-        if props:
-            req = set(params.get("required") or [])
-            for k, v in props.items():
-                typ = (v or {}).get("type", "string")
-                mark = "（必填）" if k in req else ""
-                lines.append(
-                    f"    参数 {k} ({typ}){mark}: {(v or {}).get('description', '')}"
-                )
-    return "\n".join(lines)
+    return tool_prompts.render_tool_lines(tools, "verbose")
 
 
 def _tools_protocol(tools: list) -> str:
     """完整的工具协议说明（清单 + DSML 约定 + 多轮规则）。"""
-    return TOOL_INSTRUCTION.format(tools=_tools_prompt(tools), marker=TOOL_MARKER)
+    return inject_text("kimi", tools)
 
 
 def _inject_tools(messages: list, tools: list) -> list:
-    spec = _tools_prompt(tools)
-    if not spec:
+    instruction = inject_text("kimi", tools)
+    if not instruction:
         return messages
-    instruction = _tools_protocol(tools)
     msgs = list(messages or [])
     for i, m in enumerate(msgs):
         if isinstance(m, dict) and m.get("role") == "system":
@@ -258,23 +248,12 @@ def _inject_tools(messages: list, tools: list) -> list:
 
 
 def _strip_tool_block(text: str) -> str:
-    """剥工具标记：归一降级角括号形态，剥完再扫残余碎片（对齐 GLM/deepseek）。"""
-    text = tool_bridge.normalize_tool_marker(text or "", TOOL_MARKER)
-    out = tool_bridge.strip_tool_markup(text, marker=TOOL_MARKER, dsml=True)
-    out = tool_bridge.scrub_marker_fragments(out)
-    return tool_bridge.strip_truncated_marker_tail(
-        out, [tool_bridge.DSML_TOOL_CALLS_OPEN, TOOL_MARKER]
-    ).strip()
+    """剥工具标记；格式知识统一在 tool profile 里。"""
+    return clean_text("kimi", text)
 
 
 def _parse_tool_calls(text: str, tools: list, require_marker: bool = False) -> list:
-    return tool_bridge.parse_tool_calls(
-        tool_bridge.normalize_tool_marker(text or "", TOOL_MARKER),
-        tools,
-        marker=TOOL_MARKER,
-        dsml=True,
-        require_marker=require_marker,
-    )
+    return parse_calls("kimi", text, tools, require_marker=require_marker)
 
 
 def _tier_for(effort: str, model: str) -> str:
@@ -694,7 +673,9 @@ class KimiWebClient:
         # 多轮关键：最后一条 assistant 之后、上游还没见过的增量。
         # role=tool 的执行结果在这里被渲染成 <tool_result> 发给网页会话，
         # 否则工具结果永远到不了模型眼里，多轮工具链是断的。
-        user_text = tool_bridge.increment_text(messages, dsml=True)
+        user_text = tool_bridge.increment_text(
+            messages, dsml=True, budget=result_budget("kimi")
+        )
 
         # Kimi 网页版的 options.systemPrompt 实测不生效（CHAT/OK_COMPUTER
         # 场景都无视它），客户端的 system 与工具协议必须随首条用户消息
@@ -1198,14 +1179,18 @@ class KimiWebClient:
 
     # ── 对外接口 ───────────────────────────────────────
     def _forced_retry(
-        self, payload: dict, tools: list, first_reply: str = ""
+        self, payload: dict, tools: list, first_reply: str = "", hint: str = ""
     ) -> tuple[str, str, list]:
-        """tool_choice=required 强校验重试：加强指令再问一次（上限 1 次）。
+        """加强指令再问一次（上限 1 次）。
 
+        ``hint`` 为空时用于 tool_choice=required 的强校验；传入
+        ``incomplete_hint`` 则用于「调用可解析但漏必填参数」的自愈。
         返回重试后的 (text, reasoning, calls)；仍解析不出调用则抛
         KimiError——按明确错误返回，而不是静默当普通文本。
         """
-        self.logger.info("Kimi tool_choice=required 首轮未调用工具，加强指令重试一次")
+        self.logger.info(
+            "Kimi 工具调用重试一次（%s）", "参数自愈" if hint else "required 强校验"
+        )
         retry = dict(payload)
         retry["messages"] = list(payload.get("messages") or [])
         if first_reply:
@@ -1217,7 +1202,7 @@ class KimiWebClient:
         retry["messages"].append(
             {
                 "role": "user",
-                "content": tool_bridge.required_nudge(dsml=True),
+                "content": hint or tool_bridge.required_nudge(dsml=True),
             }
         )
         text = reasoning = ""
@@ -1280,6 +1265,20 @@ class KimiWebClient:
 
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
+        # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
+        if calls and tools:
+            hint = tool_bridge.incomplete_hint(
+                tool_bridge.missing_required(calls, tools)
+            )
+            if hint:
+                try:
+                    t2, r2, c2 = self._forced_retry(
+                        payload, tools, first_reply=text, hint=hint
+                    )
+                    if c2:
+                        text, reasoning, calls = t2, r2, c2
+                except KimiError as exc:  # noqa: BLE001
+                    self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
         if not calls and tools and not text.strip() and reasoning.strip():
             # P0 思考双通道：正文可见输出为空时才扫 reasoning 里的完整
             # DSML 块——思考里的草稿调用绝不提取（shell 级误执行风险）
@@ -1397,6 +1396,20 @@ class KimiWebClient:
                     yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
+            else:
+                # 参数残缺自愈：此刻尚未向客户端吐过正文，重试是安全的
+                hint = tool_bridge.incomplete_hint(
+                    tool_bridge.missing_required(calls, tools)
+                )
+                if hint:
+                    try:
+                        t2, r2, c2 = self._forced_retry(
+                            payload, tools, first_reply=text, hint=hint
+                        )
+                        if c2:
+                            text, reasoning, calls = t2, r2, c2
+                    except KimiError as exc:  # noqa: BLE001
+                        self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
             rs = reasoning_bridge.ReasoningStream(
                 legacy=self.config.legacy_reasoning_in_content
             )

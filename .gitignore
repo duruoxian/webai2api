@@ -12,8 +12,10 @@ dist/
 
 # 运行时/敏感文件
 data/
-tools/
+/tools/
 *.db
+# 账号库备份（含凭证），绝不入库
+installed_db_backup_*.zip
 .env
 *.log
 current_port.txt

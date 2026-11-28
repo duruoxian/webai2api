@@ -129,10 +129,10 @@ def create_admin_router(
     toks = _TOKENS
 
     def _guard(request: Request):
-        if not toks.valid(request.headers.get("x-admin-token", "")):
-            return JSONResponse(
-                status_code=401, content={"ok": False, "error": "未登录"}
-            )
+        # 2026-11-28 用户拍板：面板不再有密码/登录页。/admin/api 全部由
+        # app 中间件限制为本机访问（含 Host 白名单防 DNS 重绑定），
+        # 非本机请求根本到不了这里——token 校验随之退役。
+        # /login 端点与 token 签发保留（兼容旧面板的请求形状）。
         return None
 
     async def _json(request: Request) -> dict | None:
@@ -285,6 +285,89 @@ def create_admin_router(
         )
         await run_in_threadpool(registry.refresh, acc.get("provider"))
         return {"ok": True, "account": _safe_account(acc)}
+
+    # ── 自定义站点（OpenAI 兼容）──
+    @router.post("/providers/custom")
+    async def create_custom_provider(request: Request):
+        """填 地址 + Key 就能接入一个新站点：自动探测模型、登记路由、建池。
+
+        只收 OpenAI 兼容站（标准 ``/chat/completions``）。网页版站点（无 API）
+        不能走这条——它们各有自己的登录态与协议，需要专门适配器。
+        """
+        g = _guard(request)
+        if g:
+            return g
+        b = await _json(request)
+        if b is None:
+            return {"ok": False, "error": "请求格式错误"}
+
+        import re as _re
+
+        from . import models_config
+        from .adapters.openai_compat.client import OpenAICompatClient
+        from .adapters.openai_compat.config import OpenAICompatConfig
+        from .providers import STATIC_PROVIDERS
+
+        prov = str(b.get("name") or "").strip().lower()
+        if not _re.fullmatch(r"[a-z][a-z0-9_-]{1,23}", prov):
+            return {"ok": False, "error": "名称需 2-24 位，字母开头，只含小写字母/数字/-/_"}
+        if prov in STATIC_PROVIDERS:
+            return {"ok": False, "error": f"{prov} 是内置平台名，换一个"}
+        base_url = str(b.get("base_url") or "").strip()
+        api_key = str(b.get("api_key") or "").strip()
+        if not base_url.startswith(("http://", "https://")):
+            return {"ok": False, "error": "地址必须以 http:// 或 https:// 开头"}
+
+        # 先探测模型：这是「自动识别该站模型」的入口；失败才用请求里手填的清单
+        probe = OpenAICompatClient(
+            OpenAICompatConfig(provider=prov, base_url=base_url, api_key=api_key),
+            logger,
+        )
+        models = await run_in_threadpool(probe.list_models)
+        probed = bool(models)
+        if not models:
+            models = [
+                str(x).strip() for x in (b.get("models") or []) if str(x).strip()
+            ]
+        if not models:
+            return {
+                "ok": False,
+                "error": "模型清单探测失败（站点无 /models 或 Key 无效），"
+                         "请在 models 里手填至少一个模型名",
+            }
+
+        acc = await run_in_threadpool(
+            store.add_account,
+            prov,
+            b.get("account_name") or prov,
+            {"auth_token": api_key, "base_url": base_url},
+            b.get("note", ""),
+        )
+        await run_in_threadpool(models_config.register_provider, prov, models)
+        await run_in_threadpool(registry.ensure_pool, prov)
+        await run_in_threadpool(registry.refresh, prov)
+        return {
+            "ok": True,
+            "provider": prov,
+            "account": _safe_account(acc),
+            "models": models,
+            "probed": probed,
+        }
+
+    @router.get("/providers")
+    async def list_providers(request: Request):
+        """可用平台：内置五家 + 已接入的自定义站点。"""
+        g = _guard(request)
+        if g:
+            return g
+        from .providers import STATIC_PROVIDERS
+
+        custom = await run_in_threadpool(store.list_providers)
+        return {
+            "ok": True,
+            "builtin": list(STATIC_PROVIDERS),
+            "custom": [p for p in custom if p not in STATIC_PROVIDERS],
+        }
 
     @router.put("/accounts/{account_id}")
     async def update_account(account_id: str, request: Request):

@@ -64,8 +64,10 @@ from .translator import (
 from ...tool_bridge import (
     SEAM_WINDOW,
     SeamTrimmer as _SeamTrimmer,
+    incomplete_hint,
     is_forced_tool_choice,
     keepalive_sleep,
+    missing_required,
 )
 from .citation_utils import CitationStripper, strip_citation_marks
 
@@ -1205,6 +1207,35 @@ class DeepSeekWebClient:
                 message="工具调用强校验失败：重试一次后模型仍未按要求调用工具"
                 "（tool_choice=required）",
             )
+
+        # 参数残缺自愈：调用可解析但漏必填项时，带提示在同一会话重试一次。
+        # 残缺调用交给客户端执行必然失败，而补一句「你漏了什么」通常一次就
+        # 能拿回完整调用。流式 forced 路径复用本方法，因此同样受惠。
+        calls = (
+            (resp.get("choices") or [{}])[0].get("message", {}).get("tool_calls")
+            or []
+        )
+        if calls:
+            hint = incomplete_hint(missing_required(calls, payload.get("tools") or []))
+            if hint:
+                self.logger.info("工具参数残缺，带提示重试一次")
+                retry_payload = dict(payload)
+                retry_payload["messages"] = list(payload.get("messages") or []) + [
+                    {"role": "user", "content": hint}
+                ]
+                retry_resp = self._chat_completion_impl(
+                    retry_payload,
+                    self._resolve_conversation(retry_payload),
+                    completion_id,
+                )
+                retry_calls = (
+                    (retry_resp.get("choices") or [{}])[0]
+                    .get("message", {})
+                    .get("tool_calls")
+                    or []
+                )
+                if retry_calls:
+                    return retry_resp
         return resp
 
     def _chat_completion_impl(

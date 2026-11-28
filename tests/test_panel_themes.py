@@ -107,9 +107,13 @@ def test_no_legacy_pattern_or_accent_css():
 
 
 def test_panel_opens_in_browser_no_webview_window():
-    """面板改由系统浏览器打开（纯后台+托盘），不再创建 pywebview 主窗口。"""
+    """面板改由系统浏览器打开（纯后台+托盘），不再创建 pywebview 主窗口。
+
+    2026-11-28 产品首页上线：默认落点从管理后台(/admin)改为首页(/)，
+    但「系统浏览器打开」这一机制不变——守卫锁机制而非锁字面量。
+    """
     run_py = (ROOT.parent.parent / "run.py").read_text(encoding="utf-8")
-    assert "webbrowser.open(admin_url)" in run_py, "面板应由系统浏览器打开"
+    assert "webbrowser.open(admin_url" in run_py, "面板应由系统浏览器打开"
     assert "run_tray(" in run_py, "主线程应跑托盘常驻"
     assert "webview.create_window(" not in run_py, "不应再创建 WebView2 主窗口"
 

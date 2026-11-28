@@ -19,6 +19,8 @@ import uuid
 from logging import Logger
 
 from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
+from ...tools import prompts as tool_prompts
+from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import GlmConfig
 from .uploader import GlmImageUploader, extract_image_urls
 
@@ -205,38 +207,26 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
    2026-11-01 审计 G-3 补课）。
 """
 
+# 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器
+tool_prompts.register_template(
+    "glm_marker",
+    lambda tools, profile: TOOL_INSTRUCTION.format(
+        tools=tool_prompts.render_tool_lines(tools, profile.tool_line_style),
+        marker=profile.marker,
+    ),
+)
+
 
 def _tools_prompt(tools: list) -> str:
     """把 OpenAI tools 定义压成给模型看的说明。"""
-    lines = []
-    for t in tools or []:
-        if not isinstance(t, dict):
-            continue
-        fn = t.get("function") or t
-        name = fn.get("name") or ""
-        if not name:
-            continue
-        desc = fn.get("description") or ""
-        params = fn.get("parameters") or {}
-        lines.append(f"- {name}: {desc}")
-        props = (params.get("properties") or {}) if isinstance(params, dict) else {}
-        if props:
-            req = set(params.get("required") or [])
-            for k, v in props.items():
-                typ = (v or {}).get("type", "string")
-                mark = "（必填）" if k in req else ""
-                lines.append(
-                    f"    参数 {k} ({typ}){mark}: {(v or {}).get('description', '')}"
-                )
-    return "\n".join(lines)
+    return tool_prompts.render_tool_lines(tools, "verbose")
 
 
 def _inject_tools(messages: list, tools: list) -> list:
     """把工具说明塞进 system（没有 system 就新建一条）。"""
-    spec = _tools_prompt(tools)
-    if not spec:
+    instruction = inject_text("chatglm", tools)
+    if not instruction:
         return messages
-    instruction = TOOL_INSTRUCTION.format(tools=spec, marker=TOOL_MARKER)
     msgs = list(messages or [])
     for i, m in enumerate(msgs):
         if m.get("role") == "system":
@@ -284,31 +274,17 @@ def _collapse_cached_text(content: str, messages: list) -> str:
 
 
 def _strip_tool_block(text: str) -> str:
-    """去掉文本里的工具调用标记（标记 + 其 JSON / DSML 块，跨行也一并删）。
+    """去掉文本里的工具调用标记；格式知识（归一/剥除/残片）统一在 tool profile。
 
     上游会吃 `<`、流会被切碎，标记常以缺角括号/孤立闭合的降级形态出现，
-    精确剥除前先归一形态，剥完再扫一遍残余碎片（对齐 deepseek 零残留）。
+    这些规则现在由工具层统一持有，不再由本适配器维护一份。
     """
-    text = tool_bridge.normalize_tool_marker(text or "", TOOL_MARKER)
-    out = tool_bridge.strip_tool_markup(text, marker=TOOL_MARKER, dsml=True)
-    out = tool_bridge.scrub_marker_fragments(out)
-    return tool_bridge.strip_truncated_marker_tail(
-        out, [tool_bridge.DSML_TOOL_CALLS_OPEN, TOOL_MARKER]
-    ).strip()
+    return clean_text("chatglm", text)
 
 
 def _parse_tool_calls(text: str, tools: list) -> list:
-    """从模型回复里解析工具调用（DSML 优先，再走标记 + 裸 JSON 兜底）。
-
-    先归一降级角括号形态——上游吃 `<` 后标记词还在但括号缺数，
-    归一后 DSML/标记路径才能命中。
-    """
-    return tool_bridge.parse_tool_calls(
-        tool_bridge.normalize_tool_marker(text or "", TOOL_MARKER),
-        tools,
-        marker=TOOL_MARKER,
-        dsml=True,
-    )
+    """从模型回复里解析工具调用（DSML 优先，再走标记 + 裸 JSON 兜底）。"""
+    return parse_calls("chatglm", text, tools)
 
 
 # ── 重复输出去重（问题 3：GLM 回复重复两遍）────────────────
@@ -935,7 +911,9 @@ class ChatGlmWebClient:
                     sum(1 for m in _seen_msgs if m.get("role") == "assistant"),
                     sum(len(_text_of(m)) for m in _seen_msgs),
                 )
-            content = tool_bridge.increment_text(messages, result_tag="tool_result")
+            content = tool_bridge.increment_text(
+                messages, result_tag="tool_result", budget=result_budget("chatglm")
+            )
             if not content.strip():
                 content = _prepare_content(messages)
             content = _collapse_cached_text(content, messages)
@@ -1350,10 +1328,17 @@ class ChatGlmWebClient:
 
     # ── 对外接口 ───────────────────────────────────────
     def _forced_retry(
-        self, payload: dict, tools: list, first_reply: str = ""
+        self, payload: dict, tools: list, first_reply: str = "", hint: str = ""
     ) -> tuple[str, str, list]:
-        """tool_choice=required 强校验重试：加强指令再问一次（上限 1 次）。"""
-        self.logger.info("GLM tool_choice=required 首轮未调用工具，加强指令重试一次")
+        """加强指令再问一次（上限 1 次）。
+
+        ``hint`` 为空时用于 tool_choice=required 强校验；传入
+        ``incomplete_hint`` 则用于「调用可解析但漏必填参数」的自愈。
+        """
+        self.logger.info(
+            "GLM 工具调用重试一次（%s）",
+            "参数自愈" if hint else "required 强校验",
+        )
         retry = dict(payload)
         retry["messages"] = list(payload.get("messages") or [])
         if first_reply:
@@ -1365,7 +1350,7 @@ class ChatGlmWebClient:
         retry["messages"].append(
             {
                 "role": "user",
-                "content": tool_bridge.required_nudge(marker=TOOL_MARKER),
+                "content": hint or tool_bridge.required_nudge(marker=TOOL_MARKER),
             }
         )
         text = reasoning = ""
@@ -1427,6 +1412,20 @@ class ChatGlmWebClient:
         calls = native or (_parse_tool_calls(text, tools) if tools else [])
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
+        # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
+        if calls and tools:
+            hint = tool_bridge.incomplete_hint(
+                tool_bridge.missing_required(calls, tools)
+            )
+            if hint:
+                try:
+                    t2, r2, c2 = self._forced_retry(
+                        payload, tools, first_reply=text, hint=hint
+                    )
+                    if c2:
+                        text, reasoning, calls = t2, r2, c2
+                except GlmError as exc:  # noqa: BLE001
+                    self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
         if calls:
             return {
                 "id": completion_id,
@@ -1536,6 +1535,21 @@ class ChatGlmWebClient:
                     yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
+            else:
+                # 参数残缺自愈：此刻尚未向客户端吐过正文，重试是安全的
+                hint = tool_bridge.incomplete_hint(
+                    tool_bridge.missing_required(calls, payload.get("tools") or [])
+                )
+                if hint:
+                    try:
+                        t2, r2, c2 = self._forced_retry(
+                            payload, payload.get("tools") or [],
+                            first_reply=text, hint=hint,
+                        )
+                        if c2:
+                            text, reasoning, calls = t2, r2, c2
+                    except GlmError as exc:  # noqa: BLE001
+                        self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
             rs = reasoning_bridge.ReasoningStream(
                 legacy=self.config.legacy_reasoning_in_content
             )

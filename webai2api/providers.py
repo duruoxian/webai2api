@@ -9,6 +9,7 @@ from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
 from .adapters.qwen.pool import build_pool as build_qwen_pool
 from .adapters.cantrust.pool import build_pool as build_cantrust_pool
+from .adapters.openai_compat.pool import build_pool as build_compat_pool
 from .store import Store
 from . import models_config
 
@@ -56,9 +57,14 @@ MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
 
 DEFAULT_PROVIDER = "deepseek"
 
-# 对外可用的平台：DeepSeek / 智谱 / Kimi / 千问。
+# 对外可用的平台：DeepSeek / 智谱 / Kimi / 千问 / CanTrustAI。
 # Kimi 走网页版 Connect 协议；千问走每个账号一个隐藏 WebView2 中继（绕阿里风控）。
-PUBLIC_PROVIDERS: tuple[str, ...] = ("deepseek", "chatglm", "kimi", "qwen", "cantrust")
+# 这些是「内置适配器」，需要专门代码；用户自定义的 OpenAI 兼容站点走
+# openai_compat 通用池，不在这里。
+STATIC_PROVIDERS: tuple[str, ...] = (
+    "deepseek", "chatglm", "kimi", "qwen", "cantrust",
+)
+PUBLIC_PROVIDERS: tuple[str, ...] = STATIC_PROVIDERS
 
 
 def infer_provider(model: str | None) -> str:
@@ -134,6 +140,42 @@ class ProviderRegistry:
             "qwen": self.qwen,
             "cantrust": self.cantrust,
         }
+        # 自定义站点：库里出现过、但不在内置表里的 provider，按需建通用池
+        for prov in self._db_providers():
+            if prov not in self._pools:
+                self._ensure_pool(prov)
+
+    def _db_providers(self) -> list[str]:
+        try:
+            return list(self.store.list_providers())
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _ensure_pool(self, provider: str) -> GenericClientPool | None:
+        """给自定义站点建池（内置平台由构造时建好，不走这里）。"""
+        prov = str(provider or "").strip()
+        if not prov:
+            return None
+        pool = self._pools.get(prov)
+        if pool is not None:
+            return pool
+        if prov in STATIC_PROVIDERS:
+            return None
+        try:
+            pool = build_compat_pool(self.store, self.logger, prov)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("自定义站点 %s 建池失败: %s", prov, exc)
+            return None
+        self._pools[prov] = pool
+        return pool
+
+    def ensure_pool(self, provider: str) -> None:
+        """面板新建自定义站点后调用（公开入口）。"""
+        self._ensure_pool(provider)
+
+    def available_providers(self) -> list[str]:
+        """当前已建池的平台（内置五家 + 已接入的自定义站点）。"""
+        return sorted(self._pools)
 
     def model_catalog(self) -> list[dict]:
         """动态模型清单：默认清单 ∪ 账号配置里出现过的模型。
@@ -142,10 +184,9 @@ class ProviderRegistry:
         """
         seen: set[str] = set()
         out: list[dict] = []
-        # 1) 默认清单，但有可用账号的 provider 才展示
+        # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）
         active = {p for p in self._pools if self.store.list_accounts(p)}
-        active = active or set(PUBLIC_PROVIDERS)
-        active &= set(PUBLIC_PROVIDERS)
+        active = active or set(self._pools)
         for prov in active:
             for mid in _all_provider_models().get(prov, []):
                 if mid not in seen:
@@ -179,7 +220,9 @@ class ProviderRegistry:
         # 24 位以上纯小写字母数字 = 智谱智能体 ID
         if len(m) >= 24 and m.isalnum():
             return self.chatglm
-        return self._pools.get(infer_provider(m), self.deepseek)
+        prov = infer_provider(m)
+        pool = self._pools.get(prov) or self._ensure_pool(prov)
+        return pool or self.deepseek
 
     def pick(self, model: str | None, exclude: set[str] | None = None,
              allowed: set[str] | None = None,
@@ -222,6 +265,8 @@ class ProviderRegistry:
 
     def refresh(self, provider: str | None = None) -> None:
         """刷新账号池。指定 provider 时只重建该平台的池（增删账号只需一个）。"""
+        if provider and provider not in self._pools:
+            self._ensure_pool(provider)
         pools = ([self._pools[provider]] if provider in self._pools
                  else self._pools.values())
         for pool in pools:

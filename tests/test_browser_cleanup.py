@@ -78,12 +78,8 @@ def test_cleanup_endpoint_auth_and_result(tmp_path, monkeypatch):
     app = build_app(store, ProviderRegistry(store, logger), logger)
     client = TestClient(app, base_url="http://127.0.0.1:8800", client=("127.0.0.1", 50000))
 
+    # 2026-11-28 契约变更：面板无密码（仅本机可达），无 token 也放行
     r = client.post("/admin/api/browser/cleanup")
-    assert r.status_code in (401, 403), "未登录必须被拦截"
-
-    tok = client.post("/admin/api/login", json={"password": "admin"}).json()["token"]
-    r = client.post("/admin/api/browser/cleanup",
-                    headers={"x-admin-token": tok})
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
     assert "removed" in r.json()

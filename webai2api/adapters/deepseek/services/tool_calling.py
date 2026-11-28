@@ -1528,3 +1528,15 @@ class StreamingToolDetector:
                 if depth == 0:
                     return i + 1
         return -1
+
+
+def profile():
+    """本家工具行为声明（格式知识统一由工具层持有，客户端不再硬编码）。
+
+    deepseek 走 native：解析仍是本模块那套经实战验证的 DSML 内核，工具层
+    只负责白名单、名字归一与参数形状；两套解析函数的合并留到后续版本，
+    这里只建立接缝，不改解析行为。
+    """
+    from ....tools.registry import get_profile
+
+    return get_profile("deepseek")

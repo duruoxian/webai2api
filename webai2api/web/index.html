@@ -553,7 +553,7 @@
       <label class="fld"><span>名称</span><input id="accName" placeholder="例如：我的 DeepSeek"></label>
       <label class="fld"><span id="accProviderLabel">平台</span>
         <div class="sel" id="sel-accProvider">
-          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="deepseek">DeepSeek 网页版</option><option value="chatglm">智谱清言（chatglm.cn）</option><option value="kimi">Kimi 网页版（kimi.com）</option><option value="qwen">通义千问（chat.qwen.ai）</option><option value="cantrust">CanTrustAI（API 网关，填 API Key）</option></select>
+          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="deepseek">DeepSeek 网页版</option><option value="chatglm">智谱清言（chatglm.cn）</option><option value="kimi">Kimi 网页版（kimi.com）</option><option value="qwen">通义千问（chat.qwen.ai）</option><option value="cantrust">CanTrustAI（API 网关，填 API Key）</option><option value="__custom__">＋ 自定义站点（OpenAI 兼容）</option></select>
           <button type="button" class="sel-btn" onclick="selToggle('accProvider')">
             <span id="lbl-accProvider">DeepSeek 网页版</span>
             <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
@@ -563,6 +563,15 @@
       </label>
     </div>
     <div class="hint" id="accCredHint" style="margin:0 0 14px">DeepSeek：浏览器登录后会自动抓取，下面的凭证可以留空。</div>
+    <div id="accCustomWrap" style="display:none">
+      <div class="fld-row">
+        <label class="fld"><span>站点标识</span><input id="accSiteId" placeholder="小写英文，如 myapi（用作模型前缀）"></label>
+        <label class="fld"><span>接口地址</span><input id="accBaseUrl" placeholder="https://api.example.com/v1"></label>
+      </div>
+      <label class="fld"><span>API Key</span><input id="accApiKey" placeholder="sk-..."></label>
+      <label class="fld"><span>模型（可留空）</span><input id="accModels" placeholder="留空自动探测；多个用英文逗号分隔"></label>
+      <div class="hint" style="margin:0 0 14px">只支持提供 <b>/chat/completions</b> 的标准 API 站。网页版（无 API）不走这条。</div>
+    </div>
     <label class="fld"><span>连接方式</span>
       <div class="sel" id="sel-accEgress">
         <select id="accEgress" class="sel-native" onchange="onEgressChange()">
@@ -2038,6 +2047,9 @@ function openAccModal(acc){
   selOpen('accProvider',false);
   selSync('accProvider');
   ['accToken','accDevice','accSettings','accCookie'].forEach(i=>document.getElementById(i).value='');
+  ['accSiteId','accBaseUrl','accApiKey','accModels'].forEach(i=>{
+    const el=document.getElementById(i); if(el) el.value='';
+  });
   const pxEl=document.getElementById('accProxy');
   if(pxEl) pxEl.value=acc?(acc.proxy||''):'';
   const eg=acc?(acc.egress||'system'):'system';
@@ -2080,9 +2092,12 @@ function onProviderChange(){
     chatglm:'智谱清言：浏览器登录后会自动抓取 refresh_token（也可在下面手动粘贴）。',
     kimi:'Kimi：浏览器登录后会自动抓取 accessToken（Authorization Bearer；也可手动粘贴）。',
     qwen:'通义千问：浏览器登录后会自动抓取 access_token（OpenWebUI；也可手动粘贴）。',
-    cantrust:'CanTrustAI：把 /dashboard/keys 创建的 ctai_ 开头的 API Key 粘贴到下面的「凭证」框。'
+    cantrust:'CanTrustAI：把 /dashboard/keys 创建的 ctai_ 开头的 API Key 粘贴到下面的「凭证」框。',
+    __custom__:'自定义站点：填接口地址与 API Key，保存时自动探测该站模型并登记前缀。'
   };
   if(t) t.textContent = hints[p] || 'DeepSeek：浏览器登录后会自动抓取，下面的凭证可以留空。';
+  const cw=document.getElementById('accCustomWrap');
+  if(cw) cw.style.display = p==='__custom__' ? '' : 'none';
 }
 /* ── 主题化确认弹窗：替代原生 confirm()，Promise 风格 ── */
 let _confirmResolve=null,_confirmYes=false;
@@ -2137,17 +2152,10 @@ function openModal(id){
    弹窗失败不阻塞面板（完整声明仍可见于仓库根目录 DISCLAIMER.md）。 */
 async function ensureDisclaimer(){
   try{
+    /* 2026-11-28 用户拍板：首次使用不弹任何东西，直接进总览页。
+       声明文本保留在仓库 DISCLAIMER.md；这里静默记下「已读」。 */
     if(localStorage.getItem('wapi_disclaimer_agreed')) return;
-    const m=document.getElementById('disclaimerModal');
-    const btn=document.getElementById('disclaimerAgree');
-    if(!m||!btn) return;
-    const agreed=await new Promise(resolve=>{
-      _disclaimerResolve=resolve;
-      btn.addEventListener('click',()=>{ _disclaimerResolve=null; resolve(true); },{once:true});
-      openModal('disclaimerModal');
-    });
-    closeModal('disclaimerModal');
-    if(agreed) localStorage.setItem('wapi_disclaimer_agreed','1');
+    localStorage.setItem('wapi_disclaimer_agreed','1');
   }catch(e){ /* 不阻塞面板 */ }
 }
 
@@ -2218,6 +2226,21 @@ async function saveAccount(){
   const c=document.getElementById('accCookie').value.trim();
   const px=document.getElementById('accProxy').value.trim();
   const eg=document.getElementById('accEgress').value;
+  // 自定义站点走专用接口：保存时自动探测模型、登记前缀、建池
+  if(!id && body.provider==='__custom__'){
+    const site=document.getElementById('accSiteId').value.trim().toLowerCase();
+    const base=document.getElementById('accBaseUrl').value.trim();
+    const key=document.getElementById('accApiKey').value.trim();
+    const models=document.getElementById('accModels').value.split(',').map(s=>s.trim()).filter(Boolean);
+    if(!site||!base){ toast('请填写站点标识与接口地址'); return; }
+    toast('正在探测该站模型…');
+    const j=await api('/providers/custom','POST',{name:site,account_name:body.name,
+      base_url:base,api_key:key,models});
+    if(!apiOk(j))return;
+    closeModal('accModal');refresh();
+    toast(j.probed?`已接入，识别到 ${(j.models||[]).length} 个模型`:'已接入（模型清单来自手填）');
+    return;
+  }
   if(t)body.auth_token=t;if(d)body.device_id=d;if(st)body.settings_token=st;if(c)body.cookie=c;
   body.egress=eg;
   if(eg==='custom'&&px)body.proxy=px;
@@ -2839,7 +2862,8 @@ ${lines.join(',\n')}
   requestAnimationFrame(()=>document.querySelectorAll('.seg').forEach(segSlide));
   ['accProvider','accEgress'].forEach(selBuild);
   await ensureDisclaimer();
-  if(TOKEN){document.body.classList.add('loading');try{await api('/state');showMain();refresh();loadOcStatus();}catch(e){showLogin();}}else showLogin();
+  // 2026-11-28：面板无密码——启动直接进主界面，不再有登录分支
+  document.body.classList.add('loading');try{await api('/state');showMain();refresh();loadOcStatus();}catch(e){showLogin();}
   _POLL_TIMER=setInterval(()=>{
     if(document.hidden) return;
     if(document.getElementById('mainView').style.display==='none') return;
