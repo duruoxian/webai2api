@@ -17,7 +17,16 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .providers import MAX_LIMITS, ProviderRegistry, infer_provider
+from .providers import (
+    MAX_LIMITS,
+    PROVIDER_META,
+    PROVIDER_MODELS,
+    STATIC_PROVIDERS,
+    ProviderRegistry,
+    infer_provider,
+    provider_disabled_set,
+    set_provider_enabled,
+)
 from .store import Store
 
 router = APIRouter(prefix="/admin/api")
@@ -229,6 +238,7 @@ def create_admin_router(
             "range": range,
             "version": __version__,
             "accounts": _safe_accounts(accounts),
+            "providers": await run_in_threadpool(_provider_cards, store, accounts),
             "login": {a["id"]: login_mgr.state(a["id"]) for a in accounts},
             "keys": await run_in_threadpool(store.list_keys),
             "models": [m["id"] for m in catalog],
@@ -368,6 +378,25 @@ def create_admin_router(
             "builtin": list(STATIC_PROVIDERS),
             "custom": [p for p in custom if p not in STATIC_PROVIDERS],
         }
+
+    @router.post("/providers/toggle")
+    async def toggle_provider(request: Request):
+        """供应商卡片上的平台级启停开关。"""
+        g = _guard(request)
+        if g:
+            return g
+        b = await _json(request)
+        if b is None:
+            return {"ok": False, "error": "请求格式错误"}
+        prov = str(b.get("provider") or "").strip().lower()
+        # 可操作范围：内置五家 ∪ 库里出现过的自定义站点
+        db_provs = set(await run_in_threadpool(store.list_providers))
+        if prov not in (set(STATIC_PROVIDERS) | db_provs):
+            return {"ok": False, "error": "未知平台"}
+        enabled = _to_bool(b.get("enabled"))
+        await run_in_threadpool(set_provider_enabled, store, prov, enabled)
+        logger.info("供应商开关：%s → %s", prov, "启用" if enabled else "停用")
+        return {"ok": True, "provider": prov, "enabled": enabled}
 
     @router.put("/accounts/{account_id}")
     async def update_account(account_id: str, request: Request):
@@ -1320,6 +1349,56 @@ def _safe_account(a: dict) -> dict:
 
 def _safe_accounts(items: list[dict]) -> list[dict]:
     return [_safe_account(a) for a in items]
+
+
+def _provider_cards(store, accounts: list[dict]) -> list[dict]:
+    """供应商卡片聚合：每平台 {id,name,url,custom,enabled,accounts_total,accounts_ok,models}。
+
+    accounts 是 store.list_accounts() 的原始行（含 base_url）；内置平台官网取
+    PROVIDER_META，自定义站点取首个账号行的 base_url。模型数取 models_config
+    里该平台的清单长度，缺配置时回退 PROVIDER_MODELS。
+    """
+    from . import models_config as _mc
+
+    try:
+        catalog = dict(_mc.load(False).get("models") or {})
+    except Exception:  # noqa: BLE001
+        catalog = {}
+    disabled = provider_disabled_set(store)
+    # 自定义站点 = 账号表 / 库里出现过的、不在内置表里的平台，排序后缀在
+    # 内置五家后面（面板卡片顺序稳定）
+    seen_provs = {str(a.get("provider") or "").strip() for a in accounts}
+    try:
+        seen_provs |= {str(p).strip() for p in store.list_providers()}
+    except Exception:  # noqa: BLE001
+        pass
+    custom = sorted(p for p in seen_provs if p and p not in STATIC_PROVIDERS)
+    cards: list[dict] = []
+    for prov in list(STATIC_PROVIDERS) + custom:
+        rows = [
+            a for a in accounts
+            if str(a.get("provider") or "").strip() == prov
+        ]
+        is_custom = prov not in STATIC_PROVIDERS
+        name, url = PROVIDER_META.get(prov, (prov, ""))
+        if is_custom:
+            url = str(rows[0].get("base_url") or "") if rows else ""
+        ids = catalog.get(prov) or PROVIDER_MODELS.get(prov) or []
+        cards.append({
+            "id": prov,
+            "name": name,
+            "url": url,
+            "custom": is_custom,
+            "enabled": prov not in disabled,
+            "accounts_total": len(rows),
+            # 可用口径与账号池一致：enabled 且 health=ok 才算好号
+            "accounts_ok": sum(
+                1 for a in rows
+                if a.get("enabled") and str(a.get("health") or "") == "ok"
+            ),
+            "models": len(ids),
+        })
+    return cards
 
 
 # ── opencode 配置辅助 ──────────────────────────────

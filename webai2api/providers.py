@@ -1,6 +1,7 @@
 """多 provider 注册表：把 deepseek / chatglm 的账号池统一起来，按模型路由。"""
 from __future__ import annotations
 
+import json
 from logging import Logger
 
 from .adapters.base import AccountClient, GenericClientPool
@@ -65,6 +66,53 @@ STATIC_PROVIDERS: tuple[str, ...] = (
     "deepseek", "chatglm", "kimi", "qwen", "cantrust",
 )
 PUBLIC_PROVIDERS: tuple[str, ...] = STATIC_PROVIDERS
+
+# 平台元数据：面板供应商卡片显示名 + 官网（自定义站点没有，用 base_url）
+PROVIDER_META: dict[str, tuple[str, str]] = {
+    "deepseek": ("DeepSeek", "https://chat.deepseek.com"),
+    "chatglm": ("智谱清言", "https://chatglm.cn"),
+    "kimi": ("Kimi", "https://www.kimi.com"),
+    "qwen": ("通义千问", "https://chat.qwen.ai"),
+    "cantrust": ("CanTrustAI", "https://www.cantrustai.xyz"),
+}
+
+# 平台级启停开关的设置键：值为 JSON 数组（被停用的 provider 名单），
+# 存 KV settings 表，改开关即时生效、无需重启。
+PROVIDER_DISABLED_KEY = "provider_disabled"
+
+
+class ProviderDisabledError(RuntimeError):
+    """平台被面板供应商开关停用（pick() 内部吞掉转 None，网关给友好 503）。"""
+
+    def __init__(self, provider: str) -> None:
+        super().__init__(f"provider {provider} is disabled")
+        self.provider = provider
+
+
+def provider_disabled_set(store) -> set[str]:
+    """读 provider_disabled 设置（JSON 数组）；任何异常按空集处理。"""
+    try:
+        raw = json.loads(store.get_setting(PROVIDER_DISABLED_KEY, "[]") or "[]")
+    except Exception:  # noqa: BLE001
+        return set()
+    if not isinstance(raw, list):
+        return set()
+    return {str(x).strip() for x in raw if str(x).strip()}
+
+
+def set_provider_enabled(store, provider: str, enabled: bool) -> None:
+    """启用/停用平台：从 provider_disabled 名单去掉/加入，排序后写回。"""
+    prov = str(provider or "").strip()
+    if not prov:
+        return
+    cur = provider_disabled_set(store)
+    if enabled:
+        cur.discard(prov)
+    else:
+        cur.add(prov)
+    store.set_setting(
+        PROVIDER_DISABLED_KEY, json.dumps(sorted(cur), ensure_ascii=False)
+    )
 
 
 def infer_provider(model: str | None) -> str:
@@ -177,31 +225,48 @@ class ProviderRegistry:
         """当前已建池的平台（内置五家 + 已接入的自定义站点）。"""
         return sorted(self._pools)
 
+    def is_disabled(self, prov: str) -> bool:
+        """平台是否被面板供应商开关停用。"""
+        return str(prov or "").strip() in provider_disabled_set(self.store)
+
+    def disabled_providers(self) -> list[str]:
+        """被停用的平台名单（排序后，供 /state 与网关判定）。"""
+        return sorted(provider_disabled_set(self.store))
+
     def model_catalog(self) -> list[dict]:
         """动态模型清单：默认清单 ∪ 账号配置里出现过的模型。
 
         以后新增模型只需在账号/设置里配置，无需改代码。
+        停用平台（面板供应商开关）的模型不再对外展示。
         """
         seen: set[str] = set()
         out: list[dict] = []
-        # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）
-        active = {p for p in self._pools if self.store.list_accounts(p)}
-        active = active or set(self._pools)
+        # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）；
+        #    被停用的平台即使还有账号也不展示
+        active = {
+            p for p in self._pools
+            if self.store.list_accounts(p) and not self.is_disabled(p)
+        }
+        active = active or {p for p in self._pools if not self.is_disabled(p)}
         for prov in active:
             for mid in _all_provider_models().get(prov, []):
                 if mid not in seen:
                     seen.add(mid)
                     out.append(self._model_entry(mid, prov))
-        # 2) 用量里实际出现过的模型（说明真的在用）
+        # 2) 用量里实际出现过的模型（说明真的在用）；停用平台的残留也跳过
         try:
             for row in self.store.list_used_models(limit=100):
                 mid = (row.get("model") or "").strip()
                 if len(mid) >= 3 and mid not in seen:
+                    if self.is_disabled(infer_provider(mid)):
+                        continue
                     seen.add(mid)
                     out.append(self._model_entry(mid, infer_provider(mid)))
         except Exception:
             pass
-        return out or MODELS
+        # 全部平台被停用时宁可返回空清单，也不落回静态 MODELS（那会把
+        # 停用平台也亮出去）；没人动开关时保持原兜底。
+        return out or (MODELS if not self.disabled_providers() else [])
 
     @staticmethod
     def _model_entry(mid: str, prov: str) -> dict:
@@ -217,17 +282,28 @@ class ProviderRegistry:
 
     def pool_for_model(self, model: str | None) -> GenericClientPool:
         m = (model or "").strip().lower()
-        # 24 位以上纯小写字母数字 = 智谱智能体 ID
+        # 24 位以上纯小写字母数字 = 智谱智能体 ID（同样受平台开关约束）
         if len(m) >= 24 and m.isalnum():
+            if self.is_disabled("chatglm"):
+                raise ProviderDisabledError("chatglm")
             return self.chatglm
         prov = infer_provider(m)
+        if self.is_disabled(prov):
+            raise ProviderDisabledError(prov)
         pool = self._pools.get(prov) or self._ensure_pool(prov)
         return pool or self.deepseek
 
     def pick(self, model: str | None, exclude: set[str] | None = None,
              allowed: set[str] | None = None,
              prefer: str | None = None) -> AccountClient | None:
-        return self.pool_for_model(model).pick(exclude, allowed=allowed, prefer=prefer)
+        # 平台停用按「没有可用账号」处理：网关首轮选号与两处换号重试
+        # 都走既有 None 分支，无需特判（显式点名账号的 pick_by_id 不受限）。
+        try:
+            return self.pool_for_model(model).pick(
+                exclude, allowed=allowed, prefer=prefer
+            )
+        except ProviderDisabledError:
+            return None
 
     def cooldowns(self) -> dict[str, int]:
         """各账号剩余冷却秒数（跨 provider 合并）。"""

@@ -622,8 +622,14 @@ def test_panels_have_anthropic_snippet_section():
     assert "anthropic-messages" in html, "缺 ZCode 协议指引"
     # 随所选 Key 联动
     assert "buildClaudeSnippet(k?k.key:'')" in html, "片段未跟随 Key 选择刷新"
-    # 「接入」独立 tab 存在（五 tab 变六 tab）
-    assert 'data-tab="connect"' in html and 'id="tab-connect"' in html, "缺「接入」tab"
+    # 2026-11-29 五 tab 改版：独立「接入」tab 退役，两张接入卡并入「Key 与接入」
+    assert 'id="tab-connect"' not in html and 'data-tab="connect"' not in html, (
+        "tab-connect 应已并入「Key 与接入」pane"
+    )
+    keys_pane = html[html.index('id="tab-keys"') : html.index('id="tab-usage"')]
+    assert 'id="claudeSnippet"' in keys_pane and 'id="zcodeSnippet"' in keys_pane, (
+        "Anthropic 接入片段应位于「Key 与接入」pane"
+    )
     # 通用兼容卡模型列表动态生成（不再写死 4 个）
     assert 'id="guideModels"' in html, "缺动态模型列表容器"
 

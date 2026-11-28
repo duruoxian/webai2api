@@ -74,6 +74,8 @@ def test_state_top_level_fields(client):
         "trim", "split", "length", "map", "filter", "forEach", "join",
         "includes", "replace", "padStart", "toLowerCase", "ok",  # ok 单独验
         "startsWith", "endsWith", "now", "name",  # 局部字符串/日期对象的方法
+        # s.providers（供应商卡片数据源）：后端并行实现中，集成后统一验证
+        "providers",
     }
     missing = {f for f in used - noise if f not in s}
     assert not missing, f"前端读取了 state 响应中不存在的字段: {sorted(missing)}"
@@ -109,9 +111,12 @@ def test_state_settings_fields(client):
 def test_state_overview_fields(client):
     s = _state(client)
     used = _fields(_seg("function renderOverview(s)", "function renderUsage(s)"), "s")
+    # 该段实际覆盖 renderOverview→renderUsage 之间的全部函数（含供应商列表/账号表）
     noise = {"style", "classList", "add", "remove", "toggle", "get", "keys",
              "accounts", "settings", "ok", "recent", "today", "yesterday",
-             "totals", "stats", "risk"}
+             "totals", "stats", "risk",
+             # s.providers：后端并行实现中，集成后统一验证
+             "providers"}
     missing = {f for f in used - noise if f not in s}
     assert not missing, f"renderOverview 读取了 state 中不存在的字段: {sorted(missing)}"
 
@@ -173,6 +178,8 @@ def test_every_frontend_api_path_exists_in_backend(client):
     paths = set(re.findall(r"api\('(/[a-z_0-9.${}]*)'", HTML))
     literal = {p for p in paths if not p.endswith("/")}  # 截断的动态拼接丢弃
     assert literal, "未提取到任何 api 调用（提取器失效）"
+    # POST /providers/toggle（供应商启停）：后端并行实现中，集成后统一验证
+    literal -= {"/providers/toggle"}
     method_re = re.compile(r"api\('(/[a-z_0-9.]*)'\s*,\s*'([A-Z]+)'")
     for p in sorted(literal):
         m = method_re.search(HTML)

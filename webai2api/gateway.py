@@ -26,7 +26,7 @@ from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .providers import DEFAULT_MODEL, ProviderRegistry
+from .providers import DEFAULT_MODEL, PROVIDER_META, ProviderRegistry, infer_provider
 from .store import Store
 
 router = APIRouter()
@@ -541,6 +541,17 @@ def create_gateway_router(
             logger.error("选号失败: %s", exc)
             return _error(500, "内部错误：账号池异常", "internal_error")
         if ac is None:
+            # 供应商平台级停用：pick() 对停用平台吞掉 ProviderDisabledError
+            # 返回 None 走到这里；先于冷却检查给出可行动的提示，避免误报
+            # 「账号都在冷却中」。x-account-id 显式点名（pick_by_id）不走
+            # pool_for_model，不受停用限制（专家逃生门）。
+            prov_now = infer_provider(model)
+            if prov_now in registry.disabled_providers():
+                disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
+                return _error(
+                    503, f"「{disp}」已在供应商处停用，可在面板重新开启",
+                    "unavailable",
+                )
             cds = registry.cooldowns()
             wait = max(cds.values()) if cds else 0
             if wait:

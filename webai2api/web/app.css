@@ -978,3 +978,73 @@ body.loading .stat .num small{color:transparent}
 html[data-theme=dark] .row-menu{--row-menu-bg:rgba(30,34,42,.92)}
 /* 行菜单打开时，来源 ⋯ 按钮加描边 */
 .btn.menu-anchor{box-shadow:0 0 0 2px var(--accent)}
+
+/* ── 供应商列表与详情（五 tab 改版，2026-11-29）── */
+.prov-list{display:flex;flex-direction:column;gap:2px;margin:0 -8px}
+.prov-row{
+  display:flex;align-items:center;gap:12px;
+  padding:10px 12px;border-radius:12px;cursor:pointer;
+  transition:background .15s;
+  animation:rowIn .28s cubic-bezier(.4,0,.2,1) both;
+}
+.prov-row:nth-child(2){animation-delay:.03s}
+.prov-row:nth-child(3){animation-delay:.06s}
+.prov-row:nth-child(4){animation-delay:.09s}
+.prov-row:nth-child(5){animation-delay:.12s}
+.prov-row:nth-child(6){animation-delay:.15s}
+.prov-list.no-anim .prov-row{animation:none}
+.prov-row:hover{background:var(--row-hover)}
+/* 品牌图标：28px 圆角方块，浅蓝底（--accent-soft 现有 token），
+   SVG 由外层 color 着色；kimi 用前景色 token 自适应明暗 */
+.prov-ic{
+  width:28px;height:28px;border-radius:9px;flex:0 0 auto;
+  display:grid;place-items:center;overflow:hidden;
+  background:var(--accent-soft);
+}
+.prov-ic svg{width:18px;height:18px;display:block}
+.prov-ic-fallback{font-weight:700;font-size:13px;color:var(--accent);letter-spacing:0}
+/* 详情·模型区：兜底模型标签不换行，输入框占满剩余宽度 */
+.model-cfg-sub .sub-lbl{white-space:nowrap;flex-shrink:0}
+.model-cfg-sub .model-fallback{flex:1 1 auto;max-width:520px}
+.prov-info{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px}
+.prov-info b{font-size:14.5px;font-weight:600;letter-spacing:-.01em}
+.prov-sub{font-size:12px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 状态点：可用=绿 / 有账号但全异常=红 / 无账号=灰 */
+.pdot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}
+.pdot.ok{background:var(--green)}
+.pdot.bad{background:var(--red)}
+.pdot.none{background:var(--text3);opacity:.4}
+.prov-arrow{color:var(--text3);font-weight:600;flex:0 0 auto;font-size:15px}
+/* 详情子视图头部 */
+.prov-detail-head{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.prov-head-info{display:flex;flex-direction:column;gap:2px;min-width:0}
+.prov-head-title{display:flex;align-items:center;gap:10px;font-size:16.5px;letter-spacing:-.01em}
+.prov-head-title b{font-weight:600}
+.prov-site{font-size:12.5px;color:var(--accent);text-decoration:none;white-space:nowrap}
+.prov-site:hover{text-decoration:underline}
+.prov-sec-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.prov-sec-head b{font-size:14.5px;font-weight:600;letter-spacing:-.01em}
+.prov-sec-head .sp{flex:1}
+/* 详情·模型区：可勾选 chips（勾选=对外暴露） */
+.mchip-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.mchip{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:6px 12px;border-radius:999px;
+  border:1px solid var(--hairline-strong);background:var(--surface-flat);
+  font-size:13px;color:var(--text3);cursor:pointer;user-select:none;
+  transition:border-color .15s,background .15s,color .15s;
+}
+.mchip .mc-tick{
+  font-style:normal;font-size:11px;font-weight:700;color:var(--accent);
+  width:0;opacity:0;overflow:hidden;transition:width .15s,opacity .15s;
+}
+.mchip.on{border-color:rgba(10,124,255,.45);background:var(--accent-soft);color:var(--text)}
+.mchip.on .mc-tick{width:11px;opacity:1}
+.mchip .mc-name{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mchip .mx{font-weight:400;font-size:14px;line-height:1;color:var(--text3);
+  padding:1px 3px;border-radius:6px}
+.mchip .mx:hover{color:var(--red)}
+.mchip-add{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.mchip-add input{max-width:280px;padding:7px 11px;font-size:13px}
+html[data-theme=dark] .mchip{border-color:rgba(255,255,255,.14);background:rgba(255,255,255,.05)}
+html[data-theme=dark] .mchip.on{border-color:rgba(59,157,255,.5);background:var(--accent-soft)}
