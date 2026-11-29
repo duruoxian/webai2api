@@ -306,7 +306,7 @@ html[data-theme=dark] .btn.danger{color:#ff6961;background:rgba(255,59,48,.14);b
 
 /* ── magpie 单行表单：label 左固定宽（13px 灰），控件右侧同一行占满 ── */
 .fld{display:flex;align-items:center;gap:12px;margin-bottom:12px}
-.fld>span{flex:0 0 112px;font-size:13px;color:var(--text2);margin:0;font-weight:400;line-height:1.45}
+.fld>span{flex:0 0 150px;font-size:13px;color:var(--text2);margin:0;font-weight:400;line-height:1.45;white-space:nowrap}
 .fld>input,.fld>textarea,.fld>.sel,.fld>.pick-list{flex:1 1 auto;min-width:0}
 .fld-row{display:flex;flex-wrap:wrap;gap:0 14px;align-items:center}
 .fld-row>.fld{flex:1 1 100%;min-width:0;margin-bottom:12px}
@@ -334,7 +334,7 @@ html[data-theme=dark] .tag.err{color:#ff6961;background:rgba(255,59,48,.16)}
 
 /* 模型用量：左环图 + 右明细 */
 .model-split{display:flex;gap:24px;align-items:flex-start;flex-wrap:wrap}
-.model-donut{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:12px;width:190px}
+.model-donut{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:12px;width:150px}
 .m-dot{display:inline-block;width:8px;height:8px;border-radius:2.5px;margin-right:6px;vertical-align:1px}
 .model-table{flex:1 1 380px;min-width:320px}
 .tbl-scroll{max-height:300px;overflow:auto;border-radius:10px}
@@ -472,7 +472,7 @@ html[data-theme=dark] .dp{background:#26262b;border-color:rgba(255,255,255,.10);
 .dp-foot{display:flex;justify-content:space-between;padding:7px 4px 2px;margin-top:5px;border-top:1px solid var(--hairline)}
 .dp-link{font-size:12.5px;color:var(--accent);padding:4px 6px;border-radius:7px}
 .dp-link:hover{background:var(--accent-soft)}
-.donut{width:170px;height:170px;flex:0 0 auto}
+.donut{width:130px;height:130px;flex:0 0 auto}
 .donut-num{font-size:18px;font-weight:600;fill:var(--text);font-variant-numeric:tabular-nums}
 .donut-lbl{font-size:10px;fill:var(--text3)}
 
@@ -526,7 +526,7 @@ html[data-theme=dark] .dp{background:#26262b;border-color:rgba(255,255,255,.10);
 /* 弹窗：遮罩不加模糊（全屏 backdrop-filter 是点「添加账号」卡顿的元凶） */
 .modal-bg{
   position:fixed;inset:0;z-index:100;overflow:hidden;
-  background:rgba(14,18,26,.34);
+  background:rgba(14,18,26,.46);
   display:none;align-items:center;justify-content:center;padding:20px;
   opacity:0;transition:opacity .18s ease;
 }
@@ -811,21 +811,24 @@ html.modal-open,html.modal-open body{overflow:hidden;overscroll-behavior:none}
 .setup-control{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
 
 /* 主题：一行文字选项，色点（描边圆环，不用实心黑点）+ 名称 + 右侧勾 */
-.theme-list{display:flex;flex-wrap:wrap;gap:2px;align-items:center}
+.theme-list{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch}
+/* 主题选择卡：预览色块 + 名称，选中描边（替代此前的 radio 圆点，2026-11-29 审丑） */
 .theme-opt{
-  display:inline-flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;
-  border:none;background:none;cursor:pointer;font-size:13px;color:var(--text3);
-  transition:background .15s,color .15s;
+  display:inline-flex;flex-direction:column;align-items:flex-start;gap:7px;
+  padding:8px;border-radius:12px;border:1.5px solid var(--hairline);
+  background:var(--surface,var(--bg));cursor:pointer;font-size:12.5px;color:var(--text2);
+  transition:border-color .15s,color .15s,background .15s;min-width:104px;
 }
-.theme-opt:hover{background:var(--row-hover, rgba(0,0,0,.04));color:var(--text)}
-.theme-opt .to-swatch{width:13px;height:13px;border-radius:50%;flex:0 0 auto;
-  box-shadow:inset 0 0 0 1px rgba(0,0,0,.22)}
-.theme-opt .to-name{white-space:nowrap}
-/* 勾只在选中项出现，未选中项不占位（之前五个空勾留下 5 个"黑点"的观感） */
+.theme-opt:hover{border-color:var(--text3);color:var(--text)}
+.theme-opt .to-swatch{width:88px;height:34px;border-radius:8px;flex:0 0 auto;
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.14);position:relative;overflow:hidden}
+.theme-opt .to-name{white-space:nowrap;font-weight:500;display:inline-flex;align-items:center;gap:6px}
+/* 勾只在选中项出现 */
 .theme-opt .to-tick{width:0;height:13px;flex:0 0 auto;opacity:0;overflow:hidden;
-  color:var(--text);transition:width .15s,opacity .15s}
+  color:var(--accent);transition:width .15s,opacity .15s}
 .theme-opt .to-tick svg{width:13px;height:13px;display:block}
-.theme-opt.on{color:var(--text);font-weight:600}
+.theme-opt.on{color:var(--text);font-weight:600;border-color:var(--accent);
+  background:var(--accent-soft)}
 .theme-opt.on .to-tick{width:13px;opacity:1}
 
 /* ── 深色主题输入框：1px 描边 + 去掉亮色的 inset 高光 ── */
@@ -1118,3 +1121,25 @@ html[data-theme=dark] .rec-tcand.sel{border-color:rgba(59,157,255,.55)}
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 供应商行：录制式徽标 */
 .prov-badge{font-size:11.5px;margin-left:6px;cursor:default}
+
+/* ── 供应商列表骨架屏（/state 首屏 ~2s，占位替代「加载中…」，2026-11-29 审丑）── */
+.prov-sk{
+  display:flex;align-items:center;gap:12px;padding:10px 12px;
+}
+.prov-sk-ic{width:26px;height:26px;border-radius:9px;flex:0 0 auto;background:var(--row-hover,rgba(0,0,0,.06))}
+.prov-sk-lines{flex:1 1 auto;display:flex;flex-direction:column;gap:6px}
+.prov-sk-lines i{height:10px;border-radius:5px;background:var(--row-hover,rgba(0,0,0,.06))}
+.prov-sk-lines i:first-child{width:22%}
+.prov-sk-lines i:last-child{width:38%}
+.prov-sk-knob{width:34px;height:18px;border-radius:9px;flex:0 0 auto;background:var(--row-hover,rgba(0,0,0,.06))}
+.prov-sk,.prov-sk-ic,.prov-sk-lines i,.prov-sk-knob{position:relative;overflow:hidden}
+.prov-sk::after,.prov-sk-ic::after,.prov-sk-lines i::after,.prov-sk-knob::after{
+  content:'';position:absolute;inset:0;transform:translateX(-100%);
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.55),transparent);
+  animation:skwave 1.4s infinite;
+}
+@keyframes skwave{100%{transform:translateX(100%)}}
+html[data-theme=dark] .prov-sk::after,html[data-theme=dark] .prov-sk-ic::after,
+html[data-theme=dark] .prov-sk-lines i::after,html[data-theme=dark] .prov-sk-knob::after{
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.07),transparent);
+}

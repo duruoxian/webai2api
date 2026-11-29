@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>webai2api</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='white'/><path d='M28 68 L50 30 L72 68' stroke='black' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.3">
+<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.4">
 <script>
 /* 主题：只保留白 / 黑两套，首次绘制前定下来避免闪白 */
 (function(){
@@ -24,7 +24,7 @@
   }catch(e){}
 })();
 </script>
-<script src="/admin/static/hyalite.js?v=0.1.53.3"></script>
+<script src="/admin/static/hyalite.js?v=0.1.53.4"></script>
 </head>
 <body>
 
@@ -63,8 +63,8 @@
         设置</button>
       </div>
       <div class="tabs-right">
-        <span class="stat-pill" id="navAcc">可用账号 <b>0</b></span>
-        <span class="stat-pill" id="navKey">Key <b>0</b></span>
+        <span class="stat-pill" id="navAcc">可用账号 <b>–</b></span>
+        <span class="stat-pill" id="navKey">Key <b>–</b></span>
         <button class="btn gray sm" onclick="logout()">退出</button>
       </div>
     </div>
@@ -114,15 +114,15 @@
         </div>
         <div class="stats">
           <div class="stat"><div class="lbl">总请求数</div>
-            <div class="num" id="ovReqs">0</div>
+            <div class="num" id="ovReqs">–</div>
             <div class="foot" id="ovReqsFoot">成功率 –</div></div>
           <div class="stat"><div class="lbl">总 Token（估算）</div>
-            <div class="num" id="ovTotal">0</div>
+            <div class="num" id="ovTotal">–</div>
             <div class="foot" id="ovTokFoot">输入 – · 输出 –</div></div>
           <div class="stat"><div class="lbl">近 24h Token</div>
-            <div class="num" id="ov24">0</div></div>
+            <div class="num" id="ov24">–</div></div>
           <div class="stat"><div class="lbl">可用账号</div>
-            <div class="num" id="ovAcc">0</div></div>
+            <div class="num" id="ovAcc">–</div></div>
         </div>
       </div>
       <div class="card">
@@ -181,7 +181,12 @@
           <button class="btn sm gray" onclick="openRecordModal()" title="导入 HAR，把无 API 的网页版 AI 站接入为录制式供应商"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2.5"/><path d="M15 10.5l6-3v9l-6-3"/></svg>录制接入</button>
           <button class="btn sm" onclick="openAccModal()"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>添加账号</button>
         </div>
-        <div id="provList" class="prov-list"><div class="muted" style="padding:10px 4px">加载中…</div></div>
+        <div id="provList" class="prov-list" aria-busy="true">
+          <div class="prov-sk"><span class="prov-sk-ic"></span><span class="prov-sk-lines"><i></i><i></i></span><span class="prov-sk-knob"></span></div>
+          <div class="prov-sk"><span class="prov-sk-ic"></span><span class="prov-sk-lines"><i></i><i></i></span><span class="prov-sk-knob"></span></div>
+          <div class="prov-sk"><span class="prov-sk-ic"></span><span class="prov-sk-lines"><i></i><i></i></span><span class="prov-sk-knob"></span></div>
+          <div class="prov-sk"><span class="prov-sk-ic"></span><span class="prov-sk-lines"><i></i><i></i></span><span class="prov-sk-knob"></span></div>
+        </div>
         <div id="provDetail" style="display:none">
           <div class="prov-detail-head" id="provDetailHead"></div>
           <div class="set-group">
@@ -217,9 +222,9 @@
             <div class="set-group">
               <div class="set-group-title">风控 / 高级</div>
               <div class="fld-row">
-                <label class="fld"><span>防风控延迟下限（秒）</span>
+                <label class="fld"><span>延迟下限（秒）</span>
                   <input id="setAntiMin" placeholder="1.5"></label>
-                <label class="fld"><span>防风控延迟上限（秒）</span>
+                <label class="fld"><span>延迟上限（秒）</span>
                   <input id="setAntiMax" placeholder="3.0"></label>
               </div>
               <details class="adv" style="margin-top:10px">
@@ -254,9 +259,9 @@
             <div class="set-group">
               <div class="set-group-title">风控</div>
               <div class="fld-row">
-                <label class="fld"><span>防风控延迟下限（秒）</span>
+                <label class="fld"><span>延迟下限（秒）</span>
                   <input id="setGlmAntiMin" placeholder="1.5"></label>
-                <label class="fld"><span>防风控延迟上限（秒）</span>
+                <label class="fld"><span>延迟上限（秒）</span>
                   <input id="setGlmAntiMax" placeholder="3.0"></label>
               </div>
             </div>
@@ -284,9 +289,9 @@
             <div class="set-group">
               <div class="set-group-title">风控</div>
               <div class="fld-row">
-                <label class="fld"><span>防风控延迟下限（秒）</span>
+                <label class="fld"><span>延迟下限（秒）</span>
                   <input id="setKimiAntiMin" placeholder="1.5"></label>
-                <label class="fld"><span>防风控延迟上限（秒）</span>
+                <label class="fld"><span>延迟上限（秒）</span>
                   <input id="setKimiAntiMax" placeholder="3.0"></label>
               </div>
             </div>
@@ -314,9 +319,9 @@
             <div class="set-group">
               <div class="set-group-title">风控</div>
               <div class="fld-row">
-                <label class="fld"><span>防风控延迟下限（秒）</span>
+                <label class="fld"><span>延迟下限（秒）</span>
                   <input id="setQwenAntiMin" placeholder="1.5"></label>
-                <label class="fld"><span>防风控延迟上限（秒）</span>
+                <label class="fld"><span>延迟上限（秒）</span>
                   <input id="setQwenAntiMax" placeholder="3.0"></label>
               </div>
             </div>
@@ -494,15 +499,12 @@
           <button class="btn gray sm" onclick="cleanUsageNow()">立即清理历史用量</button>
           <span class="hint" id="usageDbHint" style="margin:0"></span>
         </div>
-        <label class="fld"><span>管理员密码</span>
-          <input id="setPw" type="password" placeholder="留空则不修改"></label>
         <button class="btn" onclick="saveGeneralSettings()">保存</button>
 
         <div class="set-group" style="margin-top:18px">
           <div class="set-group-title">系统 · 常规</div>
           <label class="chk"><input type="checkbox" id="setTray" onchange="saveTray()"> 系统托盘</label>
           <label class="chk"><input type="checkbox" id="setAutostart" onchange="saveAutostart()"> 开机自动启动</label>
-          <label class="chk"><input type="checkbox" id="setNoPw" onchange="saveNoPw()"> 免密登录</label>
         </div>
         <div class="set-group" style="margin-top:14px">
           <div class="set-group-title">系统 · 维护与危险操作</div>
@@ -2935,11 +2937,6 @@ async function saveTray(){
   const j=await api('/settings','POST',{tray_enabled:on?'true':'false'});
   if(apiOk(j)) toast(on?'已开启托盘（重启后生效）':'已关闭托盘（重启后生效）');
 }
-async function saveNoPw(){
-  const on=document.getElementById('setNoPw').checked;
-  const j=await api('/settings','POST',{no_password_login:on?'true':'false'});
-  if(apiOk(j)) toast(on?'已开启免密登录':'已关闭免密登录，恢复密码校验');
-}
 async function loadSystem(){
   try{
     const j=await api('/system');
@@ -2947,8 +2944,6 @@ async function loadSystem(){
     const a=document.getElementById('setAutostart'); if(a) a.checked=!!j.autostart;
     const tr=document.getElementById('setTray');
     if(tr && LAST_STATE) tr.checked=(LAST_STATE.settings.tray_enabled||'true')!=='false';
-    const np=document.getElementById('setNoPw');
-    if(np && LAST_STATE) np.checked=(LAST_STATE.settings.no_password_login||'false')!=='false';
     const h=document.getElementById('sysHint');
     if(h) h.textContent='数据目录：'+j.data_dir+(j.backups&&j.backups.length?(' · 最近备份：'+j.backups[0].name):'');
     const u=j.usage_db;
@@ -3021,13 +3016,9 @@ async function saveDeepSeekSettings(){
   toast('DeepSeek 设置已保存');refresh();
 }
 async function saveGeneralSettings(){
-  const body={tray_enabled:document.getElementById('setTray').checked,
-    usage_retain_days:(document.getElementById('setRetain').value||'0').trim()};
-  const pw=document.getElementById('setPw').value.trim();
-  if(pw)body.admin_password=pw;
+  const body={usage_retain_days:(document.getElementById('setRetain').value||'0').trim()};
   const j=await api('/settings','POST',body);
   if(!apiOk(j))return;
-  if(pw) document.getElementById('setPw').value='';
   toast('已保存');refresh();
 }
 function clampLimit(el){
