@@ -1385,12 +1385,16 @@ async function refreshData(cue){
   document.getElementById('navKey').innerHTML =
     `Key <b>${s.keys.length}</b>`;
   renderOverview(s);renderUsage(s);renderProviders(s);
+  /* 账号表/Key 表随轮询重渲（sig 防重 + row-menu 归位护栏都在各自渲染器里）——
+     此前只在 refresh() 里渲染，轮询期间详情页账号状态/冷却/新登录全冻结（2026-11-29 审丑）。
+     renderSettings 不进轮询：用户正在设置页打字时会被 15s 轮询覆盖输入。 */
+  renderAccounts(s);renderKeys(s);
 }
 async function refresh(){
   await refreshData(false);
   const s=LAST_STATE;
   if(!s||!s.ok) return;
-  renderAccounts(s);renderKeys(s);renderSettings(s);
+  renderSettings(s);
   bindLimitInputs();
   loadSystem();
   if(window.__setLimits) window.__setLimits(s.settings||{});
