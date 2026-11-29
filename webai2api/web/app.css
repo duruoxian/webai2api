@@ -1064,3 +1064,57 @@ html[data-theme=dark] .mchip.on{border-color:rgba(59,157,255,.5);background:var(
 /* 详情·模型区：兜底模型单行（label 左、控件右） */
 .model-cfg-sub .sub-lbl{white-space:nowrap;flex-shrink:0}
 .model-cfg-sub .model-fallback{flex:1 1 auto;min-width:120px;max-width:420px}
+
+/* ── 录制式接入向导（recordModal 三步态）── */
+.rec-steps{display:flex;align-items:center;gap:8px;margin:2px 0 14px;flex:0 0 auto}
+.rec-step{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text3);
+  padding:3px 11px 3px 4px;border-radius:999px;background:var(--seg-bg);
+  transition:background .2s,color .2s;white-space:nowrap}
+.rec-step i{font-style:normal;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;
+  font-size:11.5px;font-weight:600;background:rgba(120,120,128,.18);color:var(--text2);flex:0 0 auto}
+.rec-step.on{color:var(--text);font-weight:600;background:var(--accent-soft)}
+.rec-step.on i{background:var(--accent);color:#fff}
+.rec-step.done{color:var(--text2)}
+.rec-step.done i{background:rgba(52,199,89,.20);color:#1b7a38}
+html[data-theme=dark] .rec-step.done i{color:#4ade80}
+.rec-step-line{flex:0 0 12px;height:1px;background:var(--hairline-strong)}
+.rec-sec-head{font-size:12.5px;font-weight:600;color:var(--text3);letter-spacing:.02em;margin:12px 0 8px}
+.rec-sec-head:first-child{margin-top:0}
+/* 候选 / 文本路径单选列表 */
+.rec-cand-list,.rec-text-list{display:flex;flex-direction:column;gap:6px;max-height:220px;
+  overflow-y:auto;overscroll-behavior:contain;padding:2px}
+.rec-cand{display:flex;gap:9px;align-items:flex-start;padding:9px 11px;border-radius:11px;
+  border:1px solid var(--hairline-strong);background:var(--input-bg);cursor:pointer;
+  transition:border-color .15s,background .15s}
+.rec-cand:hover{background:var(--input-bg-focus)}
+.rec-cand.sel{border-color:rgba(10,124,255,.55);background:var(--accent-soft)}
+html[data-theme=dark] .rec-cand.sel{border-color:rgba(59,157,255,.55)}
+.rec-cand input{width:14px;height:14px;margin-top:2px;flex:0 0 auto;accent-color:var(--accent)}
+.rec-cand-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:5px}
+.rec-cand-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.rec-cand-meta b{font-size:12px;letter-spacing:.02em}
+.rec-badge-parser{display:inline-flex;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;
+  background:var(--accent-soft);color:var(--accent);letter-spacing:.03em}
+.rec-cand-url{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;
+  word-break:break-all;color:var(--text);line-height:1.5}
+.rec-cand details{margin-top:2px;min-width:0}
+.rec-cand summary{cursor:pointer;font-size:12px;color:var(--text3);user-select:none;list-style:none}
+.rec-cand summary::-webkit-details-marker{display:none}
+.rec-cand summary:hover{color:var(--text2)}
+.rec-body-pre{margin-top:6px;max-height:130px;overflow:auto;background:var(--code-bg);color:var(--code-fg);
+  border:1px solid var(--code-line);border-radius:8px;padding:8px 10px;font-size:11px;line-height:1.55;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+.rec-tcand{display:flex;gap:9px;align-items:center;flex-wrap:wrap;padding:8px 11px;border-radius:11px;
+  border:1px solid var(--hairline-strong);background:var(--input-bg);cursor:pointer;
+  transition:border-color .15s,background .15s}
+.rec-tcand:hover{background:var(--input-bg-focus)}
+.rec-tcand.sel{border-color:rgba(10,124,255,.55);background:var(--accent-soft)}
+html[data-theme=dark] .rec-tcand.sel{border-color:rgba(59,157,255,.55)}
+.rec-tcand input{width:14px;height:14px;flex:0 0 auto;accent-color:var(--accent)}
+.rec-tcand code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;
+  word-break:break-all;color:var(--text);flex:1 1 auto;min-width:120px}
+.rec-tcand .rec-hits{font-size:11px;color:var(--text3);flex:0 0 auto;white-space:nowrap}
+.rec-tcand .rec-sample{flex:1 1 100%;min-width:0;font-size:11.5px;color:var(--text3);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 供应商行：录制式徽标 */
+.prov-badge{font-size:11.5px;margin-left:6px;cursor:default}

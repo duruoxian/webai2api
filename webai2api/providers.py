@@ -250,20 +250,51 @@ class ProviderRegistry:
             return []
 
     def _ensure_pool(self, provider: str) -> GenericClientPool | None:
-        """给自定义站点建池（内置平台由构造时建好，不走这里）。"""
+        """给自定义站点建池（内置平台由构造时建好，不走这里）。
+
+        分派（录制式接入，Task 4）：该 provider **任一账号**的 profile 列含
+        ``recording`` 键 → 建 RecordedPool 回放池，否则走 openai_compat
+        通用池——无 recording 键的账号行为逐点不变。判断每次按**现账号**
+        重跑、不把分派结果缓存死：录制配置是「创建录制站」端点后来才写进
+        账号列的（inspect/create 流程），ensure_pool 必须能感知这种晚写入
+        （含普通池已缓存后再写录制配置的换建）。
+        """
         prov = str(provider or "").strip()
         if not prov:
             return None
+        if prov in STATIC_PROVIDERS:
+            return self._pools.get(prov)
+        # 函数内延迟导入防循环：adapters.recorded 是与 openai_compat 平级的
+        # 可选适配器，顶层 import 会在包初始化时炸循环（同 build_config 取法）
+        from .adapters.recorded.pool import (
+            RecordedPool,
+            account_recording,
+            build_recorded_pool,
+        )
+
+        try:
+            accounts = self.store.list_accounts(prov)
+        except Exception:  # noqa: BLE001
+            accounts = []
+        want_recorded = any(account_recording(a) is not None for a in accounts)
         pool = self._pools.get(prov)
         if pool is not None:
-            return pool
-        if prov in STATIC_PROVIDERS:
-            return None
-        try:
-            pool = build_compat_pool(self.store, self.logger, prov)
-        except Exception as exc:  # noqa: BLE001
-            self.logger.warning("自定义站点 %s 建池失败: %s", prov, exc)
-            return None
+            if isinstance(pool, RecordedPool) == want_recorded:
+                return pool
+            # 分派反转（录制配置后来才写入/被清掉）：换建对应类型的池
+            self._pools.pop(prov, None)
+        if want_recorded:
+            try:
+                pool = build_recorded_pool(self.store, self.logger, prov)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("录制式站点 %s 建池失败: %s", prov, exc)
+                return None
+        else:
+            try:
+                pool = build_compat_pool(self.store, self.logger, prov)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("自定义站点 %s 建池失败: %s", prov, exc)
+                return None
         self._pools[prov] = pool
         return pool
 

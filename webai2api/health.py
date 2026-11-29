@@ -385,12 +385,21 @@ def check_account(account: dict) -> tuple[str, dict, str, str]:
 
 
 class HealthMonitor:
-    """后台线程：每 N 分钟检查一次启用的账号。"""
+    """后台线程：每 N 分钟检查一次启用的账号。
 
-    def __init__(self, store: Store, logger: Logger, interval: int = 1800) -> None:
+    ``pool_of``（可选）：provider 名 → 池实例的查找函数，供周期检查的
+    豁免守卫按池属性判定（``periodic_health_enabled=False`` 的池——录制式
+    回放池——跳过，防烧站点额度并在账号里留下「健康检查」发言，Task 4）。
+    不传（app.py 现签名）时退回按账号 ``profile.recording`` 判定——账号带
+    录制配置 ⇔ 分派进 RecordedPool，两者充要。
+    """
+
+    def __init__(self, store: Store, logger: Logger, interval: int = 1800,
+                 pool_of=None) -> None:
         self.store = store
         self.logger = logger
         self.interval = max(300, int(interval))
+        self._pool_of = pool_of
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -403,16 +412,51 @@ class HealthMonitor:
     def stop(self) -> None:
         self._stop.set()
 
+    def _periodic_exempt(self, account: dict) -> bool:
+        """周期检查豁免守卫：池声明 periodic_health_enabled=False → 跳过。
+
+        只影响 check_all（周期/批量口径）；池属性缺失按允许处理（向后兼容，
+        既有各池不带该属性时行为逐点不变）。池查找函数未注入时退回按账号
+        profile.recording 判定（app.py 现签名下周期循环的唯一可用口径）。
+        """
+        prov = str(account.get("provider") or "").strip()
+        if not prov:
+            return False
+        if self._pool_of is not None:
+            try:
+                pool = self._pool_of(prov)
+            except Exception:  # noqa: BLE001
+                return False
+            return pool is not None and not getattr(
+                pool, "periodic_health_enabled", True
+            )
+        try:
+            from .adapters.recorded.pool import account_recording
+
+            return account_recording(account) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
     def check_all(self, only_stale: bool = False) -> list[dict]:
         from concurrent.futures import ThreadPoolExecutor
 
         eligible = []
+        skipped = 0
         for account in self.store.list_accounts():
             if not account.get("enabled"):
                 continue
             if only_stale and time.time() - float(account.get("checked_at") or 0) < self.interval:
                 continue
+            if self._periodic_exempt(account):
+                # 录制式池豁免（返回形状保持 list[{"id","status"}] 不变，
+                # 跳过只计数落日志，不给调用方加新字段）
+                skipped += 1
+                continue
             eligible.append(account)
+        if skipped:
+            self.logger.info(
+                "周期健康检查跳过 %d 个录制式账号（防烧站点额度，仅手动检查）", skipped
+            )
         if not eligible:
             return []
         # 并发检查：单账号 15s 超时下串行要 N×15s，check-all 按钮体感明显；

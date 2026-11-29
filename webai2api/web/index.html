@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>webai2api</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='white'/><path d='M28 68 L50 30 L72 68' stroke='black' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.2">
+<link rel="stylesheet" href="/admin/static/app.css?v=0.1.53.3">
 <script>
 /* 主题：只保留白 / 黑两套，首次绘制前定下来避免闪白 */
 (function(){
@@ -24,7 +24,7 @@
   }catch(e){}
 })();
 </script>
-<script src="/admin/static/hyalite.js?v=0.1.53.1"></script>
+<script src="/admin/static/hyalite.js?v=0.1.53.3"></script>
 </head>
 <body>
 
@@ -178,6 +178,7 @@
           <div class="sp"></div>
           <button class="btn sm gray" onclick="cleanupBrowserResidue(this)">清浏览器痕迹</button>
           <button class="btn sm" id="checkAllBtn" onclick="checkAllAcc()">检查全部凭证</button>
+          <button class="btn sm gray" onclick="openRecordModal()" title="导入 HAR，把无 API 的网页版 AI 站接入为录制式供应商"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2.5"/><path d="M15 10.5l6-3v9l-6-3"/></svg>录制接入</button>
           <button class="btn sm" onclick="openAccModal()"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>添加账号</button>
         </div>
         <div id="provList" class="prov-list"><div class="muted" style="padding:10px 4px">加载中…</div></div>
@@ -770,6 +771,55 @@
     </div>
     <div class="modal-foot">
       <button class="btn" id="disclaimerAgree">已阅读并同意</button>
+    </div>
+  </div>
+</div>
+
+<!-- 录制式接入向导：三步态（导入 HAR → 确认候选与文本路径 → 命名创建） -->
+<div id="recordModal" class="modal-bg">
+  <div class="modal modal-flex">
+    <div class="modal-head">
+      <h2>录制式接入</h2>
+      <div class="sp"></div>
+      <button class="modal-x" onclick="closeModal('recordModal')" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <p class="modal-sub">把无 API 的网页版 AI 站接成供应商：导入一次对话的 HAR → 确认聊天请求与回复字段 → 命名。创建后该站固定走伪桥接工具协议。</p>
+    <div class="rec-steps" id="recSteps">
+      <span class="rec-step on" data-s="1"><i>1</i>导入</span>
+      <span class="rec-step-line"></span>
+      <span class="rec-step" data-s="2"><i>2</i>确认</span>
+      <span class="rec-step-line"></span>
+      <span class="rec-step" data-s="3"><i>3</i>命名</span>
+    </div>
+    <div class="modal-body">
+      <div id="recStep1">
+        <label class="fld"><span>HAR 文件</span>
+          <input type="file" id="recFile" accept=".har,.json,application/json" onchange="recSetFile(this)"></label>
+        <label class="fld"><span>提示词样例</span>
+          <input id="recPrompt" placeholder="你在该站原话发送的那条消息"></label>
+        <div class="hint">在浏览器开发者工具（F12 → 网络）里完成一次对话后，右键请求列表「Save all as HAR」导出。提示词样例用于在 HAR 里定位这次对话的聊天请求，要与导出对话里你发送的那条消息一字不差。</div>
+      </div>
+      <div id="recStep2" style="display:none">
+        <div class="rec-sec-head">聊天请求候选</div>
+        <div id="recCandList" class="rec-cand-list"><div class="muted">还没有分析结果</div></div>
+        <div class="rec-sec-head">回复文本路径</div>
+        <div id="recTextList" class="rec-text-list"><div class="muted">先选择一个候选请求</div></div>
+        <div class="hint" style="margin-top:10px">请求体与请求头均已脱敏；「回复文本路径」决定回放时从响应的哪个字段取正文。</div>
+      </div>
+      <div id="recStep3" style="display:none">
+        <label class="fld"><span>站点 ID</span>
+          <input id="recProvId" placeholder="小写英文，如 mysite（用作模型前缀）"></label>
+        <div class="hint" style="margin:-4px 0 12px 124px">小写字母开头，可含数字、-、_，2-24 位；创建后不可修改。</div>
+        <label class="fld"><span>模型</span>
+          <input id="recModels" value="web" placeholder="多个用英文逗号分隔"></label>
+        <div class="hint">Agent 里用「站点 ID/模型」调用，如 <code>mysite/web</code>。</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn gray" id="recBackBtn" style="display:none" onclick="recPrev()">上一步</button>
+      <button class="btn" id="recNextBtn" onclick="recNext()">分析</button>
     </div>
   </div>
 </div>
@@ -1759,10 +1809,12 @@ function renderProviders(s){
     const dot=ok>0?'ok':(bad>0?'bad':'none');
     const host=displayHost(p.url)||p.id;
     const en=p.enabled!==false;
-    __sig+=`${p.id}|${p.name}|${host}|${total}|${ok}|${models}|${dot}|${en?1:0};`;
+    // 录制式接入徽标：仅 p.recorded===true 时出现，其余（含无该键）不加
+    const recBadge=(p.recorded===true)?'<span class="prov-badge" title="录制式接入" aria-label="录制式接入">🎥</span>':'';
+    __sig+=`${p.id}|${p.name}|${host}|${total}|${ok}|${models}|${dot}|${en?1:0}|${p.recorded===true?1:0};`;
     __rows+=`<div class="prov-row" data-prov="${esc(p.id)}" onclick="openProvDetail('${jsq(p.id)}')">
       ${provIcon(p.id)}
-      <div class="prov-info"><b>${esc(p.name||p.id)}</b>
+      <div class="prov-info"><b>${esc(p.name||p.id)}${recBadge}</b>
         <span class="prov-sub">${esc(host)} · ${total} 个账号 · ${models} 个模型</span></div>
       <span class="pdot ${dot}" title="${ok>0?('可用 '+ok+'/'+total):(bad>0?'有账号异常':(total>0?'账号待检查':'暂无账号'))}"></span>
       <label class="switch" onclick="event.stopPropagation()" title="${swTitle(en)}">
@@ -1813,8 +1865,12 @@ function applyProvSettingsBlock(){
   const cs=document.getElementById('customToolSettings');
   if(cs){
     const m=provMeta(DETAIL_PROV);
-    cs.style.display=(DETAIL_PROV&&m.custom)?'':'none';
-    if(DETAIL_PROV&&m.custom) syncToolProto();
+    // 录制式接入（card.recorded===true）固定伪桥接 tool_proto=pseudo，
+    // 不暴露协议选择；无该键（旧后端/内置平台）按现状：custom 站照常显示
+    const card=provCardOf(DETAIL_PROV);
+    const rec=!!(card&&card.recorded===true);
+    cs.style.display=(DETAIL_PROV&&m.custom&&!rec)?'':'none';
+    if(DETAIL_PROV&&m.custom&&!rec) syncToolProto();
   }
 }
 /* 工具协议：值取 card.tool_proto，缺省/旧桩按 auto 显示（不白屏） */
@@ -1859,6 +1915,199 @@ function closeProvDetail(){
   const list=document.getElementById('provList');
   if(det) det.style.display='none';
   if(list) list.style.display='';
+}
+/* ── 录制式接入向导（三步态）：导入 HAR → 确认候选/文本路径 → 命名创建 ──
+   后端契约：POST /admin/api/recorded/inspect {har,prompt_sample}
+     → {ok,candidates:[{index,url,method,parser,body_masked,text_candidates,headers_masked}]} 或 {ok:false,error}
+     POST /admin/api/recorded/create {har,prompt_sample,index,text_path,provider,models}
+     → {ok,provider,models} 或 {ok:false,error}
+   har 与 prompt_sample 存 REC 局部状态；create 前端只做小写校验提示，
+   重名/内置名等由后端拒绝并透传人话 error。 */
+let REC={step:1,har:null,promptSample:'',candidates:[],candIdx:-1,textPath:'',busy:false};
+function openRecordModal(){
+  REC={step:1,har:null,promptSample:'',candidates:[],candIdx:-1,textPath:'',busy:false};
+  const f=document.getElementById('recFile'); if(f) f.value='';
+  const pr=document.getElementById('recPrompt'); if(pr) pr.value='';
+  const pv=document.getElementById('recProvId'); if(pv) pv.value='';
+  const md=document.getElementById('recModels'); if(md) md.value='web';
+  document.getElementById('recStep1').style.display='';
+  document.getElementById('recStep2').style.display='none';
+  document.getElementById('recStep3').style.display='none';
+  recSyncChrome();
+  openModal('recordModal');
+}
+function recSetFile(el){
+  const f=el.files&&el.files[0];
+  if(!f){ REC.har=null; return; }
+  const rd=new FileReader();
+  rd.onload=()=>{
+    try{
+      const j=JSON.parse(String(rd.result));
+      if(!j||typeof j!=='object'||Array.isArray(j)) throw new Error('不是 JSON 对象');
+      REC.har=j;
+      toast('HAR 已导入');
+    }catch(e){
+      REC.har=null; el.value='';
+      toast('HAR 解析失败：请确认是浏览器导出的 .har 文件');
+    }
+  };
+  rd.onerror=()=>{ REC.har=null; toast('读取文件失败，请重试'); };
+  rd.readAsText(f);
+}
+function recGoto(n){
+  REC.step=n;
+  document.getElementById('recStep1').style.display=n===1?'':'none';
+  document.getElementById('recStep2').style.display=n===2?'':'none';
+  document.getElementById('recStep3').style.display=n===3?'':'none';
+  recSyncChrome();
+}
+function recSyncChrome(){
+  document.querySelectorAll('#recSteps .rec-step').forEach(el=>{
+    const n=Number(el.dataset.s)||0;
+    el.classList.toggle('on',n===REC.step);
+    el.classList.toggle('done',n<REC.step);
+  });
+  const back=document.getElementById('recBackBtn');
+  if(back) back.style.display=REC.step>1?'':'none';
+  const next=document.getElementById('recNextBtn');
+  if(next){
+    // 防重入：分析/创建进行中 disabled + 文案变化
+    next.disabled=REC.busy;
+    next.textContent=REC.busy?(REC.step===3?'创建中…':'分析中…')
+      :(REC.step===1?'分析':(REC.step===2?'下一步':'创建供应商'));
+  }
+}
+async function recNext(){
+  if(REC.busy) return;
+  if(REC.step===1){
+    const ps=(document.getElementById('recPrompt').value||'').trim();
+    if(!REC.har){ toast('请先选择并成功导入 HAR 文件'); return; }
+    if(!ps){ toast('请填写提示词样例'); return; }
+    REC.promptSample=ps;
+    await recInspect();
+    return;
+  }
+  if(REC.step===2){
+    if(REC.candIdx<0){ toast('请选择一个聊天请求候选'); return; }
+    if(!REC.textPath){ toast('请选择回复文本路径'); return; }
+    recGoto(3);
+    return;
+  }
+  await recCreate();
+}
+function recPrev(){
+  if(REC.busy) return;
+  if(REC.step===2) recGoto(1);
+  else if(REC.step===3) recGoto(2);
+}
+function recFirstTextPath(i){
+  const c=REC.candidates[i]||{};
+  const tcs=Array.isArray(c.text_candidates)?c.text_candidates:[];
+  return (tcs[0]&&tcs[0].path)?String(tcs[0].path):'';
+}
+async function recInspect(){
+  REC.busy=true; recSyncChrome();
+  try{
+    const j=await api('/recorded/inspect','POST',{har:REC.har,prompt_sample:REC.promptSample});
+    if(j&&j.ok&&Array.isArray(j.candidates)&&j.candidates.length){
+      REC.candidates=j.candidates;
+      REC.candIdx=0;                 // 默认选中首个（后端已按体长降序）
+      REC.textPath=recFirstTextPath(0);
+      recRenderCandidates();
+      recRenderTextPaths();
+      recGoto(2);
+    } else {
+      toast((j&&j.error)||'没找到包含该提示词的请求，确认 HAR 来自这次对话');
+    }
+  }catch(e){ toast((e&&e.message)||'分析失败，请重试'); }
+  REC.busy=false; recSyncChrome();
+}
+function recRenderCandidates(){
+  const box=document.getElementById('recCandList'); if(!box) return;
+  const rows=REC.candidates.map((c,i)=>{
+    const sel=i===REC.candIdx?' sel':'';
+    const parser=String(c.parser||'').toUpperCase();
+    const body=String(c.body_masked==null?'':c.body_masked);
+    const det=body?('<details><summary>请求体预览（已脱敏）</summary><pre class="rec-body-pre">'+esc(body)+'</pre></details>'):'';
+    return '<label class="rec-cand'+sel+'">'
+      +'<input type="radio" name="recCand" '+(sel?'checked':'')+' onchange="recPickCand('+i+')">'
+      +'<span class="rec-cand-main">'
+      +'<span class="rec-cand-meta"><b>'+esc(c.method||'')+'</b>'
+      +'<span class="rec-badge-parser">'+esc(parser)+'</span></span>'
+      +'<span class="rec-cand-url">'+esc(c.url||'')+'</span>'
+      +det
+      +'</span></label>';
+  }).join('');
+  box.innerHTML=rows||'<div class="muted">没有候选请求</div>';
+}
+function recPickCand(i){
+  REC.candIdx=i;
+  REC.textPath=recFirstTextPath(i);
+  document.querySelectorAll('#recCandList .rec-cand').forEach((el,idx)=>{
+    el.classList.toggle('sel',idx===i);
+    const inp=el.querySelector('input');
+    if(inp) inp.checked=(idx===i);
+  });
+  recRenderTextPaths();
+}
+function recRenderTextPaths(){
+  const box=document.getElementById('recTextList'); if(!box) return;
+  const c=REC.candidates[REC.candIdx]||{};
+  const tcs=Array.isArray(c.text_candidates)?c.text_candidates:[];
+  if(!tcs.length){
+    box.innerHTML='<div class="muted">未找到可用文本路径，该站暂不支持；换一个候选试试</div>';
+    return;
+  }
+  box.innerHTML=tcs.map(tc=>{
+    const path=String(tc.path||'');
+    const sel=path===REC.textPath?' sel':'';
+    const sample=String(tc.sample==null?'':tc.sample);
+    return '<label class="rec-tcand'+sel+'" data-path="'+esc(path)+'">'
+      +'<input type="radio" name="recText" '+(sel?'checked':'')
+      +' onchange="recPickText(\''+jsq(path)+'\')">'
+      +'<code>'+esc(path)+'</code>'
+      +'<span class="rec-hits">命中 '+esc(Number(tc.hits)||0)+'</span>'
+      +(sample?'<span class="rec-sample" title="'+esc(sample)+'">示例：'+esc(sample)+'</span>':'')
+      +'</label>';
+  }).join('');
+}
+function recPickText(p){
+  REC.textPath=String(p||'');
+  document.querySelectorAll('#recTextList .rec-tcand').forEach(el=>{
+    el.classList.toggle('sel',(el.dataset.path||'')===REC.textPath);
+    const inp=el.querySelector('input');
+    if(inp) inp.checked=((el.dataset.path||'')===REC.textPath);
+  });
+}
+async function recCreate(){
+  if(REC.busy) return;
+  const idEl=document.getElementById('recProvId');
+  const pid=(idEl.value||'').trim().toLowerCase();
+  // 与后端同款规则 [a-z][a-z0-9_-]{1,23}：前端先挡一道，人话提示
+  if(!/^[a-z][a-z0-9_-]{1,23}$/.test(pid)){
+    toast('站点 ID 需小写字母开头，2-24 位小写字母/数字/-/_');
+    idEl.focus();
+    return;
+  }
+  const models=document.getElementById('recModels').value.split(',')
+    .map(x=>x.trim()).filter(Boolean);
+  if(!models.length) models.push('web');   // 清空则回落默认 web
+  const c=REC.candidates[REC.candIdx]||{};
+  REC.busy=true; recSyncChrome();
+  try{
+    const j=await api('/recorded/create','POST',{
+      har:REC.har,prompt_sample:REC.promptSample,
+      index:(typeof c.index==='number')?c.index:REC.candIdx,
+      text_path:REC.textPath,provider:pid,models});
+    if(j&&j.ok){
+      toast('已接入录制站点');
+      closeModal('recordModal');
+      refresh();
+    } else {
+      toast((j&&j.error)||'创建失败，请重试');
+    }
+  }catch(e){ toast((e&&e.message)||'创建失败，请重试'); }
+  REC.busy=false; recSyncChrome();
 }
 async function toggleProv(pid,en){
   try{

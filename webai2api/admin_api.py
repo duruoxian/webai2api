@@ -7,6 +7,7 @@ token 有有效期（默认 12 小时），并且登录失败有简单限速。
 from __future__ import annotations
 
 import hmac
+import json
 import secrets
 import time
 from logging import Logger
@@ -448,6 +449,11 @@ def create_admin_router(
         db_provs = set(await run_in_threadpool(store.list_providers))
         if prov not in db_provs:
             return {"ok": False, "error": "未知平台"}
+        # 录制式供应商（任一账号 profile 含 recording）固定伪桥接：回放没有
+        # 上游 tools 概念（工具清单每轮注入协议），协议不可切换（Task 5）
+        accs = await run_in_threadpool(store.list_accounts, prov)
+        if any(_account_recording(a) is not None for a in accs):
+            return {"ok": False, "error": "录制式供应商固定伪桥接"}
         if proto not in COMPAT_TOOL_PROTOS:
             return {
                 "ok": False,
@@ -457,6 +463,136 @@ def create_admin_router(
         await run_in_threadpool(registry.refresh, prov)
         logger.info("工具协议切换：%s → %s", prov, proto)
         return {"ok": True, "provider": prov, "proto": proto}
+
+    # ── 录制式接入（网页版站点，无 API）──
+    @router.post("/recorded/inspect")
+    async def recorded_inspect(request: Request):
+        """HAR + 提示词样例 → 聊天请求候选（全脱敏，供向导选请求/文本路径）。
+
+        只读纯推断，不落库。prompt_sample 必须非空——空串会匹配所有合格
+        POST，向导第一步就被拦下比选出假候选友好。
+        """
+        g = _guard(request)
+        if g:
+            return g
+        b = await _json(request)
+        if b is None:
+            return {"ok": False, "error": "请求格式错误"}
+        prompt_sample = str(b.get("prompt_sample") or "")
+        if not prompt_sample.strip():
+            return {"ok": False, "error": "请填入你在该站发送的原话"}
+        har, err = _parse_har_payload(b.get("har"))
+        if err:
+            return {"ok": False, "error": err}
+
+        def _build() -> dict:
+            from .recorded.infer import candidate_requests, redact, text_candidates
+
+            cands = candidate_requests(har, prompt_sample)
+            if not cands:
+                return {
+                    "ok": False,
+                    "error": "没找到包含该提示词的请求，确认 HAR 来自这次对话",
+                }
+            out = []
+            for i, cand in enumerate(cands):
+                preview = "\n".join(
+                    cand["resp_text"].splitlines()[:_RECORDED_PREVIEW_LINES]
+                )
+                out.append({
+                    "index": i,
+                    "url": cand["url"],
+                    "method": "POST",
+                    "parser": cand["parser"],
+                    "body_masked": redact(cand["body_text"]),
+                    "headers_masked": redact(
+                        json.dumps(cand["req_headers"], ensure_ascii=False)
+                    ),
+                    "resp_masked": redact(preview),
+                    "text_candidates": text_candidates(
+                        cand["resp_text"], cand["parser"]
+                    ),
+                })
+            return {"ok": True, "candidates": out}
+
+        return await run_in_threadpool(_build)
+
+    @router.post("/recorded/create")
+    async def recorded_create(request: Request):
+        """向导确认后落库：服务端用**未脱敏**原始 HAR 重建 profile → 账号 + 登记 + 建池。
+
+        面板只有脱敏副本，录制配置永远以服务端从原始 HAR 的重建为准；密钥
+        只进账号列并以 cred_slots 槽位引用，profile 永无明文。校验链：名/
+        非 STATIC/同 provider 已有录制配置拒绝/index 与 text_path 合法。
+        """
+        g = _guard(request)
+        if g:
+            return g
+        b = await _json(request)
+        if b is None:
+            return {"ok": False, "error": "请求格式错误"}
+        prompt_sample = str(b.get("prompt_sample") or "")
+        if not prompt_sample.strip():
+            return {"ok": False, "error": "请填入你在该站发送的原话"}
+        har, err = _parse_har_payload(b.get("har"))
+        if err:
+            return {"ok": False, "error": err}
+        import re as _re
+
+        from . import models_config
+
+        prov = str(b.get("provider") or "").strip().lower()
+        if not _re.fullmatch(r"[a-z][a-z0-9_-]{1,23}", prov):
+            return {"ok": False, "error": "名称需 2-24 位，字母开头，只含小写字母/数字/-/_"}
+        if prov in STATIC_PROVIDERS:
+            return {"ok": False, "error": f"{prov} 是内置平台名，换一个"}
+        accounts = await run_in_threadpool(store.list_accounts, prov)
+        if any(_account_recording(a) is not None for a in accounts):
+            return {"ok": False, "error": "该供应商已有录制配置，换一个名字或先删除"}
+        try:
+            index = int(b.get("index"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "候选序号无效，请重新从向导列表选择"}
+        text_path = str(b.get("text_path") or "").strip()
+        models = [str(x).strip() for x in (b.get("models") or []) if str(x).strip()]
+        if not models:
+            models = ["web"]
+
+        def _wire() -> dict:
+            from .recorded.infer import candidate_requests, text_candidates
+
+            cands = candidate_requests(har, prompt_sample)
+            if index < 0 or index >= len(cands):
+                return {"ok": False, "error": "候选序号无效，请重新从向导列表选择"}
+            cand = cands[index]
+            paths = {
+                t["path"]
+                for t in text_candidates(cand["resp_text"], cand["parser"])
+            }
+            if not text_path or text_path not in paths:
+                return {"ok": False, "error": "文本路径不在该候选的路径清单里，请重新选择"}
+            recording, auth_token, cookie = _recorded_profile(
+                cand, text_path, models, prompt_sample
+            )
+            store.add_account(
+                prov,
+                prov,
+                {
+                    "auth_token": auth_token,
+                    "cookie": cookie,
+                    # profile 列 = 完整 profile 对象，录制配置在 recording 键下
+                    # （Task 1 的 store 契约；分派/守卫都按 profile.recording 判定）
+                    "profile": {"recording": recording},
+                },
+                "录制接入",
+            )
+            models_config.register_provider(prov, models)
+            registry.ensure_pool(prov)
+            registry.refresh(prov)
+            logger.info("录制式接入：%s（模型 %s）", prov, ",".join(models))
+            return {"ok": True, "provider": prov, "models": models}
+
+        return await run_in_threadpool(_wire)
 
     @router.put("/accounts/{account_id}")
     async def update_account(account_id: str, request: Request):
@@ -1411,6 +1547,110 @@ def _safe_accounts(items: list[dict]) -> list[dict]:
     return [_safe_account(a) for a in items]
 
 
+# ── 录制式接入（网页版站点，无 API）辅助 ──────────────
+# HAR 响应预览行数：向导展示用，足够认出响应形态即可
+_RECORDED_PREVIEW_LINES = 40
+
+# 敏感头名片段：与 recorded/infer.py 的脱敏规则同款（子串、不区分大小写）。
+# 这些头不进静态头（recording.request.headers）；authorization/cookie 之外
+# 的（x-api-key 等）v1 也不建槽位，落库即丢弃。
+_RECORDED_SENSITIVE_FRAGMENTS = ("authorization", "cookie", "token", "key")
+
+
+def _account_recording(account: dict) -> dict | None:
+    """账号行 profile 列 → recording dict（缺/坏/非对象 → None）。"""
+    from .adapters.recorded.pool import account_recording
+
+    return account_recording(account)
+
+
+def _parse_har_payload(value) -> tuple[dict | None, str]:
+    """inspect/create 共用：body.har 字段 → HAR dict。
+
+    对象直用；字符串尝试 json.loads（面板上传的是文件文本）。其余 → 人话错误。
+    """
+    if isinstance(value, dict):
+        return value, ""
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None, "HAR 文件不是合法 JSON，请重新导出后再试"
+        if isinstance(parsed, dict):
+            return parsed, ""
+    return None, "缺少 HAR 文件内容"
+
+
+def _recorded_header_is_sensitive(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(fragment in low for fragment in _RECORDED_SENSITIVE_FRAGMENTS)
+
+
+def _recorded_profile(
+    cand: dict, text_path: str, models: list[str], prompt_sample: str
+) -> tuple[dict, str, str]:
+    """候选（未脱敏）→ (RecordingProfile, auth_token, cookie)。
+
+    规格 §4：密钥只以 cred_slots 槽位引用账号列（authorization →
+    bearer:auth_token、cookie → cookie），profile 永无密钥明文；conv_slot
+    v1 恒 null 不写；history 全量压平进 {{prompt}}，history_slot/conv_slot
+    均不占位。Authorization 值去 Bearer 前缀作 auth_token、Cookie 头值作
+    cookie（连同槽位一起由 add_account 落到账号列）。
+    """
+    from urllib.parse import urlsplit
+
+    from .recorded.infer import build_body_template
+
+    url = str(cand.get("url") or "")
+    auth_value = ""
+    cookie_value = ""
+    cred_slots: dict[str, str] = {}
+    static_headers: dict[str, str] = {}
+    for name, value in (cand.get("req_headers") or {}).items():
+        low = str(name).lower()
+        if low == "authorization":
+            auth_value = str(value or "")
+            cred_slots[str(name)] = "bearer:auth_token"
+            continue
+        if low == "cookie":
+            cookie_value = str(value or "")
+            cred_slots[str(name)] = "cookie"
+            continue
+        if _recorded_header_is_sensitive(name):
+            continue
+        static_headers[str(name)] = str(value)
+    auth_token = (
+        auth_value[7:] if auth_value[:7].lower() == "bearer " else auth_value
+    ).strip()
+    site = urlsplit(url)
+    profile = {
+        "version": 1,
+        "transport_mode": "http",
+        "request": {
+            "method": "POST",
+            "url": url,
+            "headers": static_headers,
+            "cred_slots": cred_slots,
+            "body_template": build_body_template(
+                str(cand.get("body_text") or ""), prompt_sample
+            ),
+        },
+        "parser": {
+            "type": str(cand.get("parser") or "json"),
+            "text_path": text_path,
+            "event_filter": None,
+            "done_marker": None,
+        },
+        "model": {"default": models[0]},
+        "capture_meta": {
+            "recorded_at": int(time.time()),
+            "source": "har",
+            "site_url": f"{site.scheme}://{site.netloc}" if site.scheme else "",
+        },
+    }
+    return profile, auth_token, cookie_value
+
+
 def _provider_cards(store, accounts: list[dict]) -> list[dict]:
     """供应商卡片聚合：每平台 {id,name,url,custom,enabled,accounts_total,accounts_ok,models}。
 
@@ -1459,9 +1699,17 @@ def _provider_cards(store, accounts: list[dict]) -> list[dict]:
             "models": len(ids),
         }
         if is_custom:
-            # 工具协议三态，仅自定义站点携带（内置平台没有此概念，卡片
-            # 缺这个键 = None 语义；前端据此隐藏协议选择器）
-            card["tool_proto"] = compat_tool_proto(store, prov)
+            # 录制式：任一账号 profile 含 recording（网页版站点，无 API）。
+            # 工具协议固定伪桥接（回放无上游 tools 概念），卡片带 recorded
+            # 标志供面板隐藏协议选择器/画徽标；其余卡片不加新键（保住
+            # test_provider_toggle_1129 对内置卡的全等断言）
+            if any(_account_recording(a) is not None for a in rows):
+                card["recorded"] = True
+                card["tool_proto"] = "pseudo"
+            else:
+                # 工具协议三态，仅自定义站点携带（内置平台没有此概念，卡片
+                # 缺这个键 = None 语义；前端据此隐藏协议选择器）
+                card["tool_proto"] = compat_tool_proto(store, prov)
         cards.append(card)
     return cards
 

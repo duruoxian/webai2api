@@ -286,12 +286,20 @@ class Store:
     def add_account(self, provider: str, name: str, credentials: dict, note: str = "") -> dict:
         aid = gen_id("acc")
         t = _now()
+        # 录制式接入（Task 1）：credentials 增收可选 profile 键。
+        # dict → json.dumps 写入 profile 列（RecordingProfile）；字符串原样存（向后
+        # 兼容）；不传 → '{}'（与既有 schema 默认值逐点一致）。
+        prof = credentials.get("profile")
+        if isinstance(prof, dict):
+            prof = json.dumps(prof, ensure_ascii=False)
+        elif prof is None:
+            prof = "{}"
         with self._conn() as c:
             c.execute(
                 """INSERT INTO accounts
                    (id, provider, name, auth_token, device_id, settings_token, cookie,
-                    base_url, enabled, note, proxy, egress, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?)""",
+                    base_url, enabled, note, proxy, egress, profile, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)""",
                 (aid, provider, name,
                  credentials.get("auth_token", ""),
                  credentials.get("device_id", ""),
@@ -299,7 +307,7 @@ class Store:
                  credentials.get("cookie", ""),
                  credentials.get("base_url", ""),
                  note, credentials.get("proxy", ""),
-                 credentials.get("egress", "system"), t, t),
+                 credentials.get("egress", "system"), prof, t, t),
             )
         return self.get_account(aid)  # type: ignore[return-value]
 
