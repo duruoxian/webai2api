@@ -1,12 +1,43 @@
 {
   "name": "magpie-webai2api",
   "version": "0.1.0",
-  "description": "Magpie provider plugin backed by webai2api",
+  "description": "Magpie/OpenCode provider plugin: web-based AI via webai2api sidecar (DeepSeek, GLM, Kimi, Qwen, CanTrustAI)",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "src", "bin", "README.md"],
-  "scripts": { "test": "node --test" },
-  "keywords": ["opencode", "opencode-plugin", "magpie", "webai2api"],
+  "files": [
+    "index.mjs",
+    "src",
+    "assets",
+    "bin",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "provider",
+    "webai2api",
+    "web-ai"
+  ],
   "license": "MIT",
-  "magpie": { "maxConcurrency": 2 }
+  "magpie": {
+    "name": "webai2api",
+    "summary": {
+      "en": "Use DeepSeek, GLM, Kimi, Qwen and CanTrustAI web accounts in Magpie via a local headless sidecar; no separate panel.",
+      "zh": "在 Magpie 中用网页账号调用 DeepSeek、智谱、Kimi、千问与 CanTrustAI；本地无头 sidecar 自动启动，无需独立面板。"
+    },
+    "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAAAFX0lEQVR42u3d2W3cWBBAUdaDkxDg/CMT0GHQERjQ0i3x8Z7zOxjMWOq6VWwtnuNGzvM8D3ixmZnb/FkMOnTDMIYeujEYQw/dGIyhh24MxuBDNwRj8KEbgjH40A3BGHzohmAZfjiyb4KPwYfuNbAMP3SvgWX4oRuBMfjQfSRYhh+618Ay/NCNwDL80I3AMvzQjcAy/NCNwDL80I3AMvzQjcAy/NCNwPKhg65l+0P3CliGH7oRWIYfuhHwHgB4D8D2h+IVsAw/dCPgEQA8Atj+ULwCXADgArD9oXgFuADABWD7Q/EKcAGAC8D2h+IV4AIAFwCQD4DzH1qPAS4AcAEA6QA4/6H3GOACABcAkA2A8x+ajwF/fCh63t7+/vefPR7vPkAh4wIw+EIQHf6ZEQCDLwThAHgT0PC/9N/n8FUA9hx+EQhcAc5/w+9xwAUACAC2v0cBAcDwi4AAAAKA7e8KEABAAEhvf1eAAAACQHX7uwIEABAAqtvfFSAAgABQ376uAAEgPnQiIACAAFDdtq4AAQAEgOqWdQUIACAAVLerK0AAAAGgulVdAQJAfJhEQAAAAaC6RV0BAgAIANXt6QoQAEAAqG5NV4AAAAJAdVu6AgQAEACusiUfj3dXgABQHn4REABAAKie/q4AAQAEgOobf64AAQAEgOqX/VwBAgAIANVv+nEFCADx7/gTAQEABIDq9/u7AgQAEACqP+3nChAAQACo/qy/K0AAAAGg+pt+XAECAAgA1d/z5woQAOK/5FMEBAAQAKq/4tsVIACAAFD9Cz5cAQIACAC17e8KEABAAKhuf1eAABAffhEQAEAAqG5/V4AAAAJg+1e3vytAAAABsP2r298VIACAANj+1e3vChAAQABs/+r2dwUIgOGPD78ICAAgALZ/dfu7AgQAEADbv7r9XQECAAiA7V/d/q4AAQAEwPavbn9XgAAY/vjwi4AAAAJg+1e3vytAAAABsP2r298VIACAANj+1e3vChAAQABs/+r2dwUIACAAtn+dK0AADL8IiIAAAAJg+7sCXAECAAiA7e8KcAUIACAAtr8rwBUgAIAA2P6uAFeAABh+ERABAQAEwPZ3BbgCBAAQANvfFeAKEACgGwDb3xXgCnABALUA2P6uAFeACwCoBcD2dwW4AqIBMPwiIAIeAYBaAGx/V4ArwAUA1AJg+7sCXAEuAKAWANvfFeAKcAEAtQDY/q4AV4ALwPD7fFALgL/nDa83F4Bt4/OCAAACYMv4/CAAgADYLj5PCABwuwC8uvq2itfDHV8PLgBwAai+7e8KKL4eXADgAlB9298VUHw9LJ90wy8C3dfD8kk3/CLQfT3MeZ7n4Se3DP7hJ/mKr4dEAD7yiTf4QlB8PaQCAPgyICAAgACAAAACAAgAIACAAAACAAgAIACAAAACAOwZgJkZHwbomZlxAYBHAEAAAAEABAAoBMBXAuDIfQXABQAuACAfAI8B0Dr/XQDgAgAEwGMApM5/FwC4AAAB8BgAqfPfBQAugI+VArjX9ncBgAvgc8UA7rH9XQDgAvhaOYC9t78LAFwA3ysIsOf2//AFIAJwv+H3CAAeAZ5bFGCP7f/pC0AE4D7D/6VHABGAewy/9wDAewA/UxrgWtv/WxeACMDew//tRwARgH2H/ynvAYgA7Dn8T3sTUARgv+F/6lcBRAD2Gv6nfxlQBGCf4X/J9wGIAOwx/MdxHC8d1vM8T582uO5SXbv+j4Ph3+BvBhIBuO7s/OhweiSAay3Nddc/GBj+i10ArgG41nL89Y0sBBj8X/zvX+UDIQQY/HAAhACDLwBigKEXADHA0AuAGGDoBUAYMOiv8Q9MzL709QO05QAAAABJRU5ErkJggg==",
+    "maxConcurrency": 2
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
 }
