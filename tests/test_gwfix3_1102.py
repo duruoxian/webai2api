@@ -271,7 +271,7 @@ def test_check_all_parallel_preserves_order(monkeypatch):
             self.writes = []
 
         def list_accounts(self):
-            return [{"id": f"a{i}", "enabled": 1, "checked_at": 0.0} for i in range(6)]
+            return [{"id": f"a{i}", "enabled": 1, "checked_at": 0.0, "auth_token": "tok"} for i in range(6)]
 
         def set_account_health(self, aid, status, *a, **k):
             self.writes.append((aid, status))

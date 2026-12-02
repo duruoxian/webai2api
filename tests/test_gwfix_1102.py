@@ -298,7 +298,7 @@ def _monitor():
             self.writes = []
 
         def list_accounts(self):
-            return [{"id": "a1", "enabled": 1, "checked_at": 0.0}]
+            return [{"id": "a1", "enabled": 1, "checked_at": 0.0, "auth_token": "tok"}]
 
         def set_account_health(self, aid, status, *a, **k):
             self.writes.append((aid, status))
