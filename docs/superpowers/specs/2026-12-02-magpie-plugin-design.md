@@ -16,6 +16,7 @@
 把 webai2api 从一个「独立软件 + 独立面板 + 独立托盘」改造成 **Magpie 的供应商插件**：
 Magpie 负责界面、账号、路由、用量与生命周期；webai2api 的内核（五家网页版适配器 +
 统一工具层 + 会话池）以 **本地 sidecar** 的形式被插件托管，不再单独启动、不再保留面板。
+插件本身**不含任何自建 UI/页面**，一切管理动作都在 Magpie 原生界面完成。
 
 ---
 
@@ -43,6 +44,8 @@ Magpie 负责界面、账号、路由、用量与生命周期；webai2api 的内
 已拍板：
 - 原 webai2api 管理面板 **不保留**（headless 化）。
 - 形态是 **Magpie 插件**，不是继续做独立客户端。
+- **不新增任何自建 UI**：插件不写自己的页面/面板，登录、账号、模型、用量全部用 Magpie 原生界面。
+- 插件层保持精简：只做适配（声明供应商/登录编排/请求转发/用量上报/进程拉起），不引入前端依赖。
 
 ---
 
@@ -353,15 +356,19 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
    复杂场景仍保留一条 CLI 命令作为逃生门（`magpie plugin options` 或 sidecar CLI），
    不作为主路径。
 
-### 5.9 插件页面（可选的展示层）
+### 5.9 不新增自建 UI（精简原则）
 
-- `magpie.page`：「webai2api 状态」页，展示：
-  - sidecar 健康（通过 `magpie.options` 里插件写入的状态？页面不能 fetch，只能显示静态/选项）；
-  - 今日调用数/token（`magpie.read("usage:summary")`）；
-  - 已接入供应商（`magpie.read("providers:list")`）；
-  - 使用说明与常见问题。
-- 页面**不能**触发登录或调用 sidecar；登录一律走供应商行的 Magpie 原生流程。
-- 供应商面板（`panels: [{slot:"provider"}]`）同理，第一期可不做。
+- **不做插件页面（`magpie.page`），不做供应商面板（`magpie.panels`）。**
+- 所有管理动作都落在 Magpie 原生界面：
+  - 登录/重登：供应商行的登录按钮（auth methods）；
+  - 账号与健康：Magpie 账号卡片；
+  - 模型：供应商编辑页自动列出的模型；
+  - 用量/额度：Magpie 用量页 + 账号卡片（auth.usage）；
+  - 启停/并发/代理：Magpie 供应商设置。
+- 理由：插件页面沙箱不能联网、不能触达 sidecar，做出来也只能展示静态信息，
+  纯属重复 Magpie 已有能力，违背「不臃肿」。
+- 插件代码只保留：`config`、`auth`（methods/loader/usage/refresh/checkin/action）、
+  `provider.models`、sidecar 生命周期。没有前端资源、没有路由、没有模板。
 
 ### 5.10 打包与分发
 
@@ -401,9 +408,8 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 
 1. OpenAI 兼容站点登录向导（prompts → `/admin/api/providers/custom`）；
 2. HAR 站点接入的插件化路径（路径输入 + inspect/create）；
-3. 插件状态页（usage:summary + providers:list）；
-4. 打包：内核下载/校验；npm 包与本地安装文档；
-5. 端到端验收 R6。
+3. 打包：内核下载/校验；npm 包与本地安装文档；
+4. 端到端验收 R6。
 
 ### M3：可选演进（路线 C）
 
@@ -429,7 +435,7 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 - [ ] R2：用量页有调用/token/费用；账号卡片显示今日请求与可用额度；`magpie quota` 有输出。
 - [ ] R3：只启动 Magpie，插件自动拉起 sidecar；不点任何 webai2api 快捷方式即可对话。
 - [ ] R4：五个平台各自成为供应商条目，可独立登录/停用/查看健康；401 正确标记需重登。
-- [ ] R5：`magpie plugin add` 安装；无独立面板/托盘；更新插件即更新整包。
+- [ ] R5：`magpie plugin add` 安装；无独立面板/托盘、无插件自建页面；更新插件即更新整包。
 - [ ] R6：添加一个 OpenAI 兼容站点与一个 HAR 站点，均能出现在供应商列表并对话。
 
 ---
@@ -438,7 +444,7 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 
 | # | 风险/未知 | 影响 | 缓解 |
 |---|---|---|---|
-| 1 | 插件页面沙箱不能联网 | 无法做完整账号管理 UI | 登录走 Magpie 原生 auth；页面只做展示/选项 |
+| 1 | 无自建 UI，所有状态必须能用 Magpie 原生界面表达 | 个别 sidecar 指标可能无处展示 | 只保留 Magpie 已有语义（账号/模型/用量/健康）；不为此加 UI |
 | 2 | 网页登录需要独立浏览器/WebView 窗口 | 体验不如「全内嵌」 | M0 实测；必要时用系统浏览器 + 回跳 |
 | 3 | sidecar 生命周期（孤儿进程/端口冲突/重复启动） | 资源泄漏、连错实例 | 单实例锁 + `/health` 版本校验 + 空闲退出 |
 | 4 | Magpie 版本/钩子差异 | 部分能力不可用 | 目标版本实测；`cardActions` 等做能力探测 |
@@ -453,7 +459,7 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 1. **插件包名/供应商 id 前缀**：默认 `magpie-webai2api`，id 用 `webai-*`。
 2. **分发方式**：默认「插件轻量 + 首次下载内核」；如果你要完全离线，改内置内核。
 3. **登录窗口**：默认复用现有 WebView2/Playwright 登录助手（独立窗口）；M0 再评估内嵌方案。
-4. **旧面板去留**：默认 `--headless` 下完全不注册 `/admin`；保留一个隐藏 `--debug-panel` 仅供开发。
+4. **旧面板去留**：`--headless` 下完全不注册 `/admin`，也不保留任何插件自建面板；调试只走日志与命令行。
 
 ---
 
