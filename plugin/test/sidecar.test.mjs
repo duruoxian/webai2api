@@ -46,8 +46,7 @@ test("不健康时启动 sidecar，并等待健康", async () => {
   assert.equal(r.baseUrl, "http://127.0.0.1:18322");
 });
 
-test("token 落盘且跨调用复用", async () => {
-  const d = dir();
+test("token 落盘且跨调用复用", async () => {  const d = dir();
   const first = await ensureSidecar({
     directory: d,
     options: { port: 18323 },
@@ -67,4 +66,29 @@ test("token 落盘且跨调用复用", async () => {
     spawnImpl: () => ({ pid: 4 }),
   });
   assert.equal(second.token, first.token);
+});
+
+test("WEBAI2API_BIN 决定启动命令", async () => {
+  const old = process.env.WEBAI2API_BIN;
+  process.env.WEBAI2API_BIN = "C:/tools/webai2api.exe";
+  let cmd = [];
+  try {
+    let healthy = false;
+    await ensureSidecar({
+      directory: dir(),
+      options: { port: 18324, token: "t" },
+      fetchImpl: async () =>
+        healthy ? healthOk() : new Response("", { status: 503 }),
+      spawnImpl: (c) => {
+        cmd = c;
+        healthy = true;
+        return { pid: 5 };
+      },
+    });
+  } finally {
+    if (old === undefined) delete process.env.WEBAI2API_BIN;
+    else process.env.WEBAI2API_BIN = old;
+  }
+  assert.equal(cmd[0], "C:/tools/webai2api.exe");
+  assert.ok(cmd.includes("--headless"));
 });

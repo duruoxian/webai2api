@@ -22,6 +22,11 @@ magpie plugin add ./plugin
 然后在 Magpie 的「插件」页确认插件已加载。sidecar 会随插件宿主启动；首次启动会生成内部 token，
 保存在 Magpie 配置目录的 `webai2api/internal-token`，数据目录为 `webai2api/data/`。
 
+如果 `webai2api` 不在 PATH（源码开发常见），用环境变量指定：
+
+- `WEBAI2API_PYTHON=/path/to/.venv/Scripts/python.exe` → 插件执行 `python -m webai2api --headless …`
+- `WEBAI2API_BIN=/path/to/webai2api.exe` → 直接执行该 exe
+
 ## 登录
 
 - **DeepSeek / 智谱 / Kimi / 千问**：在供应商行点登录，会弹出网页登录窗口；完成登录后回到 Magpie，

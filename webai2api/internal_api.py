@@ -10,7 +10,7 @@ import time
 from logging import Logger
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .providers import PUBLIC_PROVIDERS
@@ -165,6 +165,23 @@ def create_internal_router(
         if not _authorized(request):
             return _deny()
         return await run_in_threadpool(login_mgr.cancel, session)
+
+    @router.get("/login/{session}", response_class=HTMLResponse)
+    async def login_page(session: str):
+        """OAuth 流程里给浏览器看的静态提示页；不做任何敏感操作。"""
+        return HTMLResponse(
+            """<!doctype html><meta charset="utf-8">
+<title>webai2api 登录</title>
+<style>
+body{font:15px/1.6 system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 24px;color:#222}
+h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
+</style>
+<h1>登录窗口已打开</h1>
+<p>请在弹出的窗口里完成登录，然后回到 Magpie。登录成功后账号会自动出现。</p>
+<p>如果窗口没有出现，请回到 Magpie 重新点击该供应商的登录按钮。</p>
+<p style="color:#888">session: <code>%s</code></p>"""
+            % session
+        )
 
     @router.post("/checkin")
     async def checkin(request: Request):

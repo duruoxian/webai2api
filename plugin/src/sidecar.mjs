@@ -45,7 +45,20 @@ export async function ensureSidecar({
 
   if (await isOurSidecar(baseUrl, fetchImpl)) return { baseUrl, token };
 
-  const cmd = options.command || ["webai2api", "--headless", "--port", String(port)];
+  const cmd =
+    options.command ||
+    (process.env.WEBAI2API_BIN
+      ? [process.env.WEBAI2API_BIN, "--headless", "--port", String(port)]
+      : process.env.WEBAI2API_PYTHON
+        ? [
+            process.env.WEBAI2API_PYTHON,
+            "-m",
+            "webai2api",
+            "--headless",
+            "--port",
+            String(port),
+          ]
+        : ["webai2api", "--headless", "--port", String(port)]);
   const env = {
     ...process.env,
     WAPI_INTERNAL_TOKEN: token,

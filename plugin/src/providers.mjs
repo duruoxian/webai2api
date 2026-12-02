@@ -129,3 +129,12 @@ export function providerConfigEntry(platform) {
     models: { ...def.models },
   };
 }
+
+// /v1/models 返回全平台目录时，按前缀筛出本平台的模型。
+export const MODEL_PREFIXES = {
+  deepseek: ["deepseek"],
+  chatglm: ["glm"],
+  kimi: ["kimi", "moonshot"],
+  qwen: ["qwen"],
+  cantrust: ["ct-"],
+};

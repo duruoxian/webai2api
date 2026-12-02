@@ -1,11 +1,11 @@
-import { PLATFORMS, providerConfigEntry } from "./src/providers.mjs";
+import { PLATFORMS, providerConfigEntry, MODEL_PREFIXES } from "./src/providers.mjs";
 import { sidecarFetch } from "./src/http.mjs";
 import { ensureSidecar } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 每个平台一个插件函数；Magpie 会把它们当成独立供应商。
-export function makeHooks(platform, input, options = {}) {
+function makeHooks(platform, input, options = {}) {
   const def = PLATFORMS[platform];
   if (!def) throw new Error(`unknown platform: ${platform}`);
 
@@ -46,6 +46,9 @@ export function makeHooks(platform, input, options = {}) {
   };
 
   const staticModels = () => ({ ...def.models });
+
+  // 插件宿主启动就把 sidecar 拉起来（只开 Magpie 即可用，R3）。
+  getSidecar().catch(() => {});
 
   // Magpie 账号 → sidecar 账号 id。
   // - oauth 登录：access 就是 sidecar 账号 id；
@@ -279,9 +282,13 @@ export function makeHooks(platform, input, options = {}) {
           if (!res.ok) return fallback();
           const data = await res.json();
           const out = { ...staticModels() };
+          const prefixes = MODEL_PREFIXES[platform] || [];
           for (const m of data?.data || []) {
             const id = String(m?.id || "").trim();
             if (!id) continue;
+            if (prefixes.length && !prefixes.some((p) => id.toLowerCase().startsWith(p))) {
+              continue;
+            }
             out[id] = out[id] || {
               name: id,
               limit: { context: 262144, output: 32768 },

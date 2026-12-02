@@ -10,6 +10,7 @@ import {
   WebAI2APIQwen,
   WebAI2APICantrust,
 } from "../index.mjs";
+import * as mod from "../index.mjs";
 
 function fakeInput() {
   return {
@@ -75,6 +76,14 @@ test("loader 带上内部 token 与账号固定头", async () => {
   assert.equal(seen.headers.get("x-account-id"), "acc-1");
 });
 
+test("入口只导出五个插件函数与 _internal 辅助对象", () => {
+  const fns = Object.entries(mod).filter(
+    ([k, v]) => typeof v === "function" && k !== "_internal"
+  );
+  assert.equal(fns.length, 5, `unexpected plugin exports: ${fns.map(([k]) => k)}`);
+  assert.equal(typeof mod._internal.makeHooks, "function");
+});
+
 test("provider.models 失败时回退静态列表", async () => {
   const hooks = await WebAI2APIDeepSeek(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",
@@ -87,13 +96,17 @@ test("provider.models 失败时回退静态列表", async () => {
   assert.ok(models["deepseek-chat"]);
 });
 
-test("provider.models 合并远端目录", async () => {
+test("provider.models 合并远端目录并按平台前缀过滤", async () => {
   const hooks = await WebAI2APIKimi(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",
     token: "t",
     fetchImpl: async () =>
-      new Response(JSON.stringify({ data: [{ id: "kimi-k3" }] }), { status: 200 }),
+      new Response(
+        JSON.stringify({ data: [{ id: "kimi-k3" }, { id: "deepseek-chat" }] }),
+        { status: 200 }
+      ),
   });
   const models = await hooks.provider.models({ models: {} }, { auth: { access: "acc-1" } });
   assert.ok(models["kimi-k3"]);
+  assert.equal(models["deepseek-chat"], undefined);
 });

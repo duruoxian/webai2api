@@ -82,3 +82,10 @@ def test_create_account_with_api_key_idempotent(tmp_path):
     assert r1.json()["account"]["id"] == r2.json()["account"]["id"]
     acc = store.get_account(r1.json()["account"]["id"])
     assert acc["auth_token"] == "sk-test"
+
+
+def test_login_page_is_public_html(tmp_path):
+    _, client = _client(tmp_path)
+    r = client.get("/internal/login/acc-1")
+    assert r.status_code == 200
+    assert "登录窗口已打开" in r.text
