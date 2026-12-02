@@ -110,6 +110,21 @@ def _error(status: int, message: str, code: str = "invalid_request_error"):
     )
 
 
+def normalize_reasoning(payload: dict) -> None:
+    """把 AI SDK 风格的 reasoning.effort 收敛成适配器读取的 reasoning_effort。
+
+    Magpie 的模型 variants（快速/深度等）可能以 reasoning: {effort} 下发；
+    各网页适配器统一读 ``reasoning_effort``。显式字段优先，不被覆盖。
+    """
+    if str(payload.get("reasoning_effort") or "").strip():
+        return
+    r = payload.get("reasoning")
+    if isinstance(r, dict):
+        eff = r.get("effort") or r.get("reasoning_effort")
+        if eff:
+            payload["reasoning_effort"] = str(eff)
+
+
 def _friendly_error(exc: Exception) -> tuple[int, str]:
     """把上游异常翻译成中文可读提示。"""
     if _is_code_error(exc):
@@ -502,6 +517,7 @@ def create_gateway_router(
         if not payload.get("messages"):
             return _error(400, "缺少 messages 字段")
 
+        normalize_reasoning(payload)
         model = payload.get("model") or DEFAULT_MODEL
         stream = bool(payload.get("stream"))
         # 内部字段（下划线前缀）：仅本进程使用，translator 白名单取字段不会转发到上游。

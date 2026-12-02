@@ -119,6 +119,15 @@ export const PLATFORMS = {
   },
 };
 
+// 网页版的「快速/深度」在侧车里已经映射到 reasoning_effort；
+// 这里暴露成 Magpie 的推理档位（low=快速，medium=自动/深度，high=思考/极致）。
+for (const platform of ["chatglm", "qwen"]) {
+  for (const model of Object.values(PLATFORMS[platform].models)) {
+    model.reasoning = true;
+    model.variants = { low: {}, medium: {}, high: {} };
+  }
+}
+
 export function providerConfigEntry(platform) {
   const def = PLATFORMS[platform];
   if (!def) throw new Error(`unknown platform: ${platform}`);

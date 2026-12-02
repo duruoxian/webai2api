@@ -84,6 +84,37 @@ test("入口只导出五个插件函数与 _internal 辅助对象", () => {
   assert.equal(typeof mod._internal.makeHooks, "function");
 });
 
+test("GLM/Qwen 模型暴露推理档位", async () => {
+  const hooks = await WebAI2APIGLM(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+  });
+  const cfg = { provider: {} };
+  await hooks.config(cfg);
+  const m = cfg.provider["webai-glm"].models["GLM-5.3"];
+  assert.equal(m.reasoning, true);
+  assert.deepEqual(Object.keys(m.variants), ["low", "medium", "high"]);
+});
+
+test("poolMode 不固定账号，交给 sidecar 账号池", async () => {
+  const seen = {};
+  const hooks = await WebAI2APIDeepSeek(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+    poolMode: true,
+    fetchImpl: async (_url, init) => {
+      seen.headers = new Headers(init.headers);
+      return new Response("{}", { status: 200 });
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "acc-1" }));
+  await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: "{}",
+  });
+  assert.equal(seen.headers.get("x-account-id"), null);
+});
+
 test("provider.models 失败时回退静态列表", async () => {
   const hooks = await WebAI2APIDeepSeek(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",

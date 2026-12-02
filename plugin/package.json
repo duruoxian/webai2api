@@ -7,5 +7,6 @@
   "files": ["index.mjs", "src", "README.md"],
   "scripts": { "test": "node --test" },
   "keywords": ["opencode", "opencode-plugin", "magpie", "webai2api"],
-  "license": "MIT"
+  "license": "MIT",
+  "magpie": { "maxConcurrency": 2 }
 }

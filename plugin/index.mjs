@@ -25,6 +25,7 @@ function makeHooks(platform, input, options = {}) {
   const pollIntervalMs = Number(options.pollIntervalMs ?? 1500);
   const loginTimeoutMs = Number(options.loginTimeoutMs ?? 180000);
   const cardActions = Boolean(input?.magpie?.cardActions);
+  const poolMode = Boolean(options.poolMode);
 
   const sidecarKey = [
     input?.directory || process.cwd(),
@@ -67,6 +68,8 @@ function makeHooks(platform, input, options = {}) {
   // - oauth 登录：access 就是 sidecar 账号 id；
   // - api key（CanTrustAI）：首次使用时在 sidecar 建账号（同 key 幂等），并记住映射。
   const ensureAccount = async (auth) => {
+    // pool 模式：不固定账号，交给 sidecar 的账号池（粘性 + 冷却 + 日限额）。
+    if (poolMode) return "";
     if (auth?.metadata?.account) return String(auth.metadata.account);
     if (auth?.access) return String(auth.access);
     if (auth?.type === "api" && auth.key) {
