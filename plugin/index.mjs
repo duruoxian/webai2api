@@ -4,6 +4,19 @@ import { ensureSidecar } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 五个供应商共享同一个 sidecar：模块级 promise，避免并发启动 5 个进程。
+const sharedSidecars = new Map();
+
+function sharedSidecar(key, factory) {
+  let p = sharedSidecars.get(key);
+  if (!p) {
+    p = factory();
+    sharedSidecars.set(key, p);
+    p.catch(() => sharedSidecars.delete(key));
+  }
+  return p;
+}
+
 // 每个平台一个插件函数；Magpie 会把它们当成独立供应商。
 function makeHooks(platform, input, options = {}) {
   const def = PLATFORMS[platform];
@@ -13,13 +26,11 @@ function makeHooks(platform, input, options = {}) {
   const loginTimeoutMs = Number(options.loginTimeoutMs ?? 180000);
   const cardActions = Boolean(input?.magpie?.cardActions);
 
-  let sidecarPromise =
-    options.baseUrl && options.token
-      ? Promise.resolve({
-          baseUrl: options.baseUrl.replace(/\/$/, ""),
-          token: options.token,
-        })
-      : null;
+  const sidecarKey = [
+    input?.directory || process.cwd(),
+    options.baseUrl || "",
+    options.port || 18321,
+  ].join("|");
 
   const log = (msg) => {
     try {
@@ -30,25 +41,27 @@ function makeHooks(platform, input, options = {}) {
   };
 
   const getSidecar = () => {
-    if (!sidecarPromise) {
-      sidecarPromise = ensureSidecar({
+    if (options.baseUrl && options.token) {
+      return sharedSidecar(`fixed:${sidecarKey}`, () =>
+        Promise.resolve({
+          baseUrl: options.baseUrl.replace(/\/$/, ""),
+          token: options.token,
+        })
+      );
+    }
+    return sharedSidecar(sidecarKey, () =>
+      ensureSidecar({
         $: input?.$,
         directory: input?.directory || process.cwd(),
         options,
         log,
-      });
-      // 失败后允许下次请求重试
-      sidecarPromise.catch(() => {
-        sidecarPromise = null;
-      });
-    }
-    return sidecarPromise;
+      })
+    );
   };
-
-  const staticModels = () => ({ ...def.models });
-
   // 插件宿主启动就把 sidecar 拉起来（只开 Magpie 即可用，R3）。
   getSidecar().catch(() => {});
+
+  const staticModels = () => ({ ...def.models });
 
   // Magpie 账号 → sidecar 账号 id。
   // - oauth 登录：access 就是 sidecar 账号 id；
