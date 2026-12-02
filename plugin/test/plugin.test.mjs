@@ -115,6 +115,34 @@ test("poolMode 不固定账号，交给 sidecar 账号池", async () => {
   assert.equal(seen.headers.get("x-account-id"), null);
 });
 
+test("远端模型元数据映射成 Magpie 档位与标签", async () => {
+  const hooks = await WebAI2APIGLM(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "GLM-5.4",
+              variants: ["low", "medium", "high"],
+              tag: "深度",
+            },
+          ],
+        }),
+        { status: 200 }
+      ),
+  });
+  const models = await hooks.provider.models({ models: {} }, { auth: { access: "a" } });
+  assert.deepEqual(Object.keys(models["GLM-5.4"].variants), [
+    "low",
+    "medium",
+    "high",
+  ]);
+  assert.equal(models["GLM-5.4"].reasoning, true);
+  assert.equal(models["GLM-5.4"].tag, "深度");
+});
+
 test("provider.models 失败时回退静态列表", async () => {
   const hooks = await WebAI2APIDeepSeek(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",

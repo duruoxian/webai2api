@@ -49,6 +49,15 @@ DEFAULT_CONFIG: dict = {
         "qwen": "qwen3.7-plus",
         "cantrust": "ct-deepseek-v4.1-flash",
     },
+    # 模型能力/档位元数据：模型名 → {variants, tag, free, rate}。
+    # 只给真正支持 reasoning_effort 的模型声明 variants；新增模型只改这里。
+    "meta": {
+        "GLM-5.3": {"variants": ["low", "medium", "high"]},
+        "GLM-5.3-Flash": {"variants": ["low", "medium", "high"]},
+        "qwen3.7-plus": {"variants": ["low", "medium", "high"]},
+        "qwen3.8-max": {"variants": ["low", "medium", "high"]},
+        "qwen3.8-omni-flash": {"variants": ["low", "medium", "high"]},
+    },
     # 前缀 → provider（与 providers.MODEL_PREFIXES 保持一致）。
     "prefixes": [
         ["ct-", "cantrust"],
@@ -96,6 +105,28 @@ def _normalize(raw: dict) -> dict:
         val = raw.get(key)
         if isinstance(val, dict):
             cfg[key].update({str(k): str(v) for k, v in val.items()})
+    meta = raw.get("meta")
+    if isinstance(meta, dict):
+        for mid, item in meta.items():
+            if not isinstance(item, dict):
+                continue
+            clean: dict = {}
+            variants = item.get("variants")
+            if isinstance(variants, list):
+                clean["variants"] = [
+                    str(v).strip() for v in variants
+                    if isinstance(v, str) and v.strip()
+                ]
+            tag = item.get("tag")
+            if isinstance(tag, str) and tag.strip():
+                clean["tag"] = tag.strip()
+            if isinstance(item.get("free"), bool):
+                clean["free"] = item["free"]
+            rate = item.get("rate")
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+                clean["rate"] = rate
+            if clean:
+                cfg["meta"][str(mid)] = clean
     for key in ("prefixes",):
         val = raw.get(key)
         if isinstance(val, list):
@@ -256,6 +287,22 @@ def internal_id(model: str) -> str:
     """对外模型名 → 上游内部模型 ID（未配置则原样返回）。"""
     model = (model or "").strip()
     return str(load().get("internal_map", {}).get(model, model))
+
+
+def model_meta(model: str | None) -> dict:
+    """模型能力/档位元数据（variants/tag/free/rate）；未配置返回空 dict。"""
+    mid = (model or "").strip()
+    if not mid:
+        return {}
+    meta = load().get("meta", {})
+    hit = meta.get(mid)
+    if hit is None:
+        low = mid.lower()
+        for key, value in meta.items():
+            if str(key).lower() == low:
+                hit = value
+                break
+    return dict(hit) if isinstance(hit, dict) else {}
 
 
 def canonical_name(model: str) -> str:

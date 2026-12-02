@@ -353,13 +353,19 @@ class ProviderRegistry:
     def _model_entry(mid: str, prov: str) -> dict:
         # 附带真实能力/额度元数据：客户端可据此自动配置，不再依赖
         # 静态写死（OpenAI schema 之外的字段客户端会忽略，加字段安全）
-        return {
+        entry = {
             "id": mid,
             "object": "model",
             "owned_by": f"{prov}-web",
             "capabilities": model_capabilities(mid),
             "limit": model_limits(mid),
         }
+        # 档位/标签等外置元数据（data/models.json 的 meta），新增模型无需改代码。
+        meta = models_config.model_meta(mid)
+        for key in ("variants", "tag", "free", "rate"):
+            if key in meta:
+                entry[key] = meta[key]
+        return entry
 
     def pool_for_model(self, model: str | None) -> GenericClientPool:
         m = (model or "").strip().lower()

@@ -310,6 +310,18 @@ function makeHooks(platform, input, options = {}) {
               limit: { context: 262144, output: 32768 },
               tool_call: true,
             };
+            // 档位/标签由 sidecar 的模型元数据驱动（data/models.json 的 meta），
+            // 新增平台/模型无需改插件代码。
+            const entry = out[id];
+            if (Array.isArray(m.variants) && m.variants.length) {
+              entry.reasoning = true;
+              entry.variants = Object.fromEntries(
+                m.variants.map((v) => [String(v), {}])
+              );
+            }
+            if (m.tag) entry.tag = String(m.tag);
+            if (typeof m.free === "boolean") entry.free = m.free;
+            if (typeof m.rate === "number") entry.rate = m.rate;
           }
           return out;
         } catch {

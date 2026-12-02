@@ -52,6 +52,9 @@ Agent 里用 `<provider>/<model>`：
   `reasoning_effort`，不需要额外配置。
 - **不同上游模型**（如 GLM-5.3 与 GLM-5.3-Flash、Qwen 3.7 与 3.8）：在 Magpie 里是**独立模型条目**，
   直接选具体模型即可。新模型可通过 `data/models.json` 外置清单加入（热加载，不用重打包）。
+- **档位是配置驱动的，不绑定某个平台**：`data/models.json` 的 `meta` 里给任意模型声明
+  `{"variants": ["low", "medium", "high"], "tag": "..."}`，插件就会把它映射成 Magpie 的推理档位。
+  新增平台/模型只改配置，不改插件代码；前提是该平台的 sidecar 适配器支持 `reasoning_effort`。
 
 ## 限流与模型降级
 
