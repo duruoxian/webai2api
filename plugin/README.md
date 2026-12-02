@@ -43,7 +43,7 @@ magpie plugin add ./plugin
 
 Agent 里用 `<provider>/<model>`：
 
-- `webai-deepseek/deepseek-v4.1-flash`
+- `webai-deepseek/deepseek-v4.1-flash`（默认开深度思考 + 联网；请求 `extra_body` 可显式关闭）
 - `webai-glm/GLM-5.3-Flash`
 - `webai-kimi/kimi-k3`
 - `webai-qwen/qwen3.7-plus`

@@ -63,7 +63,8 @@ class AppConfig:
     session_cache_max_size: int = 500
     session_cache_ttl: int = 7200
 
-    search_enabled: bool = False
+    # 网页版只剩 V4.1 Flash：默认开联网（extra_body 可显式关掉）。
+    search_enabled: bool = True
     strip_citations: bool = True
 
     file_upload_enabled: bool = True

@@ -77,7 +77,7 @@ def _base_defaults(store: Store) -> dict:
         "min_interval": float(
             store.get_setting("deepseek_min_request_interval", "1.2")
         ),
-        "search": store.get_setting("deepseek_search", "false"),
+        "search": store.get_setting("deepseek_search", "true"),
     }
 
 

@@ -7,9 +7,10 @@ export const PLATFORMS = {
     platform: "deepseek",
     models: {
       "deepseek-v4.1-flash": {
-        name: "DeepSeek V4.1 Flash",
+        name: "DeepSeek V4.1 Flash（默认思考+联网）",
         limit: { context: 1000000, output: 384000 },
         tool_call: true,
+        reasoning: true,
       },
     },
   },

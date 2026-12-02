@@ -146,6 +146,9 @@ def _resolve_model_and_type(openai_payload: dict, config: AppConfig) -> tuple[st
     model = str(openai_payload.get("model", config.default_model))
     if model in ("deepseek-reasoner", "deepseek-r1"):
         return model, "expert", True
+    if model == "deepseek-v4.1-flash":
+        # 网页版只剩这一个模型：默认开深度思考（extra_body 可显式关掉）。
+        return model, "default", True
     return model, "default", False
 
 
