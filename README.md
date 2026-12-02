@@ -5,6 +5,12 @@
 把 DeepSeek、智谱清言、Kimi、通义千问四家 AI 的**网页版**反向代理成统一的
 OpenAI 兼容 API，自带中文管理面板。Windows 下解压即用，全程本机运行。
 
+## Magpie 插件
+
+本仓库同时提供 Magpie 供应商插件：将上述网页版模型接入 Magpie，账号、模型、用量与登录
+复用 Magpie 原生界面，不保留独立面板。安装方式、供应商与模型列表见
+[plugin/README.md](plugin/README.md)。
+
 ## 界面预览
 
 **总览**——账号健康、模型用量、请求统计一屏尽览：
