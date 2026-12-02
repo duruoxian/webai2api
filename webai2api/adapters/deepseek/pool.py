@@ -61,7 +61,7 @@ def _base_defaults(store: Store) -> dict:
     return {
         "base_url": store.get_setting("deepseek_base_url", "https://chat.deepseek.com"),
         "wasm_path": store.get_setting("deepseek_wasm_path", "./sha3_wasm_bg.wasm"),
-        "default_model": store.get_setting("deepseek_default_model", "deepseek-chat"),
+        "default_model": store.get_setting("deepseek_default_model", "deepseek-v4.1-flash"),
         "anti_min": float(store.get_setting("deepseek_anti_min", "1.5")),
         "anti_max": float(store.get_setting("deepseek_anti_max", "3.0")),
         "max_concurrency": int(store.get_setting("deepseek_max_concurrency", "1")),

@@ -5,8 +5,8 @@ from pathlib import Path
 
 
 EXPOSED_MODELS = (
-    "deepseek-chat",
-    "deepseek-reasoner",
+    # 2026-12：DeepSeek 网页版对外只剩 V4.1 Flash 一个模型。
+    "deepseek-v4.1-flash",
     "default",
 )
 

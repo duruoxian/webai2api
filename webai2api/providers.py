@@ -14,7 +14,7 @@ from .adapters.openai_compat.pool import build_pool as build_compat_pool
 from .store import Store
 from . import models_config
 
-DEFAULT_MODEL = "deepseek-chat"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 # 各 provider 的推荐额度 + 硬上限（面板可改，但不能超过上限）
 DEFAULT_LIMITS: dict[str, dict[str, int]] = {
@@ -36,7 +36,8 @@ MAX_LIMITS: dict[str, dict[str, int]] = {
 # 注意：这里是「代码内兜底」，运行时以 data/models.json 为准（改模型不重打包）。
 # qwen3.8-max 在网页反代下稳定性差（实测语序混乱/逻辑不连贯），生产建议 qwen3.7-plus。
 PROVIDER_MODELS: dict[str, list[str]] = {
-    "deepseek": ["deepseek-chat", "deepseek-reasoner"],
+    # 2026-12：DeepSeek 网页版只出 V4.1 Flash 一个模型。
+    "deepseek": ["deepseek-v4.1-flash"],
     "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
     "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
     "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],

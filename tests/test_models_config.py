@@ -25,7 +25,7 @@ def test_normalize_ignores_junk(monkeypatch, tmp_path):
     assert c["models"]["kimi"] == ["kimi-new"]
     assert c["aliases"]["latest"] == "kimi-new"
     # 未提供的平台继续用代码兜底
-    assert "deepseek-chat" in c["models"]["deepseek"]
+    assert "deepseek-v4.1-flash" in c["models"]["deepseek"]
 
 
 def test_hot_reload_on_mtime(monkeypatch, tmp_path):

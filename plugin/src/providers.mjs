@@ -6,16 +6,10 @@ export const PLATFORMS = {
     name: "DeepSeek 网页版",
     platform: "deepseek",
     models: {
-      "deepseek-chat": {
-        name: "DeepSeek Chat",
+      "deepseek-v4.1-flash": {
+        name: "DeepSeek V4.1 Flash",
         limit: { context: 1000000, output: 384000 },
         tool_call: true,
-      },
-      "deepseek-reasoner": {
-        name: "DeepSeek Reasoner",
-        limit: { context: 1000000, output: 384000 },
-        tool_call: true,
-        reasoning: true,
       },
     },
   },
@@ -146,4 +140,17 @@ export const MODEL_PREFIXES = {
   kimi: ["kimi", "moonshot"],
   qwen: ["qwen"],
   cantrust: ["ct-"],
+};
+
+// 平台内的模型降级链：上游 429/5xx 时按顺序换模型（同平台、同账号池）。
+// 用户明确：DeepSeek / GLM 不自动降级；Kimi / Qwen 允许。
+export const MODEL_FALLBACKS = {
+  kimi: {
+    "kimi-k3": ["kimi-k2.8", "kimi-k2.6"],
+    "kimi-k2.8": ["kimi-k2.6"],
+  },
+  qwen: {
+    "qwen3.8-max": ["qwen3.7-plus"],
+    "qwen3.8-omni-flash": ["qwen3.7-plus"],
+  },
 };

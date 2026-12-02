@@ -3,6 +3,11 @@
 把 webai2api 反代的网页版模型接入 Magpie 的供应商插件。**没有独立面板、没有托盘、没有自建 UI**：
 登录、账号、模型、用量全部使用 Magpie 原生界面。
 
+## 明天怎么用（两步）
+
+1. `magpie plugin add ./plugin`（本地目录；插件自带 `bin/webai2api.exe`）；
+2. 在 Magpie 供应商页登录网页账号即可，sidecar 会自动拉起，不用单独启动反代。
+
 ## 它做什么
 
 - 在 Magpie 里提供 5 个供应商：`webai-deepseek` / `webai-glm` / `webai-kimi` / `webai-qwen` / `webai-cantrust`。
@@ -13,16 +18,17 @@
 
 ## 安装
 
-开发期（本地目录）：
+本地目录（推荐，插件自带 sidecar）：
 
 ```bash
 magpie plugin add ./plugin
 ```
 
-然后在 Magpie 的「插件」页确认插件已加载。sidecar 会随插件宿主启动；首次启动会生成内部 token，
+插件目录里带 `bin/webai2api.exe`（onedir 产物），`ensureSidecar` 会优先用它，
+不需要你另外安装 Python 或启动反代。首次启动会生成内部 token，
 保存在 Magpie 配置目录的 `webai2api/internal-token`，数据目录为 `webai2api/data/`。
 
-如果 `webai2api` 不在 PATH（源码开发常见），用环境变量指定：
+如果 `bin/` 里没有可执行文件（比如从源码仓库安装），才需要环境变量指定：
 
 - `WEBAI2API_PYTHON=/path/to/.venv/Scripts/python.exe` → 插件执行 `python -m webai2api --headless …`
 - `WEBAI2API_BIN=/path/to/webai2api.exe` → 直接执行该 exe
@@ -37,7 +43,7 @@ magpie plugin add ./plugin
 
 Agent 里用 `<provider>/<model>`：
 
-- `webai-deepseek/deepseek-chat`
+- `webai-deepseek/deepseek-v4.1-flash`
 - `webai-glm/GLM-5.3-Flash`
 - `webai-kimi/kimi-k3`
 - `webai-qwen/qwen3.7-plus`
@@ -58,12 +64,14 @@ Agent 里用 `<provider>/<model>`：
 
 ## 限流与模型降级
 
-- **默认不自动降级模型**：Qwen 3.8 被限流时，sidecar 会把该账号冷却（60 秒起、逐次翻倍，最长 15 分钟），
-  并尝试同平台的其它可用账号；所有账号都冷却时返回 429。
-- **要 3.8 → 3.7 自动降级**：用 Magpie 的**路由组**把 `webai-qwen/qwen3.8-max` 设为主模型、
-  `webai-qwen/qwen3.7-plus` 设为后备。收到 429/5xx 时 Magpie 会切到后备模型。
-- **怎么知道降级了**：Magpie 的路由追踪/日志会显示实际命中的模型；回复的 `model` 字段也会是后备模型；
-  用量页按模型统计会看到 3.7 的调用上升。
+- **DeepSeek / GLM：不自动降级。** 被限流时 sidecar 冷却账号、尝试同平台其它账号；都不可用就返回 429。
+- **Kimi / Qwen：自动降级。** 上游 429/5xx 时插件按平台内链换模型重试：
+  - `kimi-k3 → kimi-k2.8 → kimi-k2.6`
+  - `qwen3.8-max → qwen3.7-plus`
+  - `qwen3.8-omni-flash → qwen3.7-plus`
+- **怎么知道降级了**：成功降级的响应带 `x-webai2api-fallback: 原模型->实际模型` 头，
+  插件日志也会写一条；sidecar 的用量按实际模型记账，Magpie 用量页能看到后备模型的调用上升。
+- 跨平台/跨供应商的降级仍可用 Magpie 路由组（例如 `webai-qwen/qwen3.8-max` 后备到别的供应商）。
 
 ## 两个账号与防封
 

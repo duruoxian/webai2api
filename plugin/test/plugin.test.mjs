@@ -29,8 +29,8 @@ test("config 声明 webai-deepseek 供应商与静态模型", async () => {
   await hooks.config(cfg);
   const p = cfg.provider["webai-deepseek"];
   assert.equal(p.npm, "@ai-sdk/openai-compatible");
-  assert.ok(p.models["deepseek-chat"]);
-  assert.equal(p.models["deepseek-chat"].tool_call, true);
+  assert.ok(p.models["deepseek-v4.1-flash"]);
+  assert.equal(p.models["deepseek-v4.1-flash"].tool_call, true);
 });
 
 test("五个插件导出都声明各自的供应商", async () => {
@@ -143,6 +143,47 @@ test("远端模型元数据映射成 Magpie 档位与标签", async () => {
   assert.equal(models["GLM-5.4"].tag, "深度");
 });
 
+test("Kimi 429 时自动降级到 k2.8", async () => {
+  const calls = [];
+  const hooks = await WebAI2APIKimi(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+    fetchImpl: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+          status: 429,
+        });
+      }
+      return new Response(JSON.stringify({ model: "kimi-k2.8" }), { status: 200 });
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "kimi-k3", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls[0].model, "kimi-k3");
+  assert.equal(calls[1].model, "kimi-k2.8");
+  assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
+});
+
+test("GLM 429 不降级", async () => {
+  const hooks = await WebAI2APIDeepSeek(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+    fetchImpl: async () => new Response("{}", { status: 429 }),
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [] }),
+  });
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("x-webai2api-fallback"), null);
+});
+
 test("provider.models 失败时回退静态列表", async () => {
   const hooks = await WebAI2APIDeepSeek(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",
@@ -152,7 +193,7 @@ test("provider.models 失败时回退静态列表", async () => {
     },
   });
   const models = await hooks.provider.models({ models: {} });
-  assert.ok(models["deepseek-chat"]);
+  assert.ok(models["deepseek-v4.1-flash"]);
 });
 
 test("provider.models 合并远端目录并按平台前缀过滤", async () => {

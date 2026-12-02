@@ -28,7 +28,7 @@ CONFIG_FILENAME = "models.json"
 DEFAULT_CONFIG: dict = {
     "version": 1,
     "models": {
-        "deepseek": ["deepseek-chat", "deepseek-reasoner"],
+        "deepseek": ["deepseek-v4.1-flash"],
         "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
         "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
         "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
@@ -43,7 +43,7 @@ DEFAULT_CONFIG: dict = {
     "aliases": {},
     # 未知模型兜底：按前缀猜测时使用的「该平台最新已知模型」。
     "fallbacks": {
-        "deepseek": "deepseek-chat",
+        "deepseek": "deepseek-v4.1-flash",
         "chatglm": "GLM-5.3",
         "kimi": "kimi-k3",
         "qwen": "qwen3.7-plus",

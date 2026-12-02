@@ -1,8 +1,24 @@
-import { PLATFORMS, providerConfigEntry, MODEL_PREFIXES } from "./src/providers.mjs";
+import path from "node:path";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  PLATFORMS,
+  providerConfigEntry,
+  MODEL_PREFIXES,
+  MODEL_FALLBACKS,
+} from "./src/providers.mjs";
 import { sidecarFetch } from "./src/http.mjs";
 import { ensureSidecar } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 插件目录：本地安装时 bin/webai2api.exe 随插件一起分发。
+const pluginDir = path.dirname(fileURLToPath(import.meta.url));
+const bundledSidecar = path.join(
+  pluginDir,
+  "bin",
+  process.platform === "win32" ? "webai2api.exe" : "webai2api"
+);
 
 // 五个供应商共享同一个 sidecar：模块级 promise，避免并发启动 5 个进程。
 const sharedSidecars = new Map();
@@ -26,6 +42,19 @@ function makeHooks(platform, input, options = {}) {
   const loginTimeoutMs = Number(options.loginTimeoutMs ?? 180000);
   const cardActions = Boolean(input?.magpie?.cardActions);
   const poolMode = Boolean(options.poolMode);
+  const fallbackChain = MODEL_FALLBACKS[platform] || {};
+  const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+
+  // 本地安装优先用插件自带的 sidecar（明天只装插件即可）。
+  const sidecarOptions = { ...options };
+  if (!sidecarOptions.command && existsSync(bundledSidecar)) {
+    sidecarOptions.command = [
+      bundledSidecar,
+      "--headless",
+      "--port",
+      String(sidecarOptions.port || 18321),
+    ];
+  }
 
   const sidecarKey = [
     input?.directory || process.cwd(),
@@ -54,7 +83,7 @@ function makeHooks(platform, input, options = {}) {
       ensureSidecar({
         $: input?.$,
         directory: input?.directory || process.cwd(),
-        options,
+        options: sidecarOptions,
         log,
       })
     );
@@ -201,17 +230,55 @@ function makeHooks(platform, input, options = {}) {
           async fetch(url, init) {
             if (!sc) throw new Error("webai2api sidecar 未就绪");
             const u = new URL(url);
-            return sidecarFetch({
-              baseUrl: sc.baseUrl,
-              token: sc.token,
-              path: `${u.pathname}${u.search}`,
-              method: init?.method || "GET",
-              body: init?.body,
-              headers: init?.headers,
-              account,
-              fetchImpl: options.fetchImpl,
-              signal: init?.signal,
-            });
+            const send = (body) =>
+              sidecarFetch({
+                baseUrl: sc.baseUrl,
+                token: sc.token,
+                path: `${u.pathname}${u.search}`,
+                method: init?.method || "GET",
+                body,
+                headers: init?.headers,
+                account,
+                fetchImpl: options.fetchImpl,
+                signal: init?.signal,
+              });
+
+            let res = await send(init?.body);
+
+            // Kimi / Qwen：429/5xx 时按平台内降级链换模型重试一次。
+            let payload = null;
+            if (typeof init?.body === "string") {
+              try {
+                payload = JSON.parse(init.body);
+              } catch {
+                payload = null;
+              }
+            }
+            const model = payload?.model;
+            const chain = model ? fallbackChain[model] : null;
+            if (!RETRYABLE.has(res.status) || !chain?.length) return res;
+
+            for (const alt of chain) {
+              log(`[webai2api] ${model} → ${alt}（上游 ${res.status}）`);
+              const altRes = await send(
+                JSON.stringify({ ...payload, model: alt })
+              );
+              if (!RETRYABLE.has(altRes.status)) {
+                try {
+                  const headers = new Headers(altRes.headers);
+                  headers.set("x-webai2api-fallback", `${model}->${alt}`);
+                  return new Response(altRes.body, {
+                    status: altRes.status,
+                    statusText: altRes.statusText,
+                    headers,
+                  });
+                } catch {
+                  return altRes;
+                }
+              }
+              res = altRes;
+            }
+            return res;
           },
         };
       },
