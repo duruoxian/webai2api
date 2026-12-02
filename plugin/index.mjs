@@ -222,6 +222,15 @@ function makeHooks(platform, input, options = {}) {
 
     auth: {
       provider: def.id,
+      options: [
+        {
+          key: "poolMode",
+          label: "共享账号池 / Shared account pool",
+          description:
+            "Leave one Magpie account enabled and let the sidecar rotate between all signed-in accounts for this website (session sticky, cooldown on 429, daily cap).",
+          default: false,
+        },
+      ],
       methods,
       async loader(getAuth) {
         let sc = null;
