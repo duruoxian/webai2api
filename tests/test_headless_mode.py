@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from webai2api.app import build_app
@@ -48,6 +49,14 @@ def test_internal_key_rejects_wrong_token(tmp_path):
     _, client = _client(tmp_path)
     r = client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
     assert r.status_code == 401
+
+
+def test_headless_requires_internal_token(tmp_path):
+    store = Store(tmp_path / "data" / "webai2api.db")
+    logger = logging.getLogger("webai2api.test.headless")
+    registry = ProviderRegistry(store, logger)
+    with pytest.raises(ValueError, match="internal_token"):
+        build_app(store, registry, logger, headless=True, internal_token="")
 
 
 def test_ensure_internal_key_is_idempotent(tmp_path):

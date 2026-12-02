@@ -15,7 +15,7 @@ function fakeInput(extra = {}) {
   };
 }
 
-test("usage 无真实额度时不伪造 used，并列出卡片操作", async () => {
+test("usage 无真实额度时不伪造 used，也不放无效操作按钮", async () => {
   const hooks = await WebAI2APIDeepSeek(fakeInput(), {
     baseUrl: "http://127.0.0.1:8800",
     token: "t",
@@ -31,7 +31,7 @@ test("usage 无真实额度时不伪造 used，并列出卡片操作", async () 
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: "acc-1" }));
   assert.equal(u.windows[0].used, undefined);
   assert.equal(u.windows[0].display, "3 次");
-  assert.ok(u.actions.some((a) => a.id === "relogin"));
+  assert.equal(u.actions, undefined);
 });
 
 test("oauth authorize 返回可打开的 url，callback 轮询到 success", async () => {
@@ -64,7 +64,7 @@ test("oauth authorize 返回可打开的 url，callback 轮询到 success", asyn
   assert.deepEqual(r, {
     type: "success",
     access: "acc-9",
-    accountId: "我的号",
+    accountId: "acc-9",
     expires: 0,
   });
   assert.ok(calls >= 2);
@@ -100,32 +100,4 @@ test("CanTrustAI 用 api key 建 sidecar 账号并固定请求到它", async () 
     body: "{}",
   });
   assert.equal(seen.headers.get("x-account-id"), "acc-2");
-});
-
-test("checkin action 调内部接口并返回人话", async () => {
-  const seen = [];
-  const hooks = await WebAI2APICantrust(fakeInput(), {
-    baseUrl: "http://127.0.0.1:8800",
-    token: "t",
-    fetchImpl: async (url) => {
-      seen.push(String(url));
-      if (String(url).endsWith("/internal/accounts")) {
-        return new Response(
-          JSON.stringify({ ok: true, account: { id: "acc-2", name: "CT" } }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({ ok: true, outcome: "inactive" }),
-        { status: 200 }
-      );
-    },
-  });
-  const r = await hooks.auth.action(
-    async () => ({ type: "api", key: "sk-test" }),
-    {},
-    { id: "checkin" }
-  );
-  assert.ok(seen.some((u) => u.endsWith("/internal/checkin")));
-  assert.ok(r.message.includes("没有可签到"));
 });

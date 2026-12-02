@@ -10,22 +10,35 @@ export async function sidecarFetch({
   fetchImpl = fetch,
   signal,
 }) {
-  const h = new Headers(headers);
+  const secret = String(token || "").trim();
+  if (!secret) throw new Error("webai2api: missing internal token");
+  let h;
+  try {
+    h = new Headers(headers);
+  } catch (err) {
+    throw new Error(`webai2api: invalid headers for ${path}: ${err?.message || err}`);
+  }
   // 上游凭证由 sidecar 的账号池管理；Magpie 侧带来的 key 不透传。
-  h.set("authorization", `Bearer ${token}`);
+  h.set("authorization", `Bearer ${secret}`);
   if (account) h.set("x-account-id", String(account));
+  let passThrough = body;
   if (body !== undefined && !h.has("content-type")) {
     h.set("content-type", "application/json");
+  }
+  if (
+    body !== undefined &&
+    typeof body !== "string" &&
+    !(body instanceof Uint8Array) &&
+    !(body instanceof ArrayBuffer) &&
+    !(body instanceof Blob) &&
+    !(body instanceof ReadableStream)
+  ) {
+    passThrough = JSON.stringify(body);
   }
   return fetchImpl(`${baseUrl.replace(/\/$/, "")}${path}`, {
     method,
     headers: h,
-    body:
-      body === undefined
-        ? undefined
-        : typeof body === "string" || body instanceof Uint8Array
-          ? body
-          : JSON.stringify(body),
+    body: passThrough,
     signal,
   });
 }

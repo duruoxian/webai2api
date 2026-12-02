@@ -19,6 +19,14 @@ def test_v41_flash_defaults_to_thinking():
     assert thinking is True
 
 
+def test_reasoning_effort_disables_thinking():
+    search, thinking = _apply_extra_body(
+        {"model": "deepseek-v4.1-flash", "reasoning_effort": "low"}, True, _Cfg()
+    )
+    assert thinking is False
+    assert search is True
+
+
 def test_search_defaults_on_and_can_be_disabled():
     search, thinking = _apply_extra_body({"model": "deepseek-v4.1-flash"}, True, _Cfg())
     assert search is True

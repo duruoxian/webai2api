@@ -445,6 +445,10 @@ class HealthMonitor:
         for account in self.store.list_accounts():
             if not account.get("enabled"):
                 continue
+            # 占位账号（登录中/无凭证）不发真实上游请求，避免误判过期。
+            from .adapters.base import account_ready
+            if not account_ready(account):
+                continue
             if only_stale and time.time() - float(account.get("checked_at") or 0) < self.interval:
                 continue
             if self._periodic_exempt(account):

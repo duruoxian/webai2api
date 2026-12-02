@@ -31,6 +31,16 @@ def _hidden_kwargs() -> dict:
     return {"creationflags": 0x08000000}
 
 
+import re
+
+_SAFE_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def valid_account_id(acc_id: str) -> bool:
+    """登录状态文件只用安全 id，杜绝 Windows 路径穿越。"""
+    return bool(_SAFE_ACCOUNT_ID.fullmatch(str(acc_id or "")))
+
+
 def _state_dir() -> Path:
     d = user_data_dir() / "login_state"
     d.mkdir(parents=True, exist_ok=True)
@@ -38,6 +48,8 @@ def _state_dir() -> Path:
 
 
 def state_path(acc_id: str) -> Path:
+    if not valid_account_id(acc_id):
+        raise ValueError("invalid account id")
     return _state_dir() / f"{acc_id}.json"
 
 

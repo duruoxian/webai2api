@@ -1,101 +1,104 @@
+<p align="center"><img src="assets/logo.png" width="96" alt="webai2api logo"></p>
+
 # webai2api for Magpie
 
-将 webai2api 的网页版模型接入 Magpie 的供应商插件。插件不提供独立管理界面，
-账号、模型、用量与登录均复用 Magpie 原生能力。
+<p align="center">Use DeepSeek, GLM, Kimi, Qwen and CanTrustAI web accounts in [Magpie](https://usemagpie.ai) — one local headless sidecar, no separate panel.</p>
 
-## 概述
+> Community project. Not affiliated with Magpie or the upstream AI websites, and not reviewed by Magpie. Use at your own risk and for personal use only.
 
-- 五个供应商：DeepSeek、智谱清言、Kimi、通义千问、CanTrustAI。
-- 模型自动发现：登录后由 sidecar 返回模型清单，无需手工维护。
-- 自动拉起 sidecar：安装插件即可使用，无需单独启动反代进程。
-- 多账号与故障切换：支持 Magpie 账号固定与 sidecar 账号池两种模式。
-- 无独立面板、无托盘、无自建页面；仅监听回环地址。
+This plugin turns the web versions of five AI services into Magpie providers. Sign in from the
+Magpie provider row; models, accounts and usage appear in Magpie's native UI. The sidecar that
+speaks to each website starts automatically and listens only on `127.0.0.1`.
 
-## 工作原理
+## Install & sign in
+
+```bash
+magpie plugin add <path/to/webai2api/plugin>
+magpie plugin                      # webai2api ... signed in
+```
+
+Then, in Magpie:
+
+1. Open a provider below and click **Sign in**. A local browser window opens for the website login;
+   when it finishes, Magpie creates the account and refreshes the model list.
+2. For CanTrustAI, paste an API key instead — the plugin creates the matching sidecar account.
+3. Call models as `<provider>/<model>`, e.g. `webai-deepseek/deepseek-v4.1-flash`.
+
+No separate reverse-proxy process, tray icon or admin panel is needed. The plugin starts the
+sidecar on demand and reuses one instance across all five providers.
+
+## Providers and models
+
+| Provider ID | Website | Models |
+| --- | --- | --- |
+| `webai-deepseek` | DeepSeek | `deepseek-v4.1-flash` (thinking + web search on by default) |
+| `webai-glm` | 智谱清言 | `GLM-5.3`, `GLM-5.3-Flash` |
+| `webai-kimi` | Kimi | `kimi-k3`, `kimi-k2.8`, `kimi-k2.6` |
+| `webai-qwen` | 通义千问 | `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` |
+| `webai-cantrust` | CanTrustAI | `ct-deepseek-v4.1-flash` and five more |
+
+New upstream models come from the sidecar catalogue (`data/models.json`), so adding a model does
+not require a plugin change. `variants` / `tag` in that file become Magpie reasoning levels and
+model tags.
+
+## Behavior
+
+- **Reasoning levels.** GLM and Qwen models expose `low / medium / high` variants, mapped to the
+  upstream fast / deep / thinking modes.
+- **Rate-limit fallback.** DeepSeek and GLM do not fall back. Kimi and Qwen retry with the next
+  model in the same provider on 429/5xx; successful fallbacks carry the
+  `x-webai2api-fallback` response header so the actual model is visible.
+- **Account pooling.** By default one Magpie account maps to one website account. Enable the
+  shared pool in the provider's Magpie options to let the sidecar rotate across all signed-in
+  accounts with session stickiness, cooldown on rate limits and a daily request cap.
+
+## Options
+
+| Option | Where | Default | Meaning |
+| --- | --- | --- | --- |
+| `poolMode` | provider options (`共享账号池`) | `false` | Rotate all signed-in accounts for this website instead of pinning one. |
+| `port` | plugin options | `18321` | Loopback port for the sidecar. |
+| `loginTimeoutMs` | plugin options | `180000` | How long to wait for a web login. |
+
+## How it works
 
 ```text
-Magpie Agent
-    │  <provider>/<model>
-    ▼
-Magpie 网关（127.0.0.1:3425）
-    │  config / auth / provider.models / auth.usage
-    ▼
-webai2api Magpie 插件（Bun 宿主）
-    │  本地 HTTP（内部 Bearer）
-    ▼
-webai2api sidecar（--headless，127.0.0.1:18321）
-    │
-    ▼
-上游网页版
+Agent ─► Magpie gateway ─► webai2api plugin (Bun) ─► headless sidecar (127.0.0.1:18321) ─► website
 ```
 
-插件负责供应商声明、登录编排、请求转发与用量上报；sidecar 负责网页协议适配、
-会话维护与工具调用。
+The plugin only declares providers, orchestrates sign-in, forwards requests and reports usage.
+Web protocols, sessions and tool calling stay in the Python sidecar.
 
-## 安装
+## Security
+
+- The sidecar binds only to `127.0.0.1` and every internal call uses a random Bearer token stored
+  under the plugin data directory (`webai2api/internal-token`, relative to Magpie's plugin `input.directory`).
+- Website credentials live in the sidecar's SQLite database; the plugin stores only the account id.
+- The plugin never reads or forwards Magpie API keys upstream.
+
+## Development
+
+The repository does not ship the 80 MB sidecar binary. Build it locally before installing from source:
 
 ```bash
-magpie plugin add <插件目录>
+bash plugin/scripts/build-sidecar.sh      # writes plugin/bin/webai2api.exe
+cd plugin && node --test                  # plugin unit tests
+cd .. && .venv/Scripts/python.exe -m pytest tests/test_headless_mode.py tests/test_internal_api.py
 ```
 
-插件目录可自带 `bin/webai2api.exe`（本地打包产物），安装后由插件自动启动。
-首次启动会在 Magpie 配置目录生成内部 token（`webai2api/internal-token`），
-数据目录为 `webai2api/data/`。
+Without a bundled binary, set `WEBAI2API_BIN` (path to `webai2api.exe`) or `WEBAI2API_PYTHON`
+(Python interpreter; the plugin runs `python -m webai2api --headless`).
 
-仓库不包含二进制文件；从源码使用时，按「开发」一节构建 sidecar，或通过环境变量指定：
-
-- `WEBAI2API_PYTHON`：Python 解释器路径，插件执行 `python -m webai2api --headless`；
-- `WEBAI2API_BIN`：`webai2api` 可执行文件路径。
-
-## 供应商与模型
-
-| 供应商 ID | 平台 | 模型 |
-|---|---|---|
-| `webai-deepseek` | DeepSeek 网页版 | `deepseek-v4.1-flash`（默认思考 + 联网） |
-| `webai-glm` | 智谱清言 | `GLM-5.3`、`GLM-5.3-Flash` |
-| `webai-kimi` | Kimi | `kimi-k3`、`kimi-k2.8`、`kimi-k2.6` |
-| `webai-qwen` | 通义千问 | `qwen3.7-plus`、`qwen3.8-max`、`qwen3.8-omni-flash` |
-| `webai-cantrust` | CanTrustAI | `ct-deepseek-v4.1-flash` 等六个模型 |
-
-调用格式：`<provider>/<model>`，例如 `webai-deepseek/deepseek-v4.1-flash`。
-
-模型元数据（档位、标签、免费标记）由 `data/models.json` 的 `meta` 声明，
-新增模型无需修改插件代码。
-
-## 登录
-
-- **网页版平台**：在 Magpie 供应商行点击登录，由 sidecar 打开登录窗口；
-  完成后 Magpie 自动创建账号并刷新模型。
-- **CanTrustAI**：在供应商行填写 API Key，插件自动在 sidecar 建立对应账号。
-
-## 运行行为
-
-- **推理档位**：GLM 与千问模型提供 `low / medium / high` 三档，由 sidecar 映射为
-  上游的快速 / 深度 / 思考模式。
-- **限流降级**：DeepSeek 与 GLM 不自动降级；Kimi 与 Qwen 在 429/5xx 时按平台内
-  链路换模型重试，成功后在响应头 `x-webai2api-fallback` 标注实际模型。
-- **账号调度**：默认每个 Magpie 账号固定对应一个 sidecar 账号；启用 `poolMode`
-  后由 sidecar 账号池统一调度，提供会话粘性、限流冷却与日请求上限。
-
-## 安全
-
-- sidecar 仅绑定 `127.0.0.1`，内部接口使用随机 Bearer token。
-- 账号凭证仅保存在 sidecar 的 SQLite 中，插件只保存账号标识。
-- 插件不读取或转发 Magpie 的 API Key 至上游。
-
-## 开发
+Sandbox test without touching your real Magpie config:
 
 ```bash
-# 插件单测
-cd plugin && node --test
-
-# Python 侧测试
-.venv/Scripts/python.exe -m pytest tests/test_headless_mode.py tests/test_internal_api.py
-
-# 构建 sidecar
-.venv/Scripts/python.exe -m PyInstaller webai2api.spec --noconfirm
+sb=$(mktemp -d)
+m() { env HOME=$sb XDG_CONFIG_HOME=$sb/.config XDG_CACHE_HOME=$sb/.cache MAGPIE_ADDR=127.0.0.1:3499 magpie "$@"; }
+m plugin add ./plugin </dev/null
+m plugin
+m provider test webai-deepseek deepseek-v4.1-flash
 ```
 
-## 许可
+## License
 
 MIT

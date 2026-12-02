@@ -27,6 +27,23 @@ def _auth() -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKEN}"}
 
 
+def test_all_internal_endpoints_require_token(tmp_path):
+    """防止新增 /internal 端点漏写鉴权（登录提示页是唯一公开例外）。"""
+    store, client = _client(tmp_path)
+    # 用 openapi 枚举全部内部端点；登录提示页是唯一公开例外。
+    spec = client.get("/openapi.json").json()
+    paths = [p for p in spec.get("paths", {}) if p.startswith("/internal")]
+    assert len(paths) >= 7
+    for path in paths:
+        if path == "/internal/login/{session}" and "get" in spec["paths"][path]:
+            methods = [m for m in spec["paths"][path] if m != "get"]
+        else:
+            methods = list(spec["paths"][path])
+        for method in methods:
+            resp = client.request(method.upper(), path.replace("{session}", "acc-1"))
+            assert resp.status_code == 401, f"{method} {path} 未鉴权"
+
+
 def test_internal_requires_token(tmp_path):
     _, client = _client(tmp_path)
     assert client.get("/internal/accounts").status_code == 401

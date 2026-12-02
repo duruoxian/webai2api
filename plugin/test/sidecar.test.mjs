@@ -7,33 +7,68 @@ import { ensureSidecar } from "../src/sidecar.mjs";
 
 const dir = () => mkdtempSync(path.join(tmpdir(), "webai2api-side-"));
 
-const healthOk = () =>
-  new Response(JSON.stringify({ status: "ok", version: "0.1.53" }), { status: 200 });
+// 同时满足 /health 与带 token 的 /internal/accounts 才算可复用。
+function usableFetch({ token = "t", healthy = true, accountsOk = true } = {}) {
+  return async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/health")) {
+      return healthy
+        ? new Response(JSON.stringify({ status: "ok", version: "0.1.53" }), { status: 200 })
+        : new Response("", { status: 503 });
+    }
+    if (u.includes("/internal/accounts")) {
+      const h = new Headers(init?.headers);
+      if (accountsOk && h.get("authorization") === `Bearer ${token}`) {
+        return new Response(JSON.stringify({ ok: true, accounts: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 401 });
+    }
+    return new Response("", { status: 404 });
+  };
+}
 
-test("健康检查通过时复用，不 spawn", async () => {
+test("鉴权探针通过时复用，不 spawn", async () => {
   let spawned = 0;
   const r = await ensureSidecar({
     directory: dir(),
-    options: { port: 18321, token: "t" },
-    fetchImpl: async () => healthOk(),
+    options: { port: 18401, token: "t" },
+    fetchImpl: usableFetch(),
     spawnImpl: () => {
       spawned += 1;
       return { pid: 1 };
     },
   });
-  assert.equal(r.baseUrl, "http://127.0.0.1:18321");
+  assert.equal(r.baseUrl, "http://127.0.0.1:18401");
   assert.equal(r.token, "t");
   assert.equal(spawned, 0);
 });
 
-test("不健康时启动 sidecar，并等待健康", async () => {
+test("health 通过但 token 不匹配时不复用，也不启动", async () => {
+  let spawned = 0;
+  await assert.rejects(
+    ensureSidecar({
+      directory: dir(),
+      options: { port: 18402, token: "local-token" },
+      fetchImpl: usableFetch({ token: "other-instance-token", accountsOk: false }),
+      spawnImpl: () => {
+        spawned += 1;
+        return { pid: 1 };
+      },
+      healthTimeoutMs: 600,
+      pollIntervalMs: 50,
+    }),
+    /token 不匹配|启动超时/
+  );
+  assert.equal(spawned, 1, "会尝试启动自己的实例（占用端口时最终超时）");
+});
+
+test("不健康时启动 sidecar，并等待鉴权通过", async () => {
   let spawned = 0;
   let healthy = false;
   const r = await ensureSidecar({
     directory: dir(),
-    options: { port: 18322, token: "t" },
-    fetchImpl: async () =>
-      healthy ? healthOk() : new Response("", { status: 503 }),
+    options: { port: 18403, token: "t" },
+    fetchImpl: (url, init) => usableFetch({ healthy, token: "t" })(url, init),
     spawnImpl: (cmd, env) => {
       spawned += 1;
       assert.ok(cmd.includes("--headless"));
@@ -43,29 +78,46 @@ test("不健康时启动 sidecar，并等待健康", async () => {
     },
   });
   assert.equal(spawned, 1);
-  assert.equal(r.baseUrl, "http://127.0.0.1:18322");
+  assert.equal(r.baseUrl, "http://127.0.0.1:18403");
 });
 
-test("token 落盘且跨调用复用", async () => {  const d = dir();
+test("token 落盘且跨调用复用", async () => {
+  const d = dir();
   const first = await ensureSidecar({
     directory: d,
-    options: { port: 18323 },
-    fetchImpl: async () => healthOk(),
+    options: { port: 18404, token: "fixed-token" },
+    fetchImpl: usableFetch({ token: "fixed-token" }),
     spawnImpl: () => ({ pid: 3 }),
   });
-  const saved = readFileSync(
-    path.join(d, "webai2api", "internal-token"),
-    "utf8"
-  ).trim();
-  assert.equal(saved, first.token);
+  const saved = readFileSync(path.join(d, "webai2api", "internal-token"), "utf8").trim();
+  assert.equal(saved, "fixed-token");
+  assert.equal(first.token, "fixed-token");
 
   const second = await ensureSidecar({
     directory: d,
-    options: { port: 18323 },
-    fetchImpl: async () => healthOk(),
+    options: { port: 18404 },
+    fetchImpl: usableFetch({ token: saved }),
     spawnImpl: () => ({ pid: 4 }),
   });
   assert.equal(second.token, first.token);
+});
+
+test("并发调用共用一个启动流程", async () => {
+  let spawned = 0;
+  const fetcher = usableFetch({ healthy: false });
+  const args = () => ({
+    directory: dir(),
+    options: { port: 18405, token: "t" },
+    fetchImpl: fetcher,
+    spawnImpl: () => {
+      spawned += 1;
+      return { pid: 5 };
+    },
+    healthTimeoutMs: 400,
+    pollIntervalMs: 50,
+  });
+  await Promise.allSettled([ensureSidecar(args()), ensureSidecar(args())]);
+  assert.equal(spawned, 1, "同一端口只应 spawn 一次");
 });
 
 test("WEBAI2API_BIN 决定启动命令", async () => {
@@ -76,13 +128,12 @@ test("WEBAI2API_BIN 决定启动命令", async () => {
     let healthy = false;
     await ensureSidecar({
       directory: dir(),
-      options: { port: 18324, token: "t" },
-      fetchImpl: async () =>
-        healthy ? healthOk() : new Response("", { status: 503 }),
+      options: { port: 18406, token: "t" },
+      fetchImpl: (url, init) => usableFetch({ healthy, token: "t" })(url, init),
       spawnImpl: (c) => {
         cmd = c;
         healthy = true;
-        return { pid: 5 };
+        return { pid: 6 };
       },
     });
   } finally {

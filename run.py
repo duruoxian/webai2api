@@ -255,44 +255,44 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("启动备份失败: %s", exc)
 
-    # 千问中继预热：启动即拉起已登录账号的隐藏中继，消掉首次请求约 15 秒冷启动。
-    # 只预热「启用且已有凭证」的账号；quiet 模式下登录态失效也不会弹窗，
-    # 用户在面板里重新登录后下次启动自然恢复预热。
-    try:
-        import threading as _threading
+    if not HEADLESS:
+        # 千问中继预热：启动即拉起已登录账号的隐藏中继，消掉首次请求约 15 秒冷启动。
+        # headless 模式下不做预热——避免为每个账号拉起 WebView2 进程。
+        try:
+            import threading as _threading
 
-        from webai2api.paths import user_data_dir
-        from webai2api.qwen_relay import RelayManager
-        from webai2api.store import Store
+            from webai2api.paths import user_data_dir
+            from webai2api.qwen_relay import RelayManager
+            from webai2api.store import Store
 
-        def _prewarm_qwen_relays() -> None:
-            try:
-                st = Store(user_data_dir() / "webai2api.db")
-                for acc in st.list_accounts("qwen"):
-                    if not (acc.get("enabled")
-                            and (acc.get("auth_token") or "").strip()):
-                        continue
-                    try:
-                        RelayManager(str(acc["id"]), logger).ensure(
-                            timeout=90, quiet=True)
-                        logger.info("千问中继预热完成: %s", acc.get("name") or acc["id"])
-                    except Exception as exc:  # noqa: BLE001
-                        logger.info("千问中继预热失败(%s): %s",
-                                    acc.get("name") or acc.get("id"), exc)
-            except Exception as exc:  # noqa: BLE001
-                logger.info("千问中继预热跳过: %s", exc)
+            def _prewarm_qwen_relays() -> None:
+                try:
+                    st = Store(user_data_dir() / "webai2api.db")
+                    for acc in st.list_accounts("qwen"):
+                        if not (acc.get("enabled")
+                                and (acc.get("auth_token") or "").strip()):
+                            continue
+                        try:
+                            RelayManager(str(acc["id"]), logger).ensure(
+                                timeout=90, quiet=True)
+                            logger.info("千问中继预热完成: %s", acc.get("name") or acc["id"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.info("千问中继预热失败(%s): %s",
+                                        acc.get("name") or acc.get("id"), exc)
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("千问中继预热跳过: %s", exc)
 
-        _threading.Thread(target=_prewarm_qwen_relays,
-                          name="qwen-prewarm", daemon=True).start()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("千问中继预热初始化失败: %s", exc)
+            _threading.Thread(target=_prewarm_qwen_relays,
+                              name="qwen-prewarm", daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("千问中继预热初始化失败: %s", exc)
 
     import asyncio
 
     import uvicorn
 
     # 端口可能因绑定竞态被 _run_server 换掉：URL/端口文件统一在服务就绪后写
-    port_holder = {"port": port}
+    port_holder = {"port": port, "ready": False, "failed": ""}
 
     def _run_server() -> None:
         # TOCTOU 兜底：_find_free_port 探测与真正绑定之间端口可能被抢；
@@ -312,30 +312,39 @@ def main() -> None:
             except (OSError, SystemExit) as exc:
                 logger.error("端口 %s 绑定失败(%s)", p, exc)
                 if FIXED_PORT:
-                    # 插件模式端口是约定值，换端口会让 Magpie 找不到 sidecar
+                    # 插件模式端口是约定值，不能换端口让 Magpie 找不到；必须报错退出。
+                    port_holder["failed"] = f"端口 {p} 绑定失败: {exc}"
                     return
                 logger.error("尝试换端口")
                 p = _find_free_port(p + 1)
                 port_holder["port"] = p
             except Exception as exc:  # noqa: BLE001
                 logger.error("服务启动异常: %s", exc, exc_info=True)
+                port_holder["failed"] = str(exc)
                 return
             finally:
                 loop.close()
 
     threading.Thread(target=_run_server, name="uvicorn", daemon=True).start()
 
+    if port_holder.get("failed"):
+        logger.error("服务无法启动: %s", port_holder["failed"])
+        if HEADLESS:
+            os._exit(1)
+        return
     if not _wait_port(port_holder):
         logger.error("服务在超时时间内未就绪")
+        if HEADLESS:
+            os._exit(1)
 
     port = port_holder["port"]
     base_url = f"http://{HOST}:{port}/v1"
     admin_url = f"http://{HOST}:{port}/admin"
     logger.info("服务地址 %s", base_url)
 
-    # 把实际端口写到 exe 同级文件，方便用户/脚本查看（就绪后写才是最终端口）
+    # 端口文件写进隔离的数据目录，避免多个 WAPI_DATA_DIR 实例互相覆盖。
     try:
-        with open(os.path.join(log_dir, "current_port.txt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(data_dir, "current_port.txt"), "w", encoding="utf-8") as f:
             f.write(f"{port}\n{base_url}\n")
     except Exception:
         pass

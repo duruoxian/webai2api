@@ -175,6 +175,14 @@ def _apply_extra_body(
             search_enabled = bool(extra["search_enabled"])
         thinking_enabled = bool(extra.get("thinking_enabled", thinking_enabled))
 
+    # Magpie 推理档位：none/minimal/low → 关思考；medium/high/max → 开思考。
+    # 显式 extra_body.thinking_enabled 优先级最高（上面已处理）。
+    effort = str(openai_payload.get("reasoning_effort") or "").strip().lower()
+    if effort in ("none", "minimal", "low", "off", "false") and "thinking_enabled" not in (extra if isinstance(extra, dict) else {}):
+        thinking_enabled = False
+    elif effort in ("medium", "high", "max") and "thinking_enabled" not in (extra if isinstance(extra, dict) else {}):
+        thinking_enabled = True
+
     return search_enabled, thinking_enabled
 
 # ═══════════════════════════════════════════════════════════════

@@ -6,6 +6,7 @@ cookie 等）。插件据此完成账号发现、模型发现、登录编排与�
 from __future__ import annotations
 
 import hmac
+import html
 import time
 from logging import Logger
 
@@ -13,6 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from .login import valid_account_id
 from .providers import PUBLIC_PROVIDERS
 
 
@@ -151,6 +153,8 @@ def create_internal_router(
     async def login_status(session: str, request: Request):
         if not _authorized(request):
             return _deny()
+        if not valid_account_id(session):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
         acc = await run_in_threadpool(store.get_account, session)
         if not acc:
             return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
@@ -164,6 +168,8 @@ def create_internal_router(
     async def login_cancel(session: str, request: Request):
         if not _authorized(request):
             return _deny()
+        if not valid_account_id(session):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
         return await run_in_threadpool(login_mgr.cancel, session)
 
     @router.get("/login/{session}", response_class=HTMLResponse)
@@ -180,7 +186,7 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
 <p>请在弹出的窗口里完成登录，然后回到 Magpie。登录成功后账号会自动出现。</p>
 <p>如果窗口没有出现，请回到 Magpie 重新点击该供应商的登录按钮。</p>
 <p style="color:#888">session: <code>%s</code></p>"""
-            % session
+            % html.escape(session)
         )
 
     @router.post("/checkin")

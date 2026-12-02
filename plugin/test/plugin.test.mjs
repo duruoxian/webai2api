@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   WebAI2APIDeepSeek,
   WebAI2APIGLM,
@@ -74,6 +75,16 @@ test("loader 带上内部 token 与账号固定头", async () => {
   assert.equal(seen.url, "http://127.0.0.1:8800/v1/chat/completions");
   assert.equal(seen.headers.get("authorization"), "Bearer test-token");
   assert.equal(seen.headers.get("x-account-id"), "acc-1");
+});
+
+test("package 元数据符合 Magpie 插件约定", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const pkg = JSON.parse(readFileSync(path.join(dir, "..", "package.json"), "utf8"));
+  assert.equal(pkg.type, "module");
+  assert.equal(pkg.exports["./server"], pkg.main);
+  assert.equal(pkg.magpie.name, "webai2api");
+  assert.ok(pkg.magpie.icon.startsWith("data:image/png;base64,"));
+  assert.ok(pkg.keywords.includes("magpie-plugin"));
 });
 
 test("入口只导出五个插件函数与 _internal 辅助对象", () => {

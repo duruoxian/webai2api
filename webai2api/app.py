@@ -94,6 +94,8 @@ def build_app(
     headless: bool = False,
     internal_token: str = "",
 ) -> FastAPI:
+    if headless and not str(internal_token or "").strip():
+        raise ValueError("headless 模式必须提供 internal_token（WAPI_INTERNAL_TOKEN）")
     app = FastAPI(title="webai2api", version=__version__)
     # 模型发现器：绑定 Store 并注册（外置清单的「刷新模型」用）
     try:
@@ -271,10 +273,13 @@ def create_default_app(*, headless: bool = False, internal_token: str = "") -> F
     logger.info("webai2api %s 初始化完成，数据库: %s", __version__, store.db_path)
 
     app = build_app(store, registry, logger, headless=headless, internal_token=internal_token)
-    try:
-        monitor = HealthMonitor(store, logger)
-        monitor.start()
-        app.state.health_monitor = monitor
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("健康检查启动失败: %s", exc)
+    if not headless:
+        # headless sidecar 不做周期上游健康检查：Magpie 自己有账号健康探测，
+        # 避免后台对网页版账号发无意义请求（烧额度/触发风控）。
+        try:
+            monitor = HealthMonitor(store, logger)
+            monitor.start()
+            app.state.health_monitor = monitor
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("健康检查启动失败: %s", exc)
     return app

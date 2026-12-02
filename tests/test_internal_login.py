@@ -96,6 +96,14 @@ def test_login_manager_cancel_removes_empty_placeholder(tmp_path):
     assert store.get_account(acc["id"]) is None
 
 
+def test_login_status_rejects_path_traversal(tmp_path, monkeypatch):
+    _, client = _client(tmp_path)
+    r = client.get(
+        "/internal/login/status/..%5C..%5Csecret", headers=_auth()
+    )
+    assert r.status_code == 400
+
+
 def test_checkin_inactive(tmp_path):
     _, client = _client(tmp_path)
     r = client.post("/internal/checkin", json={"account": "x"}, headers=_auth())

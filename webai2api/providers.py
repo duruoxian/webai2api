@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from logging import Logger
 
-from .adapters.base import AccountClient, GenericClientPool
+from .adapters.base import AccountClient, GenericClientPool, account_ready
 from .adapters.deepseek.pool import build_pool as build_deepseek_pool
 from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
@@ -327,7 +327,8 @@ class ProviderRegistry:
         #    被停用的平台即使还有账号也不展示
         active = {
             p for p in self._pools
-            if self.store.list_accounts(p) and not self.is_disabled(p)
+            if any(account_ready(a) for a in self.store.list_accounts(p))
+            and not self.is_disabled(p)
         }
         active = active or {p for p in self._pools if not self.is_disabled(p)}
         for prov in active:

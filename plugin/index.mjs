@@ -46,8 +46,12 @@ function makeHooks(platform, input, options = {}) {
     const value = fromHook ?? options[key] ?? magpieOpts[key] ?? fallback;
     return value;
   };
-  const pollIntervalMs = Math.max(0, Number(opt("pollIntervalMs", 1500)));
-  const loginTimeoutMs = Math.max(1000, Number(opt("loginTimeoutMs", 180000)));
+  const clampInt = (value, fallbackValue, min, max) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallbackValue;
+  };
+  const pollIntervalMs = clampInt(opt("pollIntervalMs", 1500), 1500, 0, 60000);
+  const loginTimeoutMs = clampInt(opt("loginTimeoutMs", 180000), 180000, 1000, 600000);
   const cardActions = Boolean(input?.magpie?.cardActions);
   const poolMode = Boolean(opt("poolMode", false));
   const fallbackChain = MODEL_FALLBACKS[platform] || {};
@@ -158,10 +162,30 @@ function makeHooks(platform, input, options = {}) {
     };
   };
 
+  const cancelLogin = async (sc, session) => {
+    try {
+      // 不传原 signal：用户取消后仍要完成清理请求。
+      await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: `/internal/login/cancel/${encodeURIComponent(session)}`,
+        method: "POST",
+        fetchImpl: options.fetchImpl,
+      });
+    } catch {
+      // 取消失败不影响返回给用户的结果
+    }
+  };
+
   const pollLogin = async (sc, session, signal) => {
     const deadline = Date.now() + loginTimeoutMs;
-    while (Date.now() < deadline) {
-      if (signal?.aborted) return { type: "failed", error: "登录已取消" };
+    let result = null;
+    let message = "";
+    while (!result && Date.now() < deadline) {
+      if (signal?.aborted) {
+        message = "登录已取消";
+        break;
+      }
       try {
         const res = await sidecarFetch({
           baseUrl: sc.baseUrl,
@@ -173,34 +197,34 @@ function makeHooks(platform, input, options = {}) {
         const data = await res.json().catch(() => ({}));
         const status = data?.state?.status;
         if (status === "success") {
-          return {
+          result = {
             type: "success",
+            // access 和 accountId 都必须是 sidecar 账号 id；显示名只在 metadata 里。
             access: session,
-            accountId: data?.account?.name || def.name,
+            accountId: data?.account?.id || session,
             expires: 0,
           };
+          break;
         }
         if (status === "error" || status === "failed") {
-          return { type: "failed", error: data?.state?.message || "登录失败" };
+          message = data?.state?.message || "登录失败";
+          break;
         }
       } catch (err) {
-        if (signal?.aborted) return { type: "failed", error: "登录已取消" };
+        if (signal?.aborted) {
+          message = "登录已取消";
+          break;
+        }
         log(`[webai2api] login poll error: ${err?.message || err}`);
       }
       await sleep(pollIntervalMs);
     }
-    try {
-      await sidecarFetch({
-        baseUrl: sc.baseUrl,
-        token: sc.token,
-        path: `/internal/login/cancel/${encodeURIComponent(session)}`,
-        method: "POST",
-        fetchImpl: options.fetchImpl,
-      });
-    } catch {
-      // 取消失败不影响超时结果
+
+    if (!result) {
+      await cancelLogin(sc, session);
+      return { type: "failed", error: message || "登录超时" };
     }
-    return { type: "failed", error: "登录超时" };
+    return result;
   };
 
   const methods =
@@ -266,24 +290,28 @@ function makeHooks(platform, input, options = {}) {
 
             let res = await send(init?.body);
 
-            // Kimi / Qwen：429/5xx 时按平台内降级链换模型重试一次。
+            // Kimi / Qwen：429/5xx 时按平台内降级链换模型重试。
             let payload = null;
-            if (typeof init?.body === "string") {
-              try {
-                payload = JSON.parse(init.body);
-              } catch {
-                payload = null;
+            try {
+              let raw = init?.body;
+              if (raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw);
+              else if (ArrayBuffer.isView(raw)) {
+                raw = new TextDecoder().decode(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
               }
+              if (typeof raw === "string") payload = JSON.parse(raw);
+            } catch {
+              payload = null;
             }
-            const model = payload?.model;
+            const rawModel = String(payload?.model || "");
+            // 兼容 <provider>/<model> 形式（Magpie 有时会把前缀带上）。
+            const model = rawModel.replace(/^webai-[^/]+\//, "");
             const chain = model ? fallbackChain[model] : null;
             if (!RETRYABLE.has(res.status) || !chain?.length) return res;
 
+            try { await res.body?.cancel?.(); } catch { /* ignore */ }
             for (const alt of chain) {
               log(`[webai2api] ${model} → ${alt}（上游 ${res.status}）`);
-              const altRes = await send(
-                JSON.stringify({ ...payload, model: alt })
-              );
+              const altRes = await send(JSON.stringify({ ...payload, model: alt }));
               if (!RETRYABLE.has(altRes.status)) {
                 try {
                   const headers = new Headers(altRes.headers);
@@ -297,6 +325,7 @@ function makeHooks(platform, input, options = {}) {
                   return altRes;
                 }
               }
+              try { await altRes.body?.cancel?.(); } catch { /* ignore */ }
               res = altRes;
             }
             return res;
@@ -323,56 +352,26 @@ function makeHooks(platform, input, options = {}) {
             return { error: data.error || `sidecar ${res.status}`, windows: [] };
           }
           const usage = data.usage || {};
-          const actions = cardActions
-            ? [
-                { id: "relogin", label: "重新登录" },
-                ...(platform === "cantrust"
-                  ? [{ id: "checkin", label: "签到" }]
-                  : []),
-              ]
-            : undefined;
-          return { ...usage, ...(actions ? { actions } : {}) };
+          // Magpie 用量页已有会话/模型统计；这里只提供账号级窗口，不放死按钮。
+          if (!Array.isArray(usage.windows)) usage.windows = [];
+          return usage;
         } catch (err) {
           return { error: String(err?.message || err), windows: [] };
         }
       },
 
-      async action(getAuth, _provider, { id, signal } = {}) {
-        if (id === "relogin") {
-          return { message: "请在供应商行点击登录，重新走一遍网页登录" };
-        }
-        if (id === "checkin") {
-          try {
-            const sc = await getSidecar();
-            const auth = await getAuth();
-            const account = await ensureAccount(auth);
-            const res = await sidecarFetch({
-              baseUrl: sc.baseUrl,
-              token: sc.token,
-              path: "/internal/checkin",
-              method: "POST",
-              body: { account },
-              fetchImpl: options.fetchImpl,
-              signal,
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok || !data.ok) return { message: data.error || "签到失败" };
-            return {
-              message:
-                data.outcome === "inactive" ? "当前没有可签到的活动" : data.message || "完成",
-            };
-          } catch (err) {
-            return { message: String(err?.message || err) };
-          }
-        }
-        return { message: "未知操作" };
-      },
     },
 
     provider: {
       id: def.id,
       async models(provider, { auth } = {}) {
-        const fallback = () => ({ ...staticModels(), ...(provider?.models || {}) });
+        const fallback = () => {
+          // 宿主靠对象同一性或符号识别「模型列表刷新失败」，避免覆盖用户配置。
+          if (provider?.models && Object.keys(provider.models).length) return provider.models;
+          const out = staticModels();
+          Object.defineProperty(out, Symbol.for("magpie.fellBack"), { value: true });
+          return out;
+        };
         try {
           const sc = await getSidecar();
           const account = await ensureAccount(auth).catch(() => "");
@@ -393,14 +392,22 @@ function makeHooks(platform, input, options = {}) {
             if (prefixes.length && !prefixes.some((p) => id.toLowerCase().startsWith(p))) {
               continue;
             }
-            out[id] = out[id] || {
+            // 以 sidecar 元数据为准，但保留静态兜底字段：改 data/models.json 立即生效。
+            const entry = {
               name: id,
               limit: { context: 262144, output: 32768 },
               tool_call: true,
+              ...(out[id] || {}),
+              ...(m.limit ? { limit: m.limit } : {}),
+              ...(m.capabilities?.reasoning
+                ? { reasoning: true }
+                : m.capabilities && typeof m.capabilities === "object"
+                  ? {}
+                  : {}),
             };
+            out[id] = entry;
             // 档位/标签由 sidecar 的模型元数据驱动（data/models.json 的 meta），
             // 新增平台/模型无需改插件代码。
-            const entry = out[id];
             if (Array.isArray(m.variants) && m.variants.length) {
               entry.reasoning = true;
               entry.variants = Object.fromEntries(
