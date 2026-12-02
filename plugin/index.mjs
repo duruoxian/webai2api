@@ -1,0 +1,306 @@
+import { PLATFORMS, providerConfigEntry } from "./src/providers.mjs";
+import { sidecarFetch } from "./src/http.mjs";
+import { ensureSidecar } from "./src/sidecar.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 每个平台一个插件函数；Magpie 会把它们当成独立供应商。
+export function makeHooks(platform, input, options = {}) {
+  const def = PLATFORMS[platform];
+  if (!def) throw new Error(`unknown platform: ${platform}`);
+
+  const pollIntervalMs = Number(options.pollIntervalMs ?? 1500);
+  const loginTimeoutMs = Number(options.loginTimeoutMs ?? 180000);
+  const cardActions = Boolean(input?.magpie?.cardActions);
+
+  let sidecarPromise =
+    options.baseUrl && options.token
+      ? Promise.resolve({
+          baseUrl: options.baseUrl.replace(/\/$/, ""),
+          token: options.token,
+        })
+      : null;
+
+  const log = (msg) => {
+    try {
+      input?.client?.app?.log?.({ service: "webai2api", level: "info", message: msg });
+    } catch {
+      // 日志失败不影响请求
+    }
+  };
+
+  const getSidecar = () => {
+    if (!sidecarPromise) {
+      sidecarPromise = ensureSidecar({
+        $: input?.$,
+        directory: input?.directory || process.cwd(),
+        options,
+        log,
+      });
+      // 失败后允许下次请求重试
+      sidecarPromise.catch(() => {
+        sidecarPromise = null;
+      });
+    }
+    return sidecarPromise;
+  };
+
+  const staticModels = () => ({ ...def.models });
+
+  // Magpie 账号 → sidecar 账号 id。
+  // - oauth 登录：access 就是 sidecar 账号 id；
+  // - api key（CanTrustAI）：首次使用时在 sidecar 建账号（同 key 幂等），并记住映射。
+  const ensureAccount = async (auth) => {
+    if (auth?.metadata?.account) return String(auth.metadata.account);
+    if (auth?.access) return String(auth.access);
+    if (auth?.type === "api" && auth.key) {
+      const sc = await getSidecar();
+      const res = await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: "/internal/accounts",
+        method: "POST",
+        body: { platform, name: def.name, key: auth.key },
+        fetchImpl: options.fetchImpl,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `sidecar ${res.status}`);
+      }
+      return String(data.account.id);
+    }
+    return "";
+  };
+
+  const startLogin = async (signal) => {
+    const sc = await getSidecar();
+    const res = await sidecarFetch({
+      baseUrl: sc.baseUrl,
+      token: sc.token,
+      path: "/internal/login/start",
+      method: "POST",
+      body: { platform, name: def.name },
+      fetchImpl: options.fetchImpl,
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      return { type: "failed", error: data.error || `sidecar ${res.status}` };
+    }
+    const session = String(data.session);
+    return {
+      url: `${sc.baseUrl}/internal/login/${encodeURIComponent(session)}`,
+      instructions: "请在弹出的浏览器窗口完成登录，完成后回到 Magpie。",
+      method: "auto",
+      async callback(_code, { signal: cbSignal } = {}) {
+        return pollLogin(sc, session, cbSignal);
+      },
+    };
+  };
+
+  const pollLogin = async (sc, session, signal) => {
+    const deadline = Date.now() + loginTimeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) return { type: "failed", error: "登录已取消" };
+      try {
+        const res = await sidecarFetch({
+          baseUrl: sc.baseUrl,
+          token: sc.token,
+          path: `/internal/login/status/${encodeURIComponent(session)}`,
+          fetchImpl: options.fetchImpl,
+          signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        const status = data?.state?.status;
+        if (status === "success") {
+          return {
+            type: "success",
+            access: session,
+            accountId: data?.account?.name || def.name,
+            expires: 0,
+          };
+        }
+        if (status === "error" || status === "failed") {
+          return { type: "failed", error: data?.state?.message || "登录失败" };
+        }
+      } catch (err) {
+        if (signal?.aborted) return { type: "failed", error: "登录已取消" };
+        log(`[webai2api] login poll error: ${err?.message || err}`);
+      }
+      await sleep(pollIntervalMs);
+    }
+    try {
+      await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: `/internal/login/cancel/${encodeURIComponent(session)}`,
+        method: "POST",
+        fetchImpl: options.fetchImpl,
+      });
+    } catch {
+      // 取消失败不影响超时结果
+    }
+    return { type: "failed", error: "登录超时" };
+  };
+
+  const methods =
+    platform === "cantrust"
+      ? [{ type: "api", label: "CanTrustAI API Key", placeholder: "sk-…" }]
+      : [
+          {
+            type: "oauth",
+            label: `登录${def.name}`,
+            authorize: (inputs, { signal } = {}) => startLogin(signal),
+          },
+        ];
+
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {};
+      cfg.provider[def.id] ??= providerConfigEntry(platform);
+    },
+
+    auth: {
+      provider: def.id,
+      methods,
+      async loader(getAuth) {
+        let sc = null;
+        try {
+          sc = await getSidecar();
+        } catch (err) {
+          log(`[webai2api] sidecar unavailable: ${err?.message || err}`);
+        }
+        const auth = await getAuth();
+        let account = "";
+        try {
+          account = await ensureAccount(auth);
+        } catch (err) {
+          log(`[webai2api] account bind failed: ${err?.message || err}`);
+        }
+        return {
+          baseURL: sc ? `${sc.baseUrl}/v1` : "http://127.0.0.1:18321/v1",
+          async fetch(url, init) {
+            if (!sc) throw new Error("webai2api sidecar 未就绪");
+            const u = new URL(url);
+            return sidecarFetch({
+              baseUrl: sc.baseUrl,
+              token: sc.token,
+              path: `${u.pathname}${u.search}`,
+              method: init?.method || "GET",
+              body: init?.body,
+              headers: init?.headers,
+              account,
+              fetchImpl: options.fetchImpl,
+              signal: init?.signal,
+            });
+          },
+        };
+      },
+
+      async usage(getAuth) {
+        try {
+          const sc = await getSidecar();
+          const auth = await getAuth();
+          const account = await ensureAccount(auth);
+          const q = account
+            ? `account=${encodeURIComponent(account)}`
+            : `platform=${encodeURIComponent(platform)}`;
+          const res = await sidecarFetch({
+            baseUrl: sc.baseUrl,
+            token: sc.token,
+            path: `/internal/usage?${q}`,
+            fetchImpl: options.fetchImpl,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            return { error: data.error || `sidecar ${res.status}`, windows: [] };
+          }
+          const usage = data.usage || {};
+          const actions = cardActions
+            ? [
+                { id: "relogin", label: "重新登录" },
+                ...(platform === "cantrust"
+                  ? [{ id: "checkin", label: "签到" }]
+                  : []),
+              ]
+            : undefined;
+          return { ...usage, ...(actions ? { actions } : {}) };
+        } catch (err) {
+          return { error: String(err?.message || err), windows: [] };
+        }
+      },
+
+      async action(getAuth, _provider, { id, signal } = {}) {
+        if (id === "relogin") {
+          return { message: "请在供应商行点击登录，重新走一遍网页登录" };
+        }
+        if (id === "checkin") {
+          try {
+            const sc = await getSidecar();
+            const auth = await getAuth();
+            const account = await ensureAccount(auth);
+            const res = await sidecarFetch({
+              baseUrl: sc.baseUrl,
+              token: sc.token,
+              path: "/internal/checkin",
+              method: "POST",
+              body: { account },
+              fetchImpl: options.fetchImpl,
+              signal,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.ok) return { message: data.error || "签到失败" };
+            return {
+              message:
+                data.outcome === "inactive" ? "当前没有可签到的活动" : data.message || "完成",
+            };
+          } catch (err) {
+            return { message: String(err?.message || err) };
+          }
+        }
+        return { message: "未知操作" };
+      },
+    },
+
+    provider: {
+      id: def.id,
+      async models(provider, { auth } = {}) {
+        const fallback = () => ({ ...staticModels(), ...(provider?.models || {}) });
+        try {
+          const sc = await getSidecar();
+          const account = await ensureAccount(auth).catch(() => "");
+          const res = await sidecarFetch({
+            baseUrl: sc.baseUrl,
+            token: sc.token,
+            path: `/v1/models?platform=${encodeURIComponent(platform)}`,
+            account,
+            fetchImpl: options.fetchImpl,
+          });
+          if (!res.ok) return fallback();
+          const data = await res.json();
+          const out = { ...staticModels() };
+          for (const m of data?.data || []) {
+            const id = String(m?.id || "").trim();
+            if (!id) continue;
+            out[id] = out[id] || {
+              name: id,
+              limit: { context: 262144, output: 32768 },
+              tool_call: true,
+            };
+          }
+          return out;
+        } catch {
+          return fallback();
+        }
+      },
+    },
+  };
+}
+
+export const WebAI2APIDeepSeek = (input, options) => makeHooks("deepseek", input, options);
+export const WebAI2APIGLM = (input, options) => makeHooks("chatglm", input, options);
+export const WebAI2APIKimi = (input, options) => makeHooks("kimi", input, options);
+export const WebAI2APIQwen = (input, options) => makeHooks("qwen", input, options);
+export const WebAI2APICantrust = (input, options) => makeHooks("cantrust", input, options);
+
+export const _internal = { makeHooks, PLATFORMS };

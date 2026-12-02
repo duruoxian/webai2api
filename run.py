@@ -178,6 +178,22 @@ def main() -> None:
     # 静默后台模式（开机自启用）：只驻托盘，不弹浏览器
     BACKGROUND = "--background" in sys.argv[1:]
 
+    # Magpie 插件模式：无托盘、无面板、无浏览器，只提供网关与内部接口。
+    _args = sys.argv[1:]
+
+    def _arg_value(name: str) -> str:
+        for _i, _a in enumerate(_args):
+            if _a == name and _i + 1 < len(_args):
+                return _args[_i + 1]
+            if _a.startswith(name + "="):
+                return _a.split("=", 1)[1]
+        return ""
+
+    HEADLESS = "--headless" in _args
+    _port_arg = _arg_value("--port")
+    FIXED_PORT = int(_port_arg) if _port_arg.isdigit() else 0
+    INTERNAL_TOKEN = os.environ.get("WAPI_INTERNAL_TOKEN", "").strip()
+
     # 内置浏览器登录辅助模式：<exe> --login <account_id>
     if len(sys.argv) >= 3 and sys.argv[1] == "--login":
         from webai2api.login_webview import run_webview_login
@@ -211,22 +227,23 @@ def main() -> None:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         logger.warning("检测到已有实例在运行，本进程退出")
-        try:
-            import ctypes
-            # 5 秒自动消失，避免阻塞第二个进程
-            ctypes.windll.user32.MessageBoxTimeoutW(
-                0, "webai2api 已经在运行了。\n请从任务栏/托盘打开，或先退出旧实例。",
-                "webai2api", 0x40, 0, 5000,
-            )
-        except Exception:
-            pass
+        if not HEADLESS:
+            try:
+                import ctypes
+                # 5 秒自动消失，避免阻塞第二个进程
+                ctypes.windll.user32.MessageBoxTimeoutW(
+                    0, "webai2api 已经在运行了。\n请从任务栏/托盘打开，或先退出旧实例。",
+                    "webai2api", 0x40, 0, 5000,
+                )
+            except Exception:
+                pass
         return
 
-    port = _find_free_port(DEFAULT_PORT)
+    port = FIXED_PORT or _find_free_port(DEFAULT_PORT)
     logger.info("启动 webai2api (frozen=%s) 端口=%s", getattr(sys, "frozen", False), port)
 
     from webai2api.app import create_default_app
-    app = create_default_app()
+    app = create_default_app(headless=HEADLESS, internal_token=INTERNAL_TOKEN)
 
     # 每日自动备份 + 启动时 WAL checkpoint
     try:
@@ -293,7 +310,11 @@ def main() -> None:
                 )
                 return
             except (OSError, SystemExit) as exc:
-                logger.error("端口 %s 绑定失败(%s)，尝试换端口", p, exc)
+                logger.error("端口 %s 绑定失败(%s)", p, exc)
+                if FIXED_PORT:
+                    # 插件模式端口是约定值，换端口会让 Magpie 找不到 sidecar
+                    return
+                logger.error("尝试换端口")
                 p = _find_free_port(p + 1)
                 port_holder["port"] = p
             except Exception as exc:  # noqa: BLE001
@@ -321,6 +342,12 @@ def main() -> None:
 
     # 纯后台常驻：面板用系统浏览器打开（不再创建 pywebview/WebView2 主窗口），
     # 主线程跑托盘。--background 静默启动时连浏览器都不弹。
+    if HEADLESS:
+        # 插件模式：没有面板/托盘/浏览器，主线程只负责保活。
+        logger.info("headless 模式运行（Magpie 插件 sidecar），无面板、无托盘")
+        while True:
+            time.sleep(3600)
+
     try:
         from webai2api.tray import run_tray
 

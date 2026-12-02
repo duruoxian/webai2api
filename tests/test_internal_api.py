@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from webai2api.app import build_app
+from webai2api.providers import ProviderRegistry
+from webai2api.store import Store
+
+TOKEN = "test-internal-token"
+
+
+def _client(tmp_path: Path) -> tuple[Store, TestClient]:
+    store = Store(tmp_path / "data" / "webai2api.db")
+    logger = logging.getLogger("webai2api.test.internal")
+    registry = ProviderRegistry(store, logger)
+    app = build_app(store, registry, logger, headless=True, internal_token=TOKEN)
+    return store, TestClient(
+        app, base_url="http://127.0.0.1:8800", client=("127.0.0.1", 50000)
+    )
+
+
+def _auth() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_internal_requires_token(tmp_path):
+    _, client = _client(tmp_path)
+    assert client.get("/internal/accounts").status_code == 401
+    assert client.post("/internal/login/start", json={"platform": "deepseek"}).status_code == 401
+
+
+def test_accounts_list_has_no_secrets(tmp_path):
+    store, client = _client(tmp_path)
+    store.add_account("deepseek", "测试号", {"auth_token": "secret", "cookie": "c=1"}, "")
+    data = client.get("/internal/accounts", headers=_auth()).json()
+    acc = data["accounts"][0]
+    assert acc["provider"] == "deepseek"
+    assert acc["name"] == "测试号"
+    assert "auth_token" not in acc
+    assert "cookie" not in acc
+
+
+def test_accounts_filter_by_platform(tmp_path):
+    store, client = _client(tmp_path)
+    store.add_account("deepseek", "DS", {}, "")
+    store.add_account("kimi", "KM", {}, "")
+    data = client.get("/internal/accounts", params={"platform": "kimi"}, headers=_auth()).json()
+    assert [a["provider"] for a in data["accounts"]] == ["kimi"]
+
+
+def test_usage_has_display_window_and_no_fake_used(tmp_path):
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "测试号", {}, "")
+    store.bump_stat(acc["id"], time.strftime("%Y-%m-%d"), "requests", 3)
+    data = client.get(
+        "/internal/usage", params={"account": acc["id"]}, headers=_auth()
+    ).json()
+    w = data["usage"]["windows"][0]
+    assert "used" not in w, "没有真实额度时不得伪造 used"
+    assert "3" in w["display"]
+    assert w["aside"] is True
+
+
+def test_usage_unknown_account_404(tmp_path):
+    _, client = _client(tmp_path)
+    r = client.get("/internal/usage", params={"account": "nope"}, headers=_auth())
+    assert r.status_code == 404
+
+
+def test_create_account_with_api_key_idempotent(tmp_path):
+    store, client = _client(tmp_path)
+    body = {"platform": "cantrust", "name": "CT", "key": "sk-test"}
+    r1 = client.post("/internal/accounts", json=body, headers=_auth())
+    assert r1.status_code == 200
+    assert "sk-test" not in r1.text
+    r2 = client.post("/internal/accounts", json=body, headers=_auth())
+    assert r2.json()["existing"] is True
+    assert r1.json()["account"]["id"] == r2.json()["account"]["id"]
+    acc = store.get_account(r1.json()["account"]["id"])
+    assert acc["auth_token"] == "sk-test"

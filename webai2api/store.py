@@ -386,6 +386,16 @@ class Store:
         return {"id": kid, "key": key, "name": name, "enabled": 1,
                 "accounts": accounts or [], "models": models or []}
 
+    def ensure_internal_key(self, value: str, name: str = "magpie-plugin") -> dict:
+        """Magpie 插件用的内部 key：存在即复用，不存在则创建（全作用域）。"""
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("internal key 不能为空")
+        row = self.find_key(value)
+        if row:
+            return row
+        return self.add_key(name, key=value)
+
     def find_key(self, key: str) -> dict | None:
         with self._conn() as c:
             row = c.execute("SELECT * FROM api_keys WHERE key=?", (key,)).fetchone()

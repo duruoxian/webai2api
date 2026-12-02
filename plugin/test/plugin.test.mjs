@@ -1,0 +1,99 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  WebAI2APIDeepSeek,
+  WebAI2APIGLM,
+  WebAI2APIKimi,
+  WebAI2APIQwen,
+  WebAI2APICantrust,
+} from "../index.mjs";
+
+function fakeInput() {
+  return {
+    directory: mkdtempSync(path.join(tmpdir(), "webai2api-plugin-")),
+    $: async () => ({ exitCode: 0 }),
+    client: { app: { log: () => {} } },
+  };
+}
+
+test("config 声明 webai-deepseek 供应商与静态模型", async () => {
+  const hooks = await WebAI2APIDeepSeek(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "test-token",
+  });
+  const cfg = { provider: {} };
+  await hooks.config(cfg);
+  const p = cfg.provider["webai-deepseek"];
+  assert.equal(p.npm, "@ai-sdk/openai-compatible");
+  assert.ok(p.models["deepseek-chat"]);
+  assert.equal(p.models["deepseek-chat"].tool_call, true);
+});
+
+test("五个插件导出都声明各自的供应商", async () => {
+  const pairs = [
+    [WebAI2APIDeepSeek, "webai-deepseek"],
+    [WebAI2APIGLM, "webai-glm"],
+    [WebAI2APIKimi, "webai-kimi"],
+    [WebAI2APIQwen, "webai-qwen"],
+    [WebAI2APICantrust, "webai-cantrust"],
+  ];
+  for (const [fn, id] of pairs) {
+    const hooks = await fn(fakeInput(), {
+      baseUrl: "http://127.0.0.1:8800",
+      token: "t",
+    });
+    const cfg = { provider: {} };
+    await hooks.config(cfg);
+    assert.ok(cfg.provider[id], id);
+  }
+});
+
+test("loader 带上内部 token 与账号固定头", async () => {
+  const seen = {};
+  const hooks = await WebAI2APIDeepSeek(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "test-token",
+    fetchImpl: async (url, init) => {
+      seen.url = String(url);
+      seen.headers = new Headers(init.headers);
+      return new Response("{}", { status: 200 });
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({
+    type: "oauth",
+    access: "acc-1",
+  }));
+  await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: "{}",
+  });
+  assert.equal(seen.url, "http://127.0.0.1:8800/v1/chat/completions");
+  assert.equal(seen.headers.get("authorization"), "Bearer test-token");
+  assert.equal(seen.headers.get("x-account-id"), "acc-1");
+});
+
+test("provider.models 失败时回退静态列表", async () => {
+  const hooks = await WebAI2APIDeepSeek(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "test-token",
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+  });
+  const models = await hooks.provider.models({ models: {} });
+  assert.ok(models["deepseek-chat"]);
+});
+
+test("provider.models 合并远端目录", async () => {
+  const hooks = await WebAI2APIKimi(fakeInput(), {
+    baseUrl: "http://127.0.0.1:8800",
+    token: "t",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ data: [{ id: "kimi-k3" }] }), { status: 200 }),
+  });
+  const models = await hooks.provider.models({ models: {} }, { auth: { access: "acc-1" } });
+  assert.ok(models["kimi-k3"]);
+});

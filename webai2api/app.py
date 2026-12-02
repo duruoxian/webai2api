@@ -86,7 +86,14 @@ def start_session_cleaner(registry: ProviderRegistry, logger: logging.Logger,
     return th
 
 
-def build_app(store: Store, registry: ProviderRegistry, logger: logging.Logger) -> FastAPI:
+def build_app(
+    store: Store,
+    registry: ProviderRegistry,
+    logger: logging.Logger,
+    *,
+    headless: bool = False,
+    internal_token: str = "",
+) -> FastAPI:
     app = FastAPI(title="webai2api", version=__version__)
     # 模型发现器：绑定 Store 并注册（外置清单的「刷新模型」用）
     try:
@@ -96,6 +103,13 @@ def build_app(store: Store, registry: ProviderRegistry, logger: logging.Logger) 
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型发现器注册失败（不影响主流程）: %s", exc)
     login_mgr = LoginManager(store, registry, logger)
+    if internal_token:
+        # Magpie 插件通过这个 key 访问 /v1；随机 token，仅存本地 DB。
+        store.ensure_internal_key(internal_token)
+        from .internal_api import create_internal_router
+        app.include_router(
+            create_internal_router(store, registry, login_mgr, logger, internal_token)
+        )
     recent_errors: list[dict] = []
     # 千问中继内存看护（单例守护线程；超限且空闲时回收，见 qwen_relay）
     try:
@@ -181,9 +195,10 @@ def build_app(store: Store, registry: ProviderRegistry, logger: logging.Logger) 
         return await call_next(request)
 
     app.include_router(create_gateway_router(store, registry, logger))
-    app.include_router(create_admin_router(store, registry, login_mgr, logger))
-    from .system_api import create_system_router
-    app.include_router(create_system_router(store, logger))
+    if not headless:
+        app.include_router(create_admin_router(store, registry, login_mgr, logger))
+        from .system_api import create_system_router
+        app.include_router(create_system_router(store, logger))
 
     @app.get("/health")
     async def health():
@@ -199,29 +214,30 @@ def build_app(store: Store, registry: ProviderRegistry, logger: logging.Logger) 
         }
 
     # 面板静态页（2026-10-28 用户拍板：lite 面板冻结退役，只有开发端 index.html）
-    @app.get("/admin")
-    async def admin_index():
-        panel = "index.html"
-        idx = WEB_DIR / panel
-        if not idx.exists():
-            return JSONResponse(status_code=404, content={"error": "面板文件缺失"})
-        return FileResponse(
-            idx,
-            headers={"Cache-Control": "no-store, must-revalidate"},
-        )
+    if not headless:
+        @app.get("/admin")
+        async def admin_index():
+            panel = "index.html"
+            idx = WEB_DIR / panel
+            if not idx.exists():
+                return JSONResponse(status_code=404, content={"error": "面板文件缺失"})
+            return FileResponse(
+                idx,
+                headers={"Cache-Control": "no-store, must-revalidate"},
+            )
 
-    if WEB_DIR.exists():
-        class _NoCacheStatic(StaticFiles):
-            async def get_response(self, path, scope):
-                resp = await super().get_response(path, scope)
-                resp.headers["Cache-Control"] = "no-cache, must-revalidate"
-                return resp
-        app.mount("/admin/static", _NoCacheStatic(directory=str(WEB_DIR)), name="static")
+        if WEB_DIR.exists():
+            class _NoCacheStatic(StaticFiles):
+                async def get_response(self, path, scope):
+                    resp = await super().get_response(path, scope)
+                    resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+                    return resp
+            app.mount("/admin/static", _NoCacheStatic(directory=str(WEB_DIR)), name="static")
 
     return app
 
 
-def create_default_app() -> FastAPI:
+def create_default_app(*, headless: bool = False, internal_token: str = "") -> FastAPI:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s | %(message)s",
@@ -254,7 +270,7 @@ def create_default_app() -> FastAPI:
 
     logger.info("webai2api %s 初始化完成，数据库: %s", __version__, store.db_path)
 
-    app = build_app(store, registry, logger)
+    app = build_app(store, registry, logger, headless=headless, internal_token=internal_token)
     try:
         monitor = HealthMonitor(store, logger)
         monitor.start()

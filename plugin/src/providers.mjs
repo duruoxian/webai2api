@@ -1,0 +1,131 @@
+// 平台定义：一个 Magpie 供应商 = 一个网页版平台。
+// 模型元数据来自 webai2api/providers.py 的 PROVIDER_MODELS / DEFAULT_LIMITS。
+export const PLATFORMS = {
+  deepseek: {
+    id: "webai-deepseek",
+    name: "DeepSeek 网页版",
+    platform: "deepseek",
+    models: {
+      "deepseek-chat": {
+        name: "DeepSeek Chat",
+        limit: { context: 1000000, output: 384000 },
+        tool_call: true,
+      },
+      "deepseek-reasoner": {
+        name: "DeepSeek Reasoner",
+        limit: { context: 1000000, output: 384000 },
+        tool_call: true,
+        reasoning: true,
+      },
+    },
+  },
+  chatglm: {
+    id: "webai-glm",
+    name: "智谱清言",
+    platform: "chatglm",
+    models: {
+      "GLM-5.3": {
+        name: "GLM-5.3",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "GLM-5.3-Flash": {
+        name: "GLM-5.3 Flash",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+    },
+  },
+  kimi: {
+    id: "webai-kimi",
+    name: "Kimi",
+    platform: "kimi",
+    models: {
+      "kimi-k3": {
+        name: "Kimi K3",
+        limit: { context: 262144, output: 32768 },
+        tool_call: true,
+      },
+      "kimi-k2.8": {
+        name: "Kimi K2.8",
+        limit: { context: 262144, output: 32768 },
+        tool_call: true,
+      },
+      "kimi-k2.6": {
+        name: "Kimi K2.6",
+        limit: { context: 262144, output: 32768 },
+        tool_call: true,
+      },
+    },
+  },
+  qwen: {
+    id: "webai-qwen",
+    name: "通义千问",
+    platform: "qwen",
+    models: {
+      "qwen3.7-plus": {
+        name: "Qwen3.7 Plus",
+        limit: { context: 262144, output: 65536 },
+        tool_call: true,
+      },
+      "qwen3.8-max": {
+        name: "Qwen3.8 Max",
+        limit: { context: 262144, output: 65536 },
+        tool_call: true,
+      },
+      "qwen3.8-omni-flash": {
+        name: "Qwen3.8 Omni Flash",
+        limit: { context: 262144, output: 65536 },
+        tool_call: true,
+      },
+    },
+  },
+  cantrust: {
+    id: "webai-cantrust",
+    name: "CanTrustAI",
+    platform: "cantrust",
+    models: {
+      "ct-deepseek-v4.1-flash": {
+        name: "CT DeepSeek V4.1 Flash",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "ct-glm-5.3-flash": {
+        name: "CT GLM-5.3 Flash",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "ct-claude-haiku-5.5": {
+        name: "CT Claude Haiku 5.5",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "ct-gpt-6-luna": {
+        name: "CT GPT-6 Luna",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "ct-mimo-v2.6-flash": {
+        name: "CT Mimo V2.6 Flash",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+      "ct-hy3": {
+        name: "CT HY3",
+        limit: { context: 1000000, output: 128000 },
+        tool_call: true,
+      },
+    },
+  },
+};
+
+export function providerConfigEntry(platform) {
+  const def = PLATFORMS[platform];
+  if (!def) throw new Error(`unknown platform: ${platform}`);
+  return {
+    name: def.name,
+    npm: "@ai-sdk/openai-compatible",
+    api: "http://127.0.0.1:18321/v1",
+    models: { ...def.models },
+  };
+}

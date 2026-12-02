@@ -50,7 +50,16 @@ def _writable(d: Path) -> bool:
 
 
 def user_data_dir() -> Path:
-    """数据目录：优先 exe 同级（便携/开发态），不可写再回退用户本地目录。"""
+    """数据目录：优先 exe 同级（便携/开发态），不可写再回退用户本地目录。
+
+    ``WAPI_DATA_DIR`` 可显式覆盖（Magpie 插件用独立数据目录，避免与
+    用户手动运行的实例抢单实例锁）。
+    """
+    override = os.environ.get("WAPI_DATA_DIR", "").strip()
+    if override:
+        d = Path(override).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     d = _exe_dir() / "data"
     if _writable(d):
         return d

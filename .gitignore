@@ -40,6 +40,11 @@ dist-installer/
 dist-delivery/
 edition.txt
 
+# Magpie 插件运行时数据
+plugin/data/
+plugin/node_modules/
+plugin/*.log
+
 # 夜间晨报（内部信息，不公开）
 MORNING_REPORT*.md
 build_check/

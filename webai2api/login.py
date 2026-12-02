@@ -192,3 +192,24 @@ class LoginManager:
         self.logger.info("账号 %s 已启动内置浏览器登录（pid=%s）", acc.get("name"), proc.pid)
         return {"ok": True}
 
+    def cancel(self, acc_id: str) -> dict:
+        """取消一次进行中的登录；占位账号没有凭证时一并删除。"""
+        with self._lock:
+            proc = self._procs.pop(acc_id, None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        write_state(acc_id, "error", "已取消登录")
+        acc = self.store.get_account(acc_id)
+        if acc and not (str(acc.get("auth_token") or "").strip()
+                        or str(acc.get("cookie") or "").strip()):
+            try:
+                self.store.delete_account(acc_id)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"ok": True, "removed": True}
+        return {"ok": True}
+
+

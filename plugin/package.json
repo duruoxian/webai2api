@@ -1,0 +1,11 @@
+{
+  "name": "magpie-webai2api",
+  "version": "0.1.0",
+  "description": "Magpie provider plugin backed by webai2api",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "src", "README.md"],
+  "scripts": { "test": "node --test" },
+  "keywords": ["opencode", "opencode-plugin", "magpie", "webai2api"],
+  "license": "MIT"
+}
