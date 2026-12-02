@@ -71,11 +71,19 @@ export async function ensureSidecar({
     spawnImpl(cmd, env);
   } else if (typeof Bun !== "undefined" && Bun.spawn) {
     Bun.spawn(cmd, { env, stdio: ["ignore", "ignore", "ignore"] });
-  } else if (typeof $ === "function") {
-    // 兜底：Bun shell 逐项插值，不拼字符串
-    $`${cmd[0]} ${cmd.slice(1)}`.quiet().catch(() => {});
   } else {
-    throw new Error("没有可用的 spawn 实现");
+    // 非 Bun 测试/开发环境：用 Node 子进程，参数数组逐项传递，不拼 shell 字符串。
+    try {
+      const { spawn } = await import("node:child_process");
+      const child = spawn(cmd[0], cmd.slice(1), {
+        env,
+        stdio: "ignore",
+        detached: true,
+      });
+      child.unref();
+    } catch (err) {
+      throw new Error(`没有可用的 spawn 实现: ${err?.message || err}`);
+    }
   }
 
   const deadline = Date.now() + healthTimeoutMs;

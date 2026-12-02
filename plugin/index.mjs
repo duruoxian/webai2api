@@ -11,6 +11,7 @@ import { sidecarFetch } from "./src/http.mjs";
 import { ensureSidecar } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 
 // 插件目录：本地安装时 bin/webai2api.exe 随插件一起分发。
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
@@ -38,15 +39,26 @@ function makeHooks(platform, input, options = {}) {
   const def = PLATFORMS[platform];
   if (!def) throw new Error(`unknown platform: ${platform}`);
 
-  const pollIntervalMs = Number(options.pollIntervalMs ?? 1500);
-  const loginTimeoutMs = Number(options.loginTimeoutMs ?? 180000);
+  // Magpie 插件选项：第二参数 + input.magpie.options + magpie.option(provider, key)。
+  const magpieOpts = isPlainObject(input?.magpie?.options) ? input.magpie.options : {};
+  const opt = (key, fallback) => {
+    const fromHook = input?.magpie?.option?.(def.id, key);
+    const value = fromHook ?? options[key] ?? magpieOpts[key] ?? fallback;
+    return value;
+  };
+  const pollIntervalMs = Math.max(0, Number(opt("pollIntervalMs", 1500)));
+  const loginTimeoutMs = Math.max(1000, Number(opt("loginTimeoutMs", 180000)));
   const cardActions = Boolean(input?.magpie?.cardActions);
-  const poolMode = Boolean(options.poolMode);
+  const poolMode = Boolean(opt("poolMode", false));
   const fallbackChain = MODEL_FALLBACKS[platform] || {};
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
   // 本地安装优先用插件自带的 sidecar（明天只装插件即可）。
-  const sidecarOptions = { ...options };
+  const sidecarOptions = { ...options, ...magpieOpts };
+  for (const k of ["port", "baseUrl", "token", "command", "pollIntervalMs", "loginTimeoutMs", "poolMode"]) {
+    const v = opt(k, undefined);
+    if (v !== undefined) sidecarOptions[k] = v;
+  }
   if (!sidecarOptions.command && existsSync(bundledSidecar)) {
     sidecarOptions.command = [
       bundledSidecar,
