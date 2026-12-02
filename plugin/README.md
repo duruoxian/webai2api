@@ -38,11 +38,11 @@ webai2api sidecar（--headless，127.0.0.1:18321）
 magpie plugin add <插件目录>
 ```
 
-插件目录自带 `bin/webai2api.exe`，安装后由插件自动启动。首次启动会在 Magpie
-配置目录生成内部 token（`webai2api/internal-token`），数据目录为
-`webai2api/data/`。
+插件目录可自带 `bin/webai2api.exe`（本地打包产物），安装后由插件自动启动。
+首次启动会在 Magpie 配置目录生成内部 token（`webai2api/internal-token`），
+数据目录为 `webai2api/data/`。
 
-源码环境未附带可执行文件时，可通过环境变量指定：
+仓库不包含二进制文件；从源码使用时，按「开发」一节构建 sidecar，或通过环境变量指定：
 
 - `WEBAI2API_PYTHON`：Python 解释器路径，插件执行 `python -m webai2api --headless`；
 - `WEBAI2API_BIN`：`webai2api` 可执行文件路径。
