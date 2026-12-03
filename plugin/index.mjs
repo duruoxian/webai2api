@@ -99,12 +99,19 @@ function makeRuntime(input, options = {}) {
   // 插件宿主启动就把 sidecar 拉起来（只开 Magpie 即可用）。
   getSidecar().catch(() => {});
 
+  // sidecar 掉线（被外部 kill / 崩溃）后丢掉缓存的实例，下次调用重新拉起。
+  const resetSidecar = () => {
+    if (!options.baseUrl) sharedSidecars.delete(sidecarKey);
+    return getSidecar();
+  };
+
   return {
     input,
     options,
     opt,
     log,
     getSidecar,
+    resetSidecar,
     pollIntervalMs: clampInt(opt("pollIntervalMs", 1500), 1500, 0, 60000),
     // 内置 WebView2 登录最长 10 分钟（sidecar 侧同样是 600s），避免用户还在输验证码就被判超时。
     loginTimeoutMs: clampInt(opt("loginTimeoutMs", 600000), 600000, 10000, 600000),
@@ -113,7 +120,7 @@ function makeRuntime(input, options = {}) {
 
 function makeHooks(input, options = {}) {
   const rt = makeRuntime(input, options);
-  const { opt, log, getSidecar, pollIntervalMs, loginTimeoutMs } = rt;
+  const { opt, log, getSidecar, resetSidecar, pollIntervalMs, loginTimeoutMs } = rt;
   const poolMode = Boolean(opt("poolMode", false));
   const fallbackChain = combinedFallbacks();
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
@@ -327,7 +334,18 @@ function makeHooks(input, options = {}) {
                 signal: init?.signal,
               });
 
-            let res = await send(init?.body);
+            let res;
+            try {
+              res = await send(init?.body);
+            } catch (err) {
+              // sidecar 掉线：重启一次再重试，避免整个会话卡死到重启 Magpie。
+              if (!/ECONNREFUSED|Connection refused|fetch failed|Unable to connect/i.test(String(err?.message || err))) {
+                throw err;
+              }
+              log(`[webai2api] sidecar 掉线，重启中：${err?.message || err}`);
+              sc = await resetSidecar();
+              res = await send(init?.body);
+            }
 
             // Kimi / Qwen：429/5xx 时按平台内降级链换模型重试。
             const chain = model ? fallbackChain[model] : null;

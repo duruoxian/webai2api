@@ -210,3 +210,24 @@ test("provider.models 合并远端目录，只收内置平台的模型", async (
   assert.ok(models["GLM-5.4"]);
   assert.equal(models["gpt-4o"], undefined);
 });
+
+test("sidecar 掉线时重启并重试一次", async () => {
+  let calls = 0;
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("ECONNREFUSED 127.0.0.1:18321");
+        return new Response("{}", { status: 200 });
+      },
+    })
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+});
