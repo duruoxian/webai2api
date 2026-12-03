@@ -50,3 +50,6 @@ plugin/*.log
 MORNING_REPORT*.md
 build_check/
 夜间报告*.md
+
+# 插件 sidecar 打包产物（Release 附件，不入库）
+dist-sidecar/

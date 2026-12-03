@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ensureSidecar } from "../src/sidecar.mjs";
+import { ensureSidecar, resolveCmd } from "../src/sidecar.mjs";
 
 const dir = () => mkdtempSync(path.join(tmpdir(), "webai2api-side-"));
 
@@ -48,7 +48,7 @@ test("health 通过但 token 不匹配时不复用，也不启动", async () => 
   await assert.rejects(
     ensureSidecar({
       directory: dir(),
-      options: { port: 18402, token: "local-token" },
+      options: { port: 18402, token: "local-token", bin: "webai2api.exe" },
       fetchImpl: usableFetch({ token: "other-instance-token", accountsOk: false }),
       spawnImpl: () => {
         spawned += 1;
@@ -67,7 +67,7 @@ test("不健康时启动 sidecar，并等待鉴权通过", async () => {
   let healthy = false;
   const r = await ensureSidecar({
     directory: dir(),
-    options: { port: 18403, token: "t" },
+    options: { port: 18403, token: "t", bin: "webai2api.exe" },
     fetchImpl: (url, init) => usableFetch({ healthy, token: "t" })(url, init),
     spawnImpl: (cmd, env) => {
       spawned += 1;
@@ -107,7 +107,7 @@ test("并发调用共用一个启动流程", async () => {
   const fetcher = usableFetch({ healthy: false });
   const args = () => ({
     directory: dir(),
-    options: { port: 18405, token: "t" },
+    options: { port: 18405, token: "t", bin: "webai2api.exe" },
     fetchImpl: fetcher,
     spawnImpl: () => {
       spawned += 1;
@@ -142,4 +142,51 @@ test("WEBAI2API_BIN 决定启动命令", async () => {
   }
   assert.equal(cmd[0], "C:/tools/webai2api.exe");
   assert.ok(cmd.includes("--headless"));
+});
+
+test("内置 bin 缺失且禁止下载时给出明确错误", async () => {
+  const oldBin = process.env.WEBAI2API_BIN;
+  const oldPy = process.env.WEBAI2API_PYTHON;
+  delete process.env.WEBAI2API_BIN;
+  delete process.env.WEBAI2API_PYTHON;
+  try {
+    await assert.rejects(
+      resolveCmd({
+        options: { download: false },
+        port: 18407,
+        dataDir: dir(),
+        fetchImpl: usableFetch({ healthy: false }),
+        log: () => {},
+        bundled: "C:/definitely/missing/webai2api.exe",
+      }),
+      /找不到 sidecar/
+    );
+  } finally {
+    if (oldBin !== undefined) process.env.WEBAI2API_BIN = oldBin;
+    if (oldPy !== undefined) process.env.WEBAI2API_PYTHON = oldPy;
+  }
+});
+
+test("内置 bin 优先于下载", async () => {
+  const oldBin = process.env.WEBAI2API_BIN;
+  const oldPy = process.env.WEBAI2API_PYTHON;
+  delete process.env.WEBAI2API_BIN;
+  delete process.env.WEBAI2API_PYTHON;
+  try {
+    const cmd = await resolveCmd({
+      options: {},
+      port: 18408,
+      dataDir: dir(),
+      fetchImpl: () => {
+        throw new Error("不应联网下载");
+      },
+      log: () => {},
+      bundled: process.execPath, // 任意存在的文件即可
+    });
+    assert.equal(cmd[0], process.execPath);
+    assert.ok(cmd.includes("--headless"));
+  } finally {
+    if (oldBin !== undefined) process.env.WEBAI2API_BIN = oldBin;
+    if (oldPy !== undefined) process.env.WEBAI2API_PYTHON = oldPy;
+  }
 });

@@ -13,9 +13,13 @@ speaks to each website starts automatically and listens only on `127.0.0.1`.
 ## Install & sign in
 
 ```bash
-magpie plugin add <path/to/webai2api/plugin>
+magpie plugin add github:duruoxian/webai2api#feat/magpie-plugin
 magpie plugin                      # webai2api ... signed in
 ```
+
+The first request downloads the ~39 MB sidecar once from the plugin's GitHub release and caches it
+under Magpie's plugin data directory; later starts reuse it. To use a local build instead, set
+`WEBAI2API_BIN` to `webai2api.exe` (or `WEBAI2API_PYTHON` for a source checkout).
 
 Then, in Magpie:
 
@@ -84,6 +88,12 @@ The repository does not ship the 80 MB sidecar binary. Build it locally before i
 bash plugin/scripts/build-sidecar.sh      # writes plugin/bin/webai2api.exe
 cd plugin && node --test                  # plugin unit tests
 cd .. && .venv/Scripts/python.exe -m pytest tests/test_headless_mode.py tests/test_internal_api.py
+```
+
+Then install the checkout directly:
+
+```bash
+magpie plugin add ./plugin
 ```
 
 Without a bundled binary, set `WEBAI2API_BIN` (path to `webai2api.exe`) or `WEBAI2API_PYTHON`
