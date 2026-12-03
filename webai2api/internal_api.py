@@ -146,6 +146,10 @@ def create_internal_router(
         existing = await run_in_threadpool(login_mgr.active, platform)
         if existing:
             return {"ok": True, "session": existing, "account_id": existing, "reused": True}
+        # 上次登录已完成但 Magpie 没等到结果：直接认领，不重开窗口。
+        ready = await run_in_threadpool(login_mgr.pending, platform)
+        if ready:
+            return {"ok": True, "session": ready, "account_id": ready, "reused": True}
         acc = await run_in_threadpool(store.add_account, platform, name, {}, "")
         res = await run_in_threadpool(login_mgr.start, acc["id"])
         if not res.get("ok"):

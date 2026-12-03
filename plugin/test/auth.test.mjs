@@ -64,7 +64,7 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
     })
   );
   const m = await hooks.auth.methods[0].authorize({});
-  assert.equal(m.url, "");
+  assert.equal(m.url, "http://127.0.0.1:8800/internal/login/acc-9");
   assert.equal(m.opened, true);
   assert.equal(m.method, "auto");
   const r = await m.callback();
@@ -136,4 +136,30 @@ test("CanTrustAI 用 api key 建 sidecar 账号并固定请求到它", async () 
     body: JSON.stringify({ model: "ct-hy3" }),
   });
   assert.equal(seen.headers.get("x-account-id"), "acc-2");
+});
+
+test("Magpie 关闭等待窗口时不杀登录窗，提示再点一次即可认领", async () => {
+  const seen = [];
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        seen.push(String(url));
+        if (String(url).endsWith("/internal/login/start")) {
+          return new Response(JSON.stringify({ ok: true, session: "acc-9" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, state: { status: "waiting" } }), {
+          status: 200,
+        });
+      },
+    })
+  );
+  const m = await hooks.auth.methods[0].authorize({});
+  const ac = new AbortController();
+  ac.abort();
+  const r = await m.callback(undefined, { signal: ac.signal });
+  assert.equal(r.type, "failed");
+  assert.match(r.error, /再点一次登录/);
+  assert.equal(seen.some((u) => u.includes("/internal/login/cancel/")), false);
 });

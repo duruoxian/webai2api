@@ -164,6 +164,31 @@ class LoginManager:
         except Exception:
             pass
 
+    def pending(self, platform: str) -> str:
+        """已经登录成功、但还没被 Magpie 认领的账号。
+
+        Magpie 的等待窗口提前关闭时，登录窗口仍然开着、凭证照样入库；
+        用户完成后再次点登录，直接把这次登录的结果交回去，不必重登。
+        """
+        for acc in self.store.list_accounts(platform):
+            acc_id = str(acc.get("id") or "")
+            if not acc_id:
+                continue
+            if not (str(acc.get("auth_token") or "").strip()
+                    or str(acc.get("cookie") or "").strip()):
+                continue
+            if read_state(acc_id).get("status") != "success":
+                continue
+            marker = state_path(acc_id).with_suffix(".claimed")
+            if marker.exists():
+                continue
+            try:
+                marker.write_text("1", encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                continue
+            return acc_id
+        return ""
+
     def active(self, platform: str) -> str:
         """同平台已有登录窗口时返回它的账号 id，避免每次点击都新开一个窗口。"""
         with self._lock:

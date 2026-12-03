@@ -124,3 +124,17 @@ def test_active_login_reuses_one_window_per_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(login_mod, "read_state", lambda _id: {"status": "waiting"})
     assert mgr.active("deepseek") == acc["id"]
     assert mgr.active("kimi") == ""
+
+
+def test_pending_login_is_claimed_once(tmp_path, monkeypatch):
+    """登录已成功但 Magpie 没等到结果时，再次点登录直接认领，不重开窗口。"""
+    from webai2api import login as login_mod
+
+    store = Store(tmp_path / "db2.sqlite")
+    acc = store.add_account("kimi", "k", {"auth_token": "tok"}, "")
+    mgr = login_mod.LoginManager(store, None, logging.getLogger("webai2api.test.login"))
+    monkeypatch.setattr(login_mod, "read_state", lambda _id: {"status": "success"})
+
+    assert mgr.pending("kimi") == acc["id"]
+    assert mgr.pending("kimi") == ""  # 已认领，不再重复返回
+    assert mgr.pending("qwen") == ""

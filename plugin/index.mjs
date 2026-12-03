@@ -137,9 +137,11 @@ function makeHooks(input, options = {}) {
     const deadline = Date.now() + loginTimeoutMs;
     let result = null;
     let message = "";
+    let aborted = false;
     while (!result && Date.now() < deadline) {
       if (signal?.aborted) {
-        message = "登录已取消";
+        aborted = true;
+        message = "登录已取消（Magpie 关闭了等待窗口）";
         break;
       }
       try {
@@ -169,7 +171,8 @@ function makeHooks(input, options = {}) {
         }
       } catch (err) {
         if (signal?.aborted) {
-          message = "登录已取消";
+          aborted = true;
+          message = "登录已取消（Magpie 关闭了等待窗口）";
           break;
         }
         log(`[webai2api] login poll error: ${err?.message || err}`);
@@ -178,8 +181,16 @@ function makeHooks(input, options = {}) {
     }
 
     if (!result) {
-      await cancelLogin(sc, session);
-      return { type: "failed", error: message || "登录超时" };
+      log(`[webai2api] login ended: ${message || "登录超时"}`);
+      // 宿主关掉等待窗口时不要杀登录窗：用户仍可完成登录，
+      // 凭证会留在 sidecar 里，下次点登录直接认领（不重登）。
+      if (!aborted) await cancelLogin(sc, session);
+      return {
+        type: "failed",
+        error: aborted
+          ? "登录窗口仍开着：完成登录后，再点一次登录即可把账号加进来"
+          : message || "登录超时",
+      };
     }
     return result;
   };
@@ -202,7 +213,9 @@ function makeHooks(input, options = {}) {
     }
     const session = String(data.session);
     return {
-      url: "",
+      // 给 Magpie 一个可展示的地址，让它保留等待窗口；opened:true 表示
+      // 页面已由 sidecar 的内嵌 WebView2 打开，宿主不要再开浏览器标签页。
+      url: `${sc.baseUrl}/internal/login/${encodeURIComponent(session)}`,
       instructions: `已打开「${PLATFORMS[platform].name}」登录窗口，完成登录后回到 Magpie。`,
       method: "auto",
       opened: true,
