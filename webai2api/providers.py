@@ -349,15 +349,17 @@ class ProviderRegistry:
                 if mid not in seen:
                     seen.add(mid)
                     out.append(self._model_entry(mid, prov))
-        # 2) 用量里实际出现过的模型（说明真的在用）；停用平台的残留也跳过
+        # 2) 用量里实际出现过的模型（说明真的在用）；停用平台的残留也跳过，
+        #    账号已删/已过期的平台同样跳过（用量历史不是「现在还能用」）。
         try:
             for row in self.store.list_used_models(limit=100):
                 mid = (row.get("model") or "").strip()
                 if len(mid) >= 3 and mid not in seen:
-                    if self.is_disabled(infer_provider(mid)):
+                    prov = infer_provider(mid)
+                    if self.is_disabled(prov) or prov not in active:
                         continue
                     seen.add(mid)
-                    out.append(self._model_entry(mid, infer_provider(mid)))
+                    out.append(self._model_entry(mid, prov))
         except Exception:
             pass
         # 全部平台被停用时宁可返回空清单，也不落回静态 MODELS（那会把
