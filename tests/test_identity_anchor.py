@@ -118,7 +118,9 @@ def test_qwen_inject_paths_carry_anchor():
 # ── kimi：既有锚定防回归（DSML 格式） ────────────────────────
 def test_kimi_tool_prompt_keeps_identity_anchor():
     p = kimi_client._tools_protocol([WRITE_TOOL])
-    assert p.lstrip().startswith(ANCHOR_HEAD), "kimi 锚定块被意外移除/移位"
+    # 2026-12-03 起本机事实块（桌面真实路径/禁沙盒叙事）排在锚定块之前
+    assert p.lstrip().startswith("【本机事实"), "kimi 本机事实块被意外移除/移位"
+    assert ANCHOR_HEAD in p, "kimi 锚定块被意外移除"
     for key in ANCHOR_KEYS:
         assert key in p
     assert "<|DSML|tool_calls>" in p

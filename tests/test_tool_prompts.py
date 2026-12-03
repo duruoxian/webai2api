@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from webai2api.tools.profile import BUILTIN_PROFILES
-from webai2api.tools.prompts import render_tools_prompt
+from webai2api.tools.prompts import local_facts, render_tools_prompt
 
 TOOLS = [{
     "type": "function",
@@ -63,7 +63,7 @@ def test_empty_tools_returns_empty_string():
 
 
 def test_cantrust_prompt_matches_legacy_text():
-    """迁移等价性：cantrust 迁移前客户端里逐字手写的提示词，一字不差。"""
+    """迁移等价性：本机事实块之后，其余与迁移前客户端手写提示词一字不差。"""
     out = render_tools_prompt(TOOLS, BUILTIN_PROFILES["cantrust"])
     expected = (
         "You have access to tools. To call a tool, output EXACTLY ONE line "
@@ -77,4 +77,18 @@ def test_cantrust_prompt_matches_legacy_text():
         "Available tools:\n"
         "- read_file(path:string): 读文件"
     )
-    assert out == expected
+    assert out == local_facts() + "\n" + expected
+
+
+def test_local_facts_bans_sandbox_narrative():
+    """2026-12-03 用户实测：模型谎称「隔离代码运行环境 / 读不到 C 盘 D 盘」。"""
+    facts = local_facts()
+    assert "本机事实" in facts
+    assert "桌面真实路径" in facts
+    for banned in ["隔离环境", "环境的文件区", "请你自己下载", "无法访问 C 盘/D 盘"]:
+        assert banned in facts, f"必须点名禁止「{banned}」"
+    # 所有平台（具名模板 + 通用模板）都必须带上
+    for prov in ("chatglm", "kimi", "qwen", "cantrust", "deepseek"):
+        out = render_tools_prompt(TOOLS, BUILTIN_PROFILES[prov])
+        if out:
+            assert "本机事实" in out, f"{prov} 缺少本机事实块"

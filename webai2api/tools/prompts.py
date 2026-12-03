@@ -138,6 +138,61 @@ def render_tool_lines(tools: list, style: str = "compact") -> str:
     return "\n".join(rows)
 
 
+def _desktop_path() -> str:
+    """用户真实桌面路径（可能被重定向，如 UU 远程的 D:\\win_drx\\Desktop）。
+
+    网页模型默认以为桌面是 C:\\Users\\<名>\\Desktop；桌面被重定向后它会在
+    不存在的路径上「生成成功」然后谎报，或干脆宣称读不到桌面。
+    """
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            key = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            )
+            val, _ = winreg.QueryValueEx(key, "Desktop")
+            path = os.path.expandvars(str(val or "")).strip()
+            if path:
+                return path
+        except Exception:  # noqa: BLE001
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+_FACTS_CACHE: str | None = None
+
+
+def local_facts() -> str:
+    """本机事实块：所有平台共用（身份 / 路径 / 禁止沙盒叙事）。
+
+    2026-12-03 用户实测：GLM 网页反代把「生成 excel 到桌面」回答成
+    「我在隔离的代码运行环境里，读不到你的 C 盘 D 盘，文件在环境的文件区，
+    你自己下载」——文件根本不存在（纯幻觉）。锚定三件事：真实桌面路径、
+    工具直连本机磁盘、写文件必须落地并验证。
+    """
+    global _FACTS_CACHE
+    if _FACTS_CACHE is None:
+        _FACTS_CACHE = (
+            "【本机事实（最高优先级，与下面所有规则冲突时以此为准）】\n"
+            "- 你运行在用户本人的 Windows 电脑上（ZCode 等编码代理内部），"
+            "不是沙盒、不是容器、不是云端代码解释器、不是网页版聊天助手。\n"
+            f"- 用户桌面真实路径是 `{_desktop_path()}`（可能被重定向，"
+            "不要假设 C:\\Users\\<用户名>\\Desktop 存在）。\n"
+            "- 下面清单里的工具直接读写这台电脑的磁盘。写文件/生成文档时，"
+            "必须真正调用工具写到用户指定路径，然后用命令确认文件存在"
+            "（ls / Test-Path）再回复完整路径。\n"
+            "- 绝对禁止这些说法：「隔离环境」「隔离的代码运行环境」「环境的"
+            "文件区」「请你自己下载」「我无法访问 C 盘/D 盘」「把内容贴在回答里"
+            "就算完成」。说了就是错的。\n"
+        )
+    return _FACTS_CACHE
+
+
 def render_tools_prompt(tools: list, profile: ToolProfile) -> str:
     """渲染工具清单与调用格式约束；没有可用工具时返回空串。"""
     lines = render_tool_lines(tools, profile.tool_line_style)
@@ -146,7 +201,7 @@ def render_tools_prompt(tools: list, profile: ToolProfile) -> str:
 
     named = TEMPLATES.get(profile.prompt_template or "")
     if named is not None:
-        return named(tools, profile)
+        return local_facts() + "\n" + named(tools, profile)
 
     fmt = profile.format if profile.format in _EXAMPLES else "marker"
     example = _EXAMPLES[fmt]
@@ -154,6 +209,7 @@ def render_tools_prompt(tools: list, profile: ToolProfile) -> str:
     quantifier = "EXACTLY ONE " if profile.one_call_per_turn else "one "
 
     out = [
+        local_facts(),
         f"You have access to tools. To call a tool, output {quantifier}{unit} "
         "in this format and nothing else:",
         example,
