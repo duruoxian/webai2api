@@ -527,12 +527,7 @@ def render_dsml_assistant_tool_calls(calls: list, text: str = "") -> str:
         name = fn.get("name") or ""
         if not name:
             continue
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:
-            args = {}
-        if not isinstance(args, dict):
-            args = {"value": args}
+        args = normalize_arguments(fn.get("arguments"))
         lines = [
             DSML_TOOL_CALLS_OPEN,
             f'  <|DSML|invoke name="{name}">',
@@ -602,10 +597,7 @@ def render_assistant_tool_calls(
         name = fn.get("name") or ""
         if not name:
             continue
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:
-            args = fn.get("arguments") or {}
+        args = normalize_arguments(fn.get("arguments"))
         lines.append(
             marker + json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
         )
@@ -805,6 +797,58 @@ def _schema_props(tool: dict | None) -> dict:
     params = (tool.get("function") or tool).get("parameters") or {}
     props = params.get("properties") if isinstance(params, dict) else None
     return props if isinstance(props, dict) else {}
+
+
+def normalize_arguments(raw, tool: dict | None = None) -> dict:
+    """把任意形态的 arguments 归一成 dict（永远可 json.dumps）。
+
+    - dict 原样；JSON 字符串按宽松解析；
+    - 纯文本字符串：工具只有一个形参时映射到它，否则丢弃；
+    - list/标量：包一层 {"value": ...}。
+    """
+    if isinstance(raw, dict):
+        return raw
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        obj = _loads_loose(text)
+        if isinstance(obj, dict):
+            return obj
+        props = _schema_props(tool)
+        if len(props) == 1:
+            return {next(iter(props)): text}
+        return {}
+    if isinstance(raw, list):
+        return {"value": raw}
+    return {"value": raw}
+
+
+def arguments_delta(raw, tool: dict | None = None) -> str:
+    """流式 partial_json 片段：完整 JSON 归一，半截片段原样透传。
+
+    流式参数是逐块到达的（'{"a":' 然后 '1}'），不能按完整 JSON 解析；
+    但上游一次性给全量字符串时（本项目的 sidecar 就是这样）要归一成
+    合法 JSON，避免客户端拼出非法 JSON 后拿到空参数。
+    """
+    if isinstance(raw, dict):
+        return json.dumps(raw, ensure_ascii=False)
+    text = "" if raw is None else str(raw)
+    if not text:
+        return text
+    obj = _loads_loose(text)
+    if isinstance(obj, dict):
+        return json.dumps(obj, ensure_ascii=False)
+    if tool and not text.lstrip().startswith(("{", "[")):
+        return arguments_json(text, tool)
+    return text
+
+
+def arguments_json(raw, tool: dict | None = None) -> str:
+    """归一后的参数序列化成客户端可 JSON.parse 的字符串。"""
+    return json.dumps(normalize_arguments(raw, tool), ensure_ascii=False)
 
 
 def _looks_like_definition(obj: dict, tool: dict | None) -> bool:
@@ -1350,14 +1394,11 @@ def missing_required(calls: list, tools: list) -> list:
         required = params.get("required") or []
         if not required:
             continue
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:
+        args = normalize_arguments(fn.get("arguments"), schema)
+        if not args:
             out.append({"id": c.get("id") or "", "name": name,
                         "missing": list(required)})
             continue
-        if not isinstance(args, dict):
-            args = {}
         missing = [k for k in required if k not in args]
         if missing:
             out.append({"id": c.get("id") or "", "name": name, "missing": missing})

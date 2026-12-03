@@ -439,9 +439,7 @@ class _GlmParts:
         name = tool_bridge.resolve_tool_name(name, self._allowed_tools)
         if not name:
             return
-        args = data.get("arguments", {})
-        if not isinstance(args, str):
-            args = json.dumps(args or {}, ensure_ascii=False)
+        args = tool_bridge.arguments_json(data.get("arguments"))
         # 去重键用「名字+参数签名」而非自增序号：无 id 调用的旧键
         # f"{name}:{len(...)}" 在首次 append 后就变了，finish 帧重发
         # 同一调用去不了重（客户端双重执行，2026-10-30 审计 GLM-P2-4）

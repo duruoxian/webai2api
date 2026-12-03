@@ -472,3 +472,24 @@ def test_parse_accepts_arguments_as_json_string():
     calls = parse_tool_calls(text, TOOLS_BASH, tag="tool_call")
     args = json.loads(calls[0]["function"]["arguments"])
     assert args == {"command": "ls", "description": "list"}
+
+
+def test_normalize_arguments_variants():
+    from webai2api.adapters.tool_bridge import (
+        arguments_delta,
+        arguments_json,
+        normalize_arguments,
+    )
+
+    tool = TOOLS_BASH[0]
+    assert normalize_arguments({"command": "ls"}) == {"command": "ls"}
+    assert normalize_arguments('{"command": "ls"}') == {"command": "ls"}
+    # 纯文本 + 单形参工具：映射到唯一形参
+    single = [{"type": "function", "function": {"name": "read", "parameters": {
+        "type": "object", "properties": {"filePath": {"type": "string"}}}}}]
+    assert normalize_arguments("a.txt", single[0]) == {"filePath": "a.txt"}
+    assert normalize_arguments("a.txt", tool) == {}
+    assert arguments_json("a.txt", single[0]) == '{"filePath": "a.txt"}'
+    # 流式片段：半截 JSON 原样透传，完整 JSON 归一
+    assert arguments_delta('{"filePath":') == '{"filePath":'
+    assert arguments_delta('{"filePath": "a.txt"}') == '{"filePath": "a.txt"}'

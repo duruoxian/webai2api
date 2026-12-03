@@ -172,3 +172,11 @@ def test_stream_completion_emits_native_tool_calls(glm_native_server):
     assert calls[0]["choices"][0]["delta"]["tool_calls"][0]["id"] == "call_native_1"
     assert any(p["choices"][0].get("finish_reason") == "tool_calls"
                for p in payloads if p.get("choices"))
+
+
+def test_native_call_arguments_json_string_stays_valid():
+    """上游把 arguments 写成 JSON 字符串时，客户端仍能 JSON.parse。"""
+    acc = _GlmParts(allowed_tools={"write"})
+    acc.consume([_part(_native("call_s", arguments='{"filePath": "b.txt", "content": "x"}'))])
+    args = json.loads(acc.tool_calls[0]["function"]["arguments"])
+    assert args == {"filePath": "b.txt", "content": "x"}

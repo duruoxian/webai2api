@@ -225,3 +225,12 @@ def test_strip_dsml_opener_flood_guard():
     out = strip_tool_markup("前文" + flood, dsml=True)
     assert time.time() - t0 < 2
     assert out.startswith("前文")
+
+
+def test_coerce_arguments_maps_plain_text_to_single_param():
+    from webai2api.adapters.deepseek.services.tool_calling import _coerce_arguments
+
+    tool = {"type": "function", "function": {"name": "read", "parameters": {
+        "type": "object", "properties": {"filePath": {"type": "string"}}}}}
+    assert json.loads(_coerce_arguments("a.txt", tool)) == {"filePath": "a.txt"}
+    assert json.loads(_coerce_arguments('{"filePath":"a.txt"}')) == {"filePath": "a.txt"}

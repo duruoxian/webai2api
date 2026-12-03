@@ -668,7 +668,14 @@ def _normalize_call(data: Any, tools: Optional[list[dict]]) -> Optional[ParsedTo
             args = fn.get("arguments")
     # 参数值里的 DSML 残片最后清一遍（防止污染路径/命令）
     args = _scrub_args(args)
-    args_str = _coerce_arguments(args)
+    _schema = None
+    if tools:
+        for _t in tools:
+            _fn = (_t.get("function") or _t) if isinstance(_t, dict) else {}
+            if _fn.get("name") == name:
+                _schema = _t
+                break
+    args_str = _coerce_arguments(args, _schema)
 
     # ★ 必填参数校验：模型常先吐 invoke 骨架、参数还没写完就被截断，
     # 结果是一个 arguments={} 的空调用。这种调用交给 agent 只会换来
@@ -747,7 +754,7 @@ def _scrub_args(value: Any) -> Any:
     return value
 
 
-def _coerce_arguments(args: Any) -> str:
+def _coerce_arguments(args: Any, tool: Optional[dict] = None) -> str:
     if args is None:
         return "{}"
     if isinstance(args, dict):
@@ -762,6 +769,11 @@ def _coerce_arguments(args: Any) -> str:
             json.loads(s)
             return s
         except json.JSONDecodeError:
+            # 纯文本参数：工具只有一个形参时映射到它，避免客户端拿到空参数
+            params = (tool or {}).get("function", tool or {}).get("parameters") or {}
+            props = params.get("properties") if isinstance(params, dict) else None
+            if isinstance(props, dict) and len(props) == 1:
+                return json.dumps({next(iter(props)): args}, ensure_ascii=False)
             return json.dumps({"value": args}, ensure_ascii=False)
     try:
         return json.dumps(args, ensure_ascii=False)

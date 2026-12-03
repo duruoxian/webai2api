@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import uuid
 
+from .adapters.tool_bridge import arguments_delta, normalize_arguments
+
 __all__ = [
     "anthropic_to_openai",
     "openai_to_anthropic",
@@ -223,10 +225,7 @@ def openai_to_anthropic(resp: dict, model: str = "") -> dict:
         content_blocks.append({"type": "text", "text": text})
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function") or {}
-        try:
-            inp = json.loads(fn.get("arguments") or "{}")
-        except Exception:
-            inp = {}
+        inp = normalize_arguments(fn.get("arguments"))
         content_blocks.append(
             {
                 "type": "tool_use",
@@ -463,7 +462,7 @@ class AnthropicStreamTranslator:
             elif not tid and name and self._type != "tool_use":
                 # 无 id 带 name：按新调用开块（每轮单调用形态）
                 events += self._switch("tool_use", {"id": "", "name": name})
-            args = fn.get("arguments")
+            args = arguments_delta(fn.get("arguments"))
             if args:
                 if self._type != "tool_use":
                     # args 被其它块（思考/正文穿插）打断后恢复：用记住的

@@ -197,12 +197,7 @@ class OpenAICompatClient:
             name = fn.get("name") or ""
             if not name:
                 continue
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except Exception:
-                args = fn.get("arguments") or {}
-            if not isinstance(args, dict):
-                args = {"value": args}
+            args = tool_bridge.normalize_arguments(fn.get("arguments"))
             blob = json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
             if fmt == "tag":
                 lines.append(f"<{profile.tag}>{blob}</{profile.tag}>")
