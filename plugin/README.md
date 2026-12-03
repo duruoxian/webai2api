@@ -32,7 +32,9 @@ Then, in Magpie:
 3. Call models as `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
 
 No separate reverse-proxy process, tray icon or admin panel is needed. The plugin starts the
-sidecar on demand and reuses one instance across all five providers.
+sidecar on demand and reuses one instance for all five websites. A finished sign-in survives
+Magpie restarts; if the wait panel closes early, finish the login window and click **Sign in**
+once more — the account is claimed without signing in again.
 
 ## Providers and models
 
@@ -63,13 +65,27 @@ model tags.
   shared pool in the provider's Magpie options to let the sidecar rotate across all signed-in
   accounts with session stickiness, cooldown on rate limits and a daily request cap.
 
+## Accounts
+
+Each sign-in becomes an account named after its website plus the last four characters of the
+sidecar id, for example `DeepSeek 网页版 · 3f65` or `智谱清言 · 1017`. Several websites, or several
+accounts of one website, can live under the same provider row; requests are routed to the account
+whose website matches the model.
+
+- Removing an account: Magpie refuses to sign out the account currently in use. Switch the agent
+  to another provider (or stop the session) first, then use the account's menu.
+- Expired web sign-ins (DeepSeek answers `40003 Authorization Failed`) are disabled automatically
+  and the request fails with "credential expired". Sign in again to replace the account.
+- Without `poolMode`, requests made while no account is signed in fail instead of silently using an
+  old sidecar account left over from a removed sign-in.
+
 ## Options
 
 | Option | Where | Default | Meaning |
 | --- | --- | --- | --- |
 | `poolMode` | provider options (`共享账号池`) | `false` | Rotate all signed-in accounts for this website instead of pinning one. |
 | `port` | plugin options | `18321` | Loopback port for the sidecar. |
-| `loginTimeoutMs` | plugin options | `600000` | How long to wait for a web login (matches the sidecar's 10-minute window). |
+| `loginTimeoutMs` | plugin options | `600000` | How long the plugin waits for a sign-in. The login window itself stays open for 30 minutes. |
 
 ## How it works
 

@@ -231,3 +231,46 @@ test("sidecar 掉线时重启并重试一次", async () => {
   assert.equal(res.status, 200);
   assert.equal(calls, 2);
 });
+
+test("没登录也没开账号池时直接报错，不偷偷用旧账号", async () => {
+  const hooks = await WebAI2API(fakeInput(), fixed());
+  const loaded = await hooks.auth.loader(async () => undefined);
+  await assert.rejects(
+    loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    }),
+    /还没有登录账号/
+  );
+});
+
+test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
+  const run = async (model) => {
+    const calls = [];
+    const hooks = await WebAI2API(
+      fakeInput(),
+      fixed({
+        fetchImpl: async (_url, init) => {
+          calls.push(JSON.parse(init.body));
+          return calls.length === 1
+            ? new Response("{}", { status: 429 })
+            : new Response("{}", { status: 200 });
+        },
+      })
+    );
+    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+    const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model, messages: [] }),
+    });
+    return { res, calls };
+  };
+
+  const glm = await run("GLM-5.3");
+  assert.equal(glm.res.status, 429);
+  assert.equal(glm.calls.length, 1);
+
+  const qwen = await run("qwen3.8-max");
+  assert.equal(qwen.res.status, 200);
+  assert.equal(qwen.calls[1].model, "qwen3.7-plus");
+});

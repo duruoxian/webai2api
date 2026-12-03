@@ -45,6 +45,14 @@ async function downloadTo(url, zipPath, fetchImpl) {
       "--fail",
       "--silent",
       "--show-error",
+      "--connect-timeout",
+      "20",
+      "--max-time",
+      "600",
+      "--retry",
+      "2",
+      "--retry-delay",
+      "1",
       "-o",
       zipPath,
       url,
@@ -170,17 +178,23 @@ function installExitHooks() {
 
 // 真正可用 = /health 200 + 带本地 token 的 /internal/accounts 返回 ok:true。
 // 只看 /health 会把「别的实例占了端口但 token 不同」误判成可复用。
+const PING_TIMEOUT_MS = 4000;
+const pingInit = (init = {}) =>
+  typeof AbortSignal !== "undefined" && AbortSignal.timeout
+    ? { ...init, signal: AbortSignal.timeout(PING_TIMEOUT_MS) }
+    : init;
+
 async function isUsableSidecar(baseUrl, token, fetchImpl) {
   try {
-    const h = await fetchImpl(`${baseUrl}/health`, { method: "GET" });
+    const h = await fetchImpl(`${baseUrl}/health`, pingInit({ method: "GET" }));
     if (!h.ok) return false;
     const info = await h.json().catch(() => ({}));
     if (typeof info?.version !== "string") return false;
 
-    const res = await fetchImpl(`${baseUrl}/internal/accounts`, {
-      method: "GET",
-      headers: { authorization: `Bearer ${token}` },
-    });
+    const res = await fetchImpl(
+      `${baseUrl}/internal/accounts`,
+      pingInit({ method: "GET", headers: { authorization: `Bearer ${token}` } })
+    );
     if (!res.ok) return false;
     const data = await res.json().catch(() => ({}));
     return data?.ok === true;

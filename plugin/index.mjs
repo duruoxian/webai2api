@@ -72,10 +72,11 @@ function makeRuntime(input, options = {}) {
     ];
   }
 
+  // 用最终生效的端口做键：Magpie 选项里改了 port 也不会和默认端口串实例。
   const sidecarKey = [
     input?.directory || process.cwd(),
     options.baseUrl || "",
-    options.port || 18321,
+    sidecarOptions.port || options.port || 18321,
   ].join("|");
 
   const getSidecar = () => {
@@ -113,7 +114,7 @@ function makeRuntime(input, options = {}) {
     getSidecar,
     resetSidecar,
     pollIntervalMs: clampInt(opt("pollIntervalMs", 1500), 1500, 0, 60000),
-    // 内置 WebView2 登录最长 10 分钟（sidecar 侧同样是 600s），避免用户还在输验证码就被判超时。
+    // 插件等待登录的上限；sidecar 的登录窗能独立存活 30 分钟，超时也不会被杀。
     loginTimeoutMs: clampInt(opt("loginTimeoutMs", 600000), 600000, 10000, 600000),
   };
 }
@@ -223,12 +224,8 @@ function makeHooks(input, options = {}) {
   // - oauth 登录：metadata.platform 记录这是哪个平台的账号；
   // - api key（CanTrustAI）：首次使用时在 sidecar 建账号（同 key 幂等）。
   const ensureAccount = async (auth) => {
-    if (poolMode) return { account: "", platform: "" };
     const platform = String(auth?.metadata?.platform || "").toLowerCase();
-    if (auth?.metadata?.account) {
-      return { account: String(auth.metadata.account), platform };
-    }
-    if (auth?.access) return { account: String(auth.access), platform };
+    // API Key 账号（CanTrustAI）必须先落到 sidecar，否则账号池模式下列表里没有它。
     if (auth?.type === "api" && auth.key) {
       const sc = await getSidecar();
       const res = await sidecarFetch({
@@ -245,6 +242,11 @@ function makeHooks(input, options = {}) {
       }
       return { account: String(data.account.id), platform: "cantrust" };
     }
+    if (poolMode) return { account: "", platform: "" };
+    if (auth?.metadata?.account) {
+      return { account: String(auth.metadata.account), platform };
+    }
+    if (auth?.access) return { account: String(auth.access), platform };
     return { account: "", platform };
   };
 
@@ -297,6 +299,11 @@ function makeHooks(input, options = {}) {
           baseURL: sc ? `${sc.baseUrl}/v1` : "http://127.0.0.1:18321/v1",
           async fetch(url, init) {
             if (!sc) throw new Error("webai2api sidecar 未就绪");
+            // 没登录、且没开账号池：直接说清楚，别悄悄用 sidecar 里的旧账号
+            //（Magpie 里移除账号后，sidecar 里的记录还在）。
+            if (!poolMode && !binding.account) {
+              throw new Error("webai2api: 还没有登录账号，请在 Magpie 里点登录");
+            }
             const u = new URL(url);
 
             // 解析请求体里的模型：既要按模型判平台，也要做平台内降级。

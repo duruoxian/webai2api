@@ -163,3 +163,26 @@ test("Magpie 关闭等待窗口时不杀登录窗，提示再点一次即可认�
   assert.match(r.error, /再点一次登录/);
   assert.equal(seen.some((u) => u.includes("/internal/login/cancel/")), false);
 });
+
+test("账号池模式下 CanTrustAI API Key 仍然会落到 sidecar", async () => {
+  let created = false;
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      poolMode: true,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/internal/accounts")) {
+          created = true;
+          return new Response(JSON.stringify({ ok: true, account: { id: "acc-ct" } }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    })
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk-x" }));
+  await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "ct-hy3" }),
+  });
+  assert.equal(created, true);
+});

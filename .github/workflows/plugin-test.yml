@@ -1,0 +1,40 @@
+name: Plugin & tool tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: {}
+
+jobs:
+  plugin:
+    name: Plugin JS (Bun/Node host contract)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Unit tests
+        working-directory: plugin
+        run: node --test
+      - name: Host contract check
+        working-directory: plugin
+        run: node scripts/check-plugin.mjs
+
+  sidecar:
+    name: Sidecar Python (tool / auth / anthropic subset)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pytest httpx
+      - name: Tests
+        run: |
+          python -m pytest -q tests/test_tool_bridge.py tests/test_tool_layer_matrix.py tests/test_anthropic_api.py tests/test_anthropic_nightfix_1101.py tests/test_internal_api.py tests/test_headless_mode.py
