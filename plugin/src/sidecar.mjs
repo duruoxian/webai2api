@@ -13,6 +13,62 @@ const REPO = "duruoxian/webai2api";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bundledBin = path.join(here, "..", "bin", "webai2api.exe");
 
+async function run(bin, args, { timeoutMs = 300000 } = {}) {
+  const { spawn } = await import("node:child_process");
+  return await new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true, stdio: "ignore" });
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      reject(new Error(`${bin} 超时（${Math.round(timeoutMs / 1000)}s）`));
+    }, timeoutMs);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      code === 0 ? resolve() : reject(new Error(`${bin} 退出码 ${code}`));
+    });
+  });
+}
+
+// Bun 的 fetch 读 GitHub 的 release 附件会卡住，优先用系统 curl；
+// curl 不可用（老系统）时再退回 fetch。
+async function downloadTo(url, zipPath, fetchImpl) {
+  try {
+    await run(process.platform === "win32" ? "curl.exe" : "curl", [
+      "-L",
+      "--fail",
+      "--silent",
+      "--show-error",
+      "-o",
+      zipPath,
+      url,
+    ]);
+    return;
+  } catch (err) {
+    const res = await fetchImpl(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout?.(300000),
+    });
+    if (!res.ok) throw new Error(`sidecar 下载失败: HTTP ${res.status} (${url})`);
+    writeFileSync(zipPath, Buffer.from(await res.arrayBuffer()));
+  }
+}
+
+// Git Bash 的 GNU tar 解不了 zip，Windows 上直接用系统 bsdtar。
+function tarBin() {
+  if (process.platform === "win32") {
+    const p = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+    if (existsSync(p)) return p;
+  }
+  return "tar";
+}
+
 async function downloadSidecar({ dataDir, fetchImpl, log }) {
   const cacheDir = path.join(dataDir, "sidecar", SIDECAR_RELEASE);
   const exe = path.join(cacheDir, "webai2api.exe");
@@ -21,22 +77,22 @@ async function downloadSidecar({ dataDir, fetchImpl, log }) {
   const url =
     process.env.WEBAI2API_SIDECAR_URL ||
     `https://github.com/${REPO}/releases/download/${SIDECAR_RELEASE}/webai2api-sidecar-win64.zip`;
-  log(`[webai2api] sidecar 未内置，下载 ${url}`);
-  const res = await fetchImpl(url, { redirect: "follow" });
-  if (!res.ok) throw new Error(`sidecar 下载失败: HTTP ${res.status} (${url})`);
-
   mkdirSync(cacheDir, { recursive: true });
   const zipPath = path.join(cacheDir, "sidecar.zip");
-  writeFileSync(zipPath, Buffer.from(await res.arrayBuffer()));
+  if (!existsSync(zipPath)) {
+    log(`[webai2api] sidecar 未内置，下载 ${url}`);
+    await downloadTo(url, zipPath, fetchImpl);
+  }
 
-  // Windows 10+ 自带的 bsdtar 能解 zip，不必引入额外依赖。
-  const { spawnSync } = await import("node:child_process");
-  const tar = spawnSync("tar", ["-xf", zipPath, "-C", cacheDir], { stdio: "ignore" });
-  if (tar.status !== 0 || !existsSync(exe)) {
+  try {
+    await run(tarBin(), ["-xf", zipPath, "-C", cacheDir]);
+  } catch (err) {
     throw new Error(
-      "sidecar 解压失败（需要系统 tar，Windows 10+ 自带）；" +
-        "也可以设置 WEBAI2API_BIN 指向 webai2api.exe"
+      `sidecar 解压失败（需要系统 tar，Windows 10+ 自带）：${err?.message || err}`
     );
+  }
+  if (!existsSync(exe)) {
+    throw new Error("sidecar 解压后找不到 webai2api.exe；可设置 WEBAI2API_BIN 手动指定");
   }
   rmSync(zipPath, { force: true });
   log(`[webai2api] sidecar 已就绪: ${exe}`);
