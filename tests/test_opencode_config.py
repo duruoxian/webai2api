@@ -261,7 +261,8 @@ def test_snippet_glm_variants_and_limits():
     block = json.loads("{" + snip + "}")["webai2api"]
     m = block["models"]["GLM-5.3"]
     assert m["capabilities"]["reasoning"] == {"supported": True}
-    assert m["limit"] == {"context": 131072, "output": 32768}
+    # GLM-5.3 官方规格 1M 上下文 / 128K 输出（智谱开放平台 / Z.AI / Bedrock 一致）
+    assert m["limit"] == {"context": 1048576, "output": 131072}
     # opencode V2 schema：variants 是数组，每项 {"id": 档位, "settings": {...}}；
     # 旧的对象 map 形式 decode 失败，整个 provider 会被静默丢弃
     assert m["variants"] == [

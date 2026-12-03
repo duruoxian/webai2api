@@ -17,19 +17,19 @@ from . import models_config
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 # 各 provider 的推荐额度 + 硬上限（面板可改，但不能超过上限）
-# 网页版（deepseek/chatglm）不是官方 API：网页会话实测上下文约 128k，
-# 标 1M 会让客户端把十几万 token 历史一次性打过去（超限直接 400/空响应）。
-# 宁可保守，让客户端更早压缩历史。
+# deepseek 网页会话实测约 128k（超限直接 400/空响应），保守标 128k。
+# GLM-5.3 官方规格就是 1M 上下文 / 128K 输出（智谱开放平台、Z.AI、阿里云百炼、
+# AWS Bedrock 模型卡一致），智谱清言网页版走同一模型，照实标 1M，别替它缩水。
 DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 131_072, "output": 32_768},
-    "chatglm": {"context": 131_072, "output": 32_768},
+    "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 262_144, "output": 32_768},
     "qwen": {"context": 262_144, "output": 65_536},
     "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 MAX_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 131_072, "output": 32_768},
-    "chatglm": {"context": 131_072, "output": 32_768},
+    "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 1_000_000, "output": 65_536},
     "qwen": {"context": 1_000_000, "output": 65_536},
     "cantrust": {"context": 1_000_000, "output": 128_000},

@@ -22,12 +22,13 @@ export const PLATFORMS = {
     models: {
       "GLM-5.3": {
         name: "GLM-5.3",
-        limit: { context: 131072, output: 32768 },
+        // 官方规格 1M 上下文 / 128K 输出（智谱开放平台 / Z.AI / Bedrock 一致）
+        limit: { context: 1048576, output: 131072 },
         tool_call: true,
       },
       "GLM-5.3-Flash": {
         name: "GLM-5.3 Flash",
-        limit: { context: 131072, output: 32768 },
+        limit: { context: 1048576, output: 131072 },
         tool_call: true,
       },
     },
