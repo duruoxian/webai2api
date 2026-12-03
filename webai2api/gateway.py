@@ -266,6 +266,8 @@ def _classify_error(exc: Exception | None) -> str:
         return "banned"
     if re.search(r"\b401\b", text) or has(
         "unauthorized",
+        "authorization failed",
+        "40003",
         "refresh_token",
         "40102",
         "token 已过期",

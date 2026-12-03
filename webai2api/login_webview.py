@@ -517,6 +517,19 @@ def run_webview_login(acc_id: str) -> None:
                     write_state(acc_id, "waiting", "检测到旧账号会话，已清除，请登录新账号…")
                 time.sleep(1.5)
                 continue
+            # 登录后站点可能立刻轮换一次 token（页面初始化/刷新会话时），
+            # 多读几次取稳定后的最新值，避免存到马上失效的旧 token。
+            stable = token
+            for _ in range(4):
+                time.sleep(1.5)
+                try:
+                    _again = json.loads(window.evaluate_js(extract_js) or "{}")
+                except Exception:
+                    break
+                _cand = (_again.get("auth_token") or "").strip()
+                if _cand and _cand != stable:
+                    stable = _cand
+            token = stable
             # 给 WebView2 一点时间把 cookie 落盘
             time.sleep(1.2)
             fields: dict = {

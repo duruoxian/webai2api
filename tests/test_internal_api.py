@@ -146,3 +146,19 @@ def test_login_helper_imports_sys_for_excepthook():
 
     assert hasattr(login_webview, "sys")
     assert callable(login_webview.sys.excepthook)
+
+
+def test_deepseek_40003_counts_as_auth_failure():
+    """PoW challenge 的 40003/Authorization Failed 必须按鉴权失败处理，
+    否则会被当成临时故障重试五次。"""
+    from webai2api.gateway import _classify_error
+    from webai2api.adapters.deepseek.services.deepseek_client import UpstreamAPIError
+
+    assert _classify_error(UpstreamAPIError(
+        status_code=403,
+        message="获取 PoW challenge 失败: 上游返回 data 为空（code=40003, msg=Authorization Failed）",
+    )) == "auth"
+    assert _classify_error(UpstreamAPIError(
+        status_code=403,
+        message="DeepSeek 登录已失效（40003），请在 Magpie 里重新登录该账号",
+    )) == "auth"

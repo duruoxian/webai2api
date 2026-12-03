@@ -2973,8 +2973,17 @@ class DeepSeekWebClient:
         if not isinstance(data_field, dict):
             msg = payload.get("msg") if isinstance(payload, dict) else ""
             code = payload.get("code") if isinstance(payload, dict) else ""
+            if code == 40003:
+                # 网页版返回「登录信息已失效」：token 被上游作废（换设备登录、
+                # 太久未活动等），只能让用户重新登录。给出可操作的提示，
+                # 而不是把 40003 原样抛给客户端。
+                raise UpstreamAPIError(
+                    status_code=403,
+                    message="DeepSeek 登录已失效（40003），请在 Magpie 里重新登录该账号",
+                    payload=payload if isinstance(payload, dict) else {},
+                )
             raise UpstreamAPIError(
-                status_code=403 if code in (40003, 403) else 500,
+                status_code=403 if code in (403,) else 500,
                 message=f"获取 PoW challenge 失败: 上游返回 data 为空"
                 f"（code={code}, msg={msg or '无'}）",
                 payload=payload if isinstance(payload, dict) else {},
