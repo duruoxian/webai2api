@@ -13,7 +13,7 @@ speaks to each website starts automatically and listens only on `127.0.0.1`.
 ## Install & sign in
 
 ```bash
-magpie plugin add github:duruoxian/webai2api#feat/magpie-plugin
+magpie plugin add https://github.com/duruoxian/webai2api
 magpie plugin                      # webai2api ... signed in
 ```
 

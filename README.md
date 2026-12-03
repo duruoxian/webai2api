@@ -8,8 +8,14 @@ OpenAI 兼容 API，自带中文管理面板。Windows 下解压即用，全程�
 ## Magpie 插件
 
 本仓库同时提供 Magpie 供应商插件：将上述网页版模型接入 Magpie，账号、模型、用量与登录
-复用 Magpie 原生界面，不保留独立面板。安装方式、供应商与模型列表见
-[plugin/README.md](plugin/README.md)。
+复用 Magpie 原生界面，不保留独立面板。把仓库链接直接交给 Magpie 即可安装：
+
+```powershell
+magpie plugin add https://github.com/duruoxian/webai2api
+```
+
+首次使用会自动下载本地 sidecar（约 39 MB），之后只需打开 Magpie。供应商与模型列表、
+登录方式和选项见 [plugin/README.md](plugin/README.md)。
 
 ## 界面预览
 
