@@ -573,9 +573,16 @@ def create_gateway_router(
             cds = registry.cooldowns()
             wait = max(cds.values()) if cds else 0
             if wait:
-                mins = max(1, int(wait // 60))
+                secs = int(wait)
+                hint = (
+                    f"约 {max(1, secs // 60)} 分钟后"
+                    if secs >= 60
+                    else f"约 {max(1, secs)} 秒后"
+                )
                 return _error(
-                    429, f"账号都在冷却中，请约 {mins} 分钟后重试", "rate_limit_error"
+                    429,
+                    f"上游限流，账号冷却中，{hint}自动恢复；也可先换用其他模型",
+                    "rate_limit_error",
                 )
             # 有账号但全部过期/停用：直接说“重新登录”，别让用户以为是没加油。
             try:

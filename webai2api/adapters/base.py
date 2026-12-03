@@ -14,6 +14,12 @@ from typing import Callable
 from ..store import Store
 
 COOLDOWN_SECONDS = 300
+# 限流冷却：首次 60s，连续命中翻倍，封顶 5 分钟。用户「没怎么用」却被锁
+# 9~15 分钟，是旧 15 分钟封顶 + rate_hits 跨小时累计的结果（2026-12-03）。
+RATE_COOLDOWN_FIRST = 60
+RATE_COOLDOWN_CAP = 300
+# 两次限流间隔超过这个时长，视为新的一轮：计数重置，冷却从 60s 重新开始。
+RATE_DECAY_SECONDS = 600
 
 
 def account_ready(account: dict) -> bool:
@@ -44,6 +50,7 @@ class AccountClient:
         self.store = store
         self.cooldown_until = 0.0
         self.rate_hits = 0
+        self._rate_last = 0.0
         # ── 日请求配额：有 store 时持久化（跨重启累计、按自然日归零）──
         self.daily_limit = int(getattr(config, "daily_request_limit", 0) or 0)
         self._daily_day = time.strftime("%Y-%m-%d")
@@ -92,15 +99,24 @@ class AccountClient:
         return max(0, int(self.cooldown_until - time.time()))
 
     def mark_bad(self, seconds: int = COOLDOWN_SECONDS, exc: Exception | None = None) -> None:
-        # 限流：首次 60 秒，连续命中逐步翻倍，最长 15 分钟
+        # 限流：首次 60 秒，连续命中逐步翻倍，封顶 5 分钟；隔 10 分钟
+        # 没再撞就重新计数（否则偶尔几次限流会把冷却越叠越长）。
         if exc is not None and _is_rate_limited(exc):
+            now = time.time()
+            if self._rate_last and now - self._rate_last > RATE_DECAY_SECONDS:
+                self.rate_hits = 0
+            self._rate_last = now
             self.rate_hits += 1
-            seconds = min(900, 60 * (2 ** (self.rate_hits - 1)))
+            seconds = min(
+                RATE_COOLDOWN_CAP,
+                RATE_COOLDOWN_FIRST * (2 ** (self.rate_hits - 1)),
+            )
         self.cooldown_until = time.time() + seconds
 
     def mark_ok(self) -> None:
         self.cooldown_until = 0.0
         self.rate_hits = 0
+        self._rate_last = 0.0
         self._roll_day()
         self._daily_count += 1
         if self.store is not None and self._account_id():
