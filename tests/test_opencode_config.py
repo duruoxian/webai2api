@@ -252,7 +252,8 @@ def test_snippet_placeholder_is_parseable_object():
     assert block["settings"]["apiKey"] == "sk-123"
     assert set(block["models"]) == {"deepseek-chat", "deepseek-reasoner"}
     assert block["models"]["deepseek-reasoner"]["capabilities"]["reasoning"] == {"supported": True}
-    assert block["models"]["deepseek-chat"]["limit"] == {"context": 1000000, "output": 384000}
+    # 网页版实测约 128k：标 1M 会把超长历史打过去直接 400（2026-12-03）
+    assert block["models"]["deepseek-chat"]["limit"] == {"context": 131072, "output": 32768}
 
 
 def test_snippet_glm_variants_and_limits():
@@ -260,7 +261,7 @@ def test_snippet_glm_variants_and_limits():
     block = json.loads("{" + snip + "}")["webai2api"]
     m = block["models"]["GLM-5.3"]
     assert m["capabilities"]["reasoning"] == {"supported": True}
-    assert m["limit"] == {"context": 1000000, "output": 128000}
+    assert m["limit"] == {"context": 131072, "output": 32768}
     # opencode V2 schema：variants 是数组，每项 {"id": 档位, "settings": {...}}；
     # 旧的对象 map 形式 decode 失败，整个 provider 会被静默丢弃
     assert m["variants"] == [

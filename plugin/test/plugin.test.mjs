@@ -352,3 +352,51 @@ test("对账：CanTrustAI 按 note/末四位保留仍有效的 Key，删掉已�
   });
   assert.deepEqual(deleted, ["acc-ct-old"]);
 });
+
+test("provider.models 只列 sidecar 返回的模型（没有账号的平台不占位）", async () => {
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [{ id: "GLM-5.3", limit: { context: 131072, output: 32768 } }],
+          }),
+          { status: 200 }
+        ),
+    })
+  );
+  const models = await hooks.provider.models({ models: {} }, { auth: { access: "acc-1" } });
+  assert.deepEqual(Object.keys(models), ["GLM-5.3"]);
+  assert.equal(models["GLM-5.3"].name, "GLM-5.3");
+  assert.equal(models["qwen3.7-plus"], undefined, "未登录平台不出现");
+});
+
+test("usage 连不上 sidecar 时给可读提示，不透 ECONNREFUSED", async () => {
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async () => {
+        throw new Error("fetch failed: ECONNREFUSED 127.0.0.1:18321");
+      },
+    })
+  );
+  const usage = await hooks.auth.usage(async () => ({ type: "api", key: "sk-x" }));
+  assert.match(usage.error, /本地服务正在启动/);
+  assert.doesNotMatch(usage.error, /ECONNREFUSED/);
+});
+
+test("登录启动连不上 sidecar 时返回可读失败，不抛原始错误", async () => {
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async () => {
+        throw new Error("ECONNREFUSED 127.0.0.1:18321");
+      },
+    })
+  );
+  const method = hooks.auth.methods.find((m) => m.type === "oauth");
+  const res = await method.authorize([], {});
+  assert.equal(res.type, "failed");
+  assert.doesNotMatch(res.error, /ECONNREFUSED/);
+});

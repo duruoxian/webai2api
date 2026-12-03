@@ -17,16 +17,19 @@ from . import models_config
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 # 各 provider 的推荐额度 + 硬上限（面板可改，但不能超过上限）
+# 网页版（deepseek/chatglm）不是官方 API：网页会话实测上下文约 128k，
+# 标 1M 会让客户端把十几万 token 历史一次性打过去（超限直接 400/空响应）。
+# 宁可保守，让客户端更早压缩历史。
 DEFAULT_LIMITS: dict[str, dict[str, int]] = {
-    "deepseek": {"context": 1_000_000, "output": 384_000},
-    "chatglm": {"context": 1_000_000, "output": 128_000},
+    "deepseek": {"context": 131_072, "output": 32_768},
+    "chatglm": {"context": 131_072, "output": 32_768},
     "kimi": {"context": 262_144, "output": 32_768},
     "qwen": {"context": 262_144, "output": 65_536},
     "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 MAX_LIMITS: dict[str, dict[str, int]] = {
-    "deepseek": {"context": 1_000_000, "output": 384_000},
-    "chatglm": {"context": 1_000_000, "output": 128_000},
+    "deepseek": {"context": 131_072, "output": 32_768},
+    "chatglm": {"context": 131_072, "output": 32_768},
     "kimi": {"context": 1_000_000, "output": 65_536},
     "qwen": {"context": 1_000_000, "output": 65_536},
     "cantrust": {"context": 1_000_000, "output": 128_000},
@@ -324,10 +327,20 @@ class ProviderRegistry:
         seen: set[str] = set()
         out: list[dict] = []
         # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）；
-        #    被停用的平台即使还有账号也不展示
+        #    被停用的平台即使还有账号也不展示。
+        #    「可用」与选号同口径：enabled=0（停用/连续鉴权失败自动停用）和
+        #    health=expired（凭证过期）的账号不算——否则 UI 会亮出一批
+        #    选了也只会报错的模型。
+        def usable(account: dict) -> bool:
+            return (
+                account_ready(account)
+                and int(account.get("enabled", 1) or 0) != 0
+                and (account.get("health") or "ok") != "expired"
+            )
+
         active = {
             p for p in self._pools
-            if any(account_ready(a) for a in self.store.list_accounts(p))
+            if any(usable(a) for a in self.store.list_accounts(p))
             and not self.is_disabled(p)
         }
         active = active or {p for p in self._pools if not self.is_disabled(p)}

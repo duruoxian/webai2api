@@ -9,12 +9,21 @@ import {
   combinedModels,
   combinedFallbacks,
   platformForModel,
+  staticModelEntry,
 } from "./src/providers.mjs";
 import { sidecarFetch } from "./src/http.mjs";
 import { ensureSidecar } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+// 连不上本地 sidecar（未启动/正在拉起/被 kill）：界面只能看到人话，别把
+// Node 的 ECONNREFUSED 原文透给用户。
+const isSidecarDown = (err) =>
+  /ECONNREFUSED|Connection refused|fetch failed|Unable to connect|socket hang up/i.test(
+    String(err?.message || err)
+  );
+const SIDECAR_DOWN_TEXT = "本地服务正在启动，请稍后重试（无需操作）";
 
 // 插件目录：本地安装时 bin/webai2api.exe 随插件一起分发。
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
@@ -219,6 +228,7 @@ function makeHooks(input, options = {}) {
     let result = null;
     let message = "";
     let aborted = false;
+    let downStreak = 0;
     while (!result && Date.now() < deadline) {
       if (signal?.aborted) {
         aborted = true;
@@ -233,6 +243,7 @@ function makeHooks(input, options = {}) {
           fetchImpl: options.fetchImpl,
           signal,
         });
+        downStreak = 0;
         const data = await res.json().catch(() => ({}));
         const status = data?.state?.status;
         if (status === "success") {
@@ -259,6 +270,12 @@ function makeHooks(input, options = {}) {
           break;
         }
         log(`[webai2api] login poll error: ${err?.message || err}`);
+        // sidecar 掉线（重启/崩溃）：登录会话已随进程丢失，再等也没意义。
+        // 连续 3 次连不上就直接给可读结论，别让用户对着 10 分钟超时。
+        if (isSidecarDown(err) && ++downStreak >= 3) {
+          message = "登录会话已失效（本地服务重启），请重新点一次登录";
+          break;
+        }
       }
       await sleep(pollIntervalMs);
     }
@@ -271,7 +288,7 @@ function makeHooks(input, options = {}) {
         type: "failed",
         error: aborted
           ? "登录窗口仍开着：完成登录后，再点一次登录即可把账号加进来"
-          : "还在等登录：完成登录后，再点一次登录即可把账号加进来",
+          : message || "还在等登录：完成登录后，再点一次登录即可把账号加进来",
       };
     }
     return result;
@@ -279,19 +296,47 @@ function makeHooks(input, options = {}) {
 
   // 登录窗口由 sidecar 自己打开（内嵌 WebView2），opened:true 告诉 Magpie 不要再开浏览器标签页。
   const startLogin = async (platform, signal) => {
-    const sc = await getSidecar();
-    const res = await sidecarFetch({
-      baseUrl: sc.baseUrl,
-      token: sc.token,
-      path: "/internal/login/start",
-      method: "POST",
-      body: { platform, name: PLATFORMS[platform].name },
-      fetchImpl: options.fetchImpl,
-      signal,
-    });
+    let sc;
+    try {
+      sc = await getSidecar();
+    } catch (err) {
+      log(`[webai2api] 登录失败（sidecar 未就绪）: ${err?.message || err}`);
+      return { type: "failed", error: SIDECAR_DOWN_TEXT };
+    }
+    let res;
+    try {
+      res = await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: "/internal/login/start",
+        method: "POST",
+        body: { platform, name: PLATFORMS[platform].name },
+        fetchImpl: options.fetchImpl,
+        signal,
+      });
+    } catch (err) {
+      // 登录窗口还没开出来就连不上：重启一次 sidecar 再试，仍失败给可读提示。
+      if (!isSidecarDown(err)) throw err;
+      log(`[webai2api] sidecar 掉线，重启后重试登录：${err?.message || err}`);
+      try {
+        sc = await resetSidecar();
+        res = await sidecarFetch({
+          baseUrl: sc.baseUrl,
+          token: sc.token,
+          path: "/internal/login/start",
+          method: "POST",
+          body: { platform, name: PLATFORMS[platform].name },
+          fetchImpl: options.fetchImpl,
+          signal,
+        });
+      } catch (retryErr) {
+        log(`[webai2api] 登录启动失败: ${retryErr?.message || retryErr}`);
+        return { type: "failed", error: SIDECAR_DOWN_TEXT };
+      }
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      return { type: "failed", error: data.error || `sidecar ${res.status}` };
+      return { type: "failed", error: data.error || SIDECAR_DOWN_TEXT };
     }
     const session = String(data.session);
     return {
@@ -500,13 +545,20 @@ function makeHooks(input, options = {}) {
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data.ok) {
-            return { error: data.error || `sidecar ${res.status}`, windows: [] };
+            return { error: data.error || SIDECAR_DOWN_TEXT, windows: [] };
           }
           const usage = data.usage || {};
           if (!Array.isArray(usage.windows)) usage.windows = [];
           return usage;
         } catch (err) {
-          return { error: String(err?.message || err), windows: [] };
+          log(`[webai2api] usage 获取失败: ${err?.message || err}`);
+          // 额度取不到不算致命错误，也不该把 ECONNREFUSED 原文摆到面板上；
+          // 顺手把 sidecar 重新拉起来，下一轮刷新就正常了。
+          if (isSidecarDown(err)) resetSidecar().catch(() => {});
+          return {
+            error: isSidecarDown(err) ? SIDECAR_DOWN_TEXT : "额度暂时无法获取，稍后自动重试",
+            windows: [],
+          };
         }
       },
     },
@@ -534,18 +586,21 @@ function makeHooks(input, options = {}) {
           });
           if (!res.ok) return fallback();
           const data = await res.json();
-          const out = combinedModels();
+          // 只列 sidecar 真正能服务的模型（没有可用账号的平台 sidecar 不会返回；
+          // 模型条数以前是「静态全量预置」，导致面板上摆着一堆选了必报错的死模型）。
+          const out = {};
           for (const m of data?.data || []) {
             const id = String(m?.id || "").trim();
             if (!id) continue;
             // 只收五个内置平台的模型，别把自定义站点混进这个供应商。
             if (!platformForModel(id)) continue;
-            // 以 sidecar 元数据为准，但保留静态兜底字段：改 data/models.json 立即生效。
+            // 以 sidecar 元数据为准；静态定义只用来补显示名/档位。
+            const known = staticModelEntry(id) || {};
             const entry = {
               name: id,
-              limit: { context: 262144, output: 32768 },
+              limit: { context: 131072, output: 32768 },
               tool_call: true,
-              ...(out[id] || {}),
+              ...known,
               ...(m.limit ? { limit: m.limit } : {}),
               ...(m.capabilities?.reasoning ? { reasoning: true } : {}),
             };
@@ -559,6 +614,8 @@ function makeHooks(input, options = {}) {
             if (typeof m.free === "boolean") entry.free = m.free;
             if (typeof m.rate === "number") entry.rate = m.rate;
           }
+          // 空清单（全部平台停用）交给宿主保留原配置，别把模型全清掉。
+          if (!Object.keys(out).length) return fallback();
           return out;
         } catch {
           return fallback();

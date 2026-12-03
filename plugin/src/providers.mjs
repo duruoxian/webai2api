@@ -7,8 +7,9 @@ export const PLATFORMS = {
     platform: "deepseek",
     models: {
       "deepseek-v4.1-flash": {
-        name: "DeepSeek V4.1 Flash（默认思考+联网）",
-        limit: { context: 1000000, output: 384000 },
+        name: "DeepSeek V4.1 Flash",
+        // 网页版实测上下文约 128k；标 1M 会把超长历史一次性打过去直接 400。
+        limit: { context: 131072, output: 32768 },
         tool_call: true,
         reasoning: true,
       },
@@ -21,12 +22,12 @@ export const PLATFORMS = {
     models: {
       "GLM-5.3": {
         name: "GLM-5.3",
-        limit: { context: 1000000, output: 128000 },
+        limit: { context: 131072, output: 32768 },
         tool_call: true,
       },
       "GLM-5.3-Flash": {
         name: "GLM-5.3 Flash",
-        limit: { context: 1000000, output: 128000 },
+        limit: { context: 131072, output: 32768 },
         tool_call: true,
       },
     },
@@ -146,6 +147,15 @@ export function combinedModels() {
     Object.assign(out, PLATFORMS[platform].models);
   }
   return out;
+}
+
+// 单模型静态定义（显示名/档位兜底）；未知模型返回 null。
+export function staticModelEntry(id) {
+  for (const platform of PLATFORM_ORDER) {
+    const entry = PLATFORMS[platform].models[id];
+    if (entry) return entry;
+  }
+  return null;
 }
 
 export function combinedConfigEntry() {
