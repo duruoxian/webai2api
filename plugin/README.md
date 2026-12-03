@@ -72,8 +72,12 @@ sidecar id, for example `DeepSeek 网页版 · 3f65` or `智谱清言 · 1017`. 
 accounts of one website, can live under the same provider row; requests are routed to the account
 whose website matches the model.
 
-- Removing an account: Magpie refuses to sign out the account currently in use. Switch the agent
-  to another provider (or stop the session) first, then use the account's menu.
+- Removing an account: Magpie shows **Remove** under the `⋯` menu of accounts that are not in use.
+  The account currently in use (typically the only one) has no Remove — sign in to a second account
+  of the same website first, or run `magpie plugin logout webai2api` to clear every account at once.
+- Removed accounts are cleaned up: the plugin compares Magpie's sign-ins with the sidecar and
+  deletes the copies Magpie no longer has, on the next model/usage refresh (a 10-minute grace
+  window protects a sign-in that is still being saved).
 - Expired web sign-ins (DeepSeek answers `40003 Authorization Failed`) are disabled automatically
   and the request fails with "credential expired". Sign in again to replace the account.
 - Without `poolMode`, requests made while no account is signed in fail instead of silently using an

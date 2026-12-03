@@ -1,6 +1,6 @@
 {
   "name": "magpie-webai2api",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Magpie/OpenCode provider plugin: five web AI accounts under one provider, via a local webai2api sidecar",
   "type": "module",
   "main": "./plugin/index.mjs",
