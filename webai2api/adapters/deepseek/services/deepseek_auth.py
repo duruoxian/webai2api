@@ -12,6 +12,8 @@ from logging import Logger
 from ..config import AppConfig
 from ..logging_utils import debug_dump
 from .cookie_jar import CookieJar
+from ....ua_hints import add_chromium_hints
+from ....web_meta import DEEPSEEK_CLIENT_VERSION
 
 
 @dataclass(slots=True)
@@ -41,12 +43,11 @@ class DeepSeekAuthManager:
         self.cookie_jar = CookieJar(seed_cookie=config.cookie, logger=logger)
 
     def get_browser_headers(self) -> dict[str, str]:
-        return {
+        ua = getattr(self.config, "user_agent", "") or DEFAULT_USER_AGENT
+        headers = {
             "Accept": "*/*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-            "User-Agent": (
-                getattr(self.config, "user_agent", "") or DEFAULT_USER_AGENT
-            ),
+            "User-Agent": ua,
             "Accept-Encoding": "gzip, deflate, br, zstd",
             "Origin": "https://chat.deepseek.com",
             "Referer": "https://chat.deepseek.com/",
@@ -54,6 +55,11 @@ class DeepSeekAuthManager:
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-origin",
         }
+        # Chromium 系 UA（WebView2/Edge）必须带 UA Client Hints：真实浏览器
+        # 每次 fetch 都发 sec-ch-ua*，缺了它就是「UA 说 Chrome、协议像脚本」
+        # 的另一种矛盾（2026-12-03 登录后 token 被上游快速吊销的排查）。
+        add_chromium_hints(headers, ua)
+        return headers
 
     def get_auth_headers(self) -> dict[str, str]:
         headers = {
@@ -63,7 +69,7 @@ class DeepSeekAuthManager:
             "x-device-model": getattr(self.config, "device_model", "") or "",
             "x-client-bundle-id": "com.deepseek.chat",
             "x-client-platform": "web",
-            "x-client-version": "2.5.0",
+            "x-client-version": DEEPSEEK_CLIENT_VERSION,
             "x-client-locale": "zh_CN",
             "x-client-timezone-offset": "28800",
         }

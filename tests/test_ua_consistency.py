@@ -97,3 +97,47 @@ def test_login_js_reports_ua_and_platform() -> None:
 
     assert "navigator.userAgent" in DEEPSEEK_EXTRACT_JS
     assert "navigator.platform" in DEEPSEEK_EXTRACT_JS
+
+
+# ── UA Client Hints：Chromium 系 UA 必须带 sec-ch-ua* ──
+def test_chromium_hints_for_edge_ua() -> None:
+    from webai2api.ua_hints import chromium_ua_hints
+
+    hints, platform = chromium_ua_hints(EDGE_UA)
+    assert '"Microsoft Edge";v="131"' in hints
+    assert '"Chromium";v="131"' in hints
+    assert platform == '"Windows"'
+
+
+def test_chromium_hints_none_for_firefox() -> None:
+    from webai2api.ua_hints import chromium_ua_hints
+
+    assert chromium_ua_hints(DEFAULT_DEEPSEEK_UA) is None
+    assert chromium_ua_hints("") is None
+
+
+def test_auth_headers_carry_client_hints_for_profile_ua() -> None:
+    mgr = _auth_manager(_fake_config(user_agent=EDGE_UA))
+    h = mgr.get_browser_headers()
+    assert h["sec-ch-ua"].startswith('"Microsoft Edge"')
+    assert h["sec-ch-ua-platform"] == '"Windows"'
+    # Firefox UA 不伪造这些头
+    mgr2 = _auth_manager(SimpleNamespace(cookie=""))
+    assert "sec-ch-ua" not in mgr2.get_browser_headers()
+
+
+def test_health_headers_carry_client_hints_for_profile_ua() -> None:
+    profile = json.dumps({"ua": EDGE_UA, "platform": "Win32"})
+    h = deepseek_headers(_account(profile))
+    assert h["sec-ch-ua"].startswith('"Microsoft Edge"')
+    h2 = deepseek_headers(_account(None))
+    assert "sec-ch-ua" not in h2
+
+
+# ── TLS 指纹与 UA 同家族 ──
+def test_impersonate_follows_ua_family() -> None:
+    from webai2api.adapters.deepseek.services import browser_transport
+
+    assert browser_transport.impersonate_for(EDGE_UA) == "chrome"
+    assert browser_transport.impersonate_for(DEFAULT_DEEPSEEK_UA) == browser_transport.FIREFOX_IMPERSONATE
+    assert browser_transport.impersonate_for("") == browser_transport.DEFAULT_IMPERSONATE

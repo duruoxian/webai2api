@@ -29,10 +29,27 @@ import urllib.error
 
 logger = logging.getLogger("deepseek2api.browser_transport")
 
-# 目标浏览器指纹版本。**必须与 deepseek_auth.DEFAULT_USER_AGENT 同家族**，
-# 否则「Firefox UA + Chrome TLS」是比纯脚本更强的识别特征。
-# 当前 UA 伪装 Firefox，故拟 Firefox 指纹。
+# 目标浏览器指纹版本。**必须与请求的 User-Agent 同家族**，否则
+# 「Chrome UA + Firefox TLS」是比纯脚本更强的识别特征。
+# 登录窗口（WebView2）记录的是 Edge/Chrome UA，所以默认拟 Chrome 指纹；
+# 没记录 UA 的旧账号退回 Firefox（与 deepseek_auth.DEFAULT_USER_AGENT 一致）。
 DEFAULT_IMPERSONATE = "firefox133"
+CHROME_IMPERSONATE = "chrome"
+FIREFOX_IMPERSONATE = "firefox"
+
+
+def impersonate_for(user_agent: str) -> str:
+    """按真实 UA 选同家族的 TLS 指纹（2026-12-03 排查：登录后 token 被
+    上游快速吊销，根因之一是 Edge UA + Firefox TLS 的矛盾指纹）。"""
+    ua = str(user_agent or "")
+    if not ua:
+        return DEFAULT_IMPERSONATE
+    low = ua.lower()
+    if "firefox/" in low:
+        return FIREFOX_IMPERSONATE
+    if "edg/" in low or "chrome/" in low or "chromium/" in low:
+        return CHROME_IMPERSONATE
+    return DEFAULT_IMPERSONATE
 
 _CURL_AVAILABLE = False
 try:  # pragma: no cover - 环境相关
@@ -143,16 +160,17 @@ class BrowserSession:
     并发使用（内部连接池）。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, impersonate: str = "") -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, object] = {}
+        self._impersonate = str(impersonate or DEFAULT_IMPERSONATE)
 
     def _session_for(self, proxy: str):
-        key = proxy or ""
+        key = f"{proxy or ''}|{self._impersonate}"
         with self._lock:
             sess = self._sessions.get(key)
             if sess is None:
-                kwargs: dict = {"impersonate": DEFAULT_IMPERSONATE}
+                kwargs: dict = {"impersonate": self._impersonate}
                 if proxy:
                     kwargs["proxies"] = {"http": proxy, "https": proxy}
                 sess = _curl_requests.Session(**kwargs)

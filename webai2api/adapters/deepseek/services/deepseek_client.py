@@ -684,7 +684,12 @@ class DeepSeekWebClient:
             return None
         try:
             if getattr(self, "_browser", None) is None:
-                self._browser = browser_transport.BrowserSession()
+                # TLS 指纹必须与请求 UA 同家族：WebView2 登录记录的是
+                # Edge/Chrome UA，用 Firefox 指纹会被风控识别成矛盾组合。
+                ua = str(getattr(self.config, "user_agent", "") or "")
+                self._browser = browser_transport.BrowserSession(
+                    browser_transport.impersonate_for(ua)
+                )
             return self._browser.request(
                 url,
                 method=method,
@@ -2735,6 +2740,8 @@ class DeepSeekWebClient:
                 request, timeout=self.config.request_timeout
             )
             self.auth.absorb_response_cookies(response)
+            # WAF 挑战先于 SSE 解析：空 body 不能当「正常结束但输出全空」重试
+            self._raise_if_waf_challenged(response)
         except urllib.error.HTTPError as exc:
             error_payload = self._read_error_payload(exc)
             message = self._build_error_message(exc.code, error_payload)
@@ -2933,6 +2940,46 @@ class DeepSeekWebClient:
     # DeepSeek API calls
     # ═══════════════════════════════════════════════════════
 
+    @staticmethod
+    def _waf_challenge_reason(response) -> str:
+        """识别 AWS WAF / Cloudflare 挑战响应。
+
+        DeepSeek 网页现在挂着 WAF：挑战不一定用 4xx 表达——可能是 202/405
+        + ``x-amzn-waf-action: challenge|captcha``，或 ``cf-mitigated:
+        challenge``，body 为空。把它当「上游正常结束但输出全空」去重试，
+        只会让风控记更多异常（2026-12-03 登录后 token 被快速吊销的排查）。
+        """
+        headers = getattr(response, "headers", None)
+        try:
+            status = int(getattr(response, "status", 0) or 0)
+        except Exception:  # noqa: BLE001
+            status = 0
+        amzn = cf = ""
+        if headers is not None:
+            try:
+                amzn = str(headers.get("x-amzn-waf-action") or "")
+                cf = str(headers.get("cf-mitigated") or "")
+            except Exception:  # noqa: BLE001
+                amzn = cf = ""
+        if amzn in ("challenge", "captcha"):
+            return f"WAF {amzn}（status={status}）"
+        if cf == "challenge":
+            return f"Cloudflare challenge（status={status}）"
+        if status in (202, 405):
+            return f"上游返回 {status}（空挑战响应）"
+        return ""
+
+    def _raise_if_waf_challenged(self, response) -> None:
+        reason = self._waf_challenge_reason(response)
+        if reason:
+            raise UpstreamAPIError(
+                status_code=403,
+                message=(
+                    f"DeepSeek 风控验证拦截：{reason}。"
+                    "请先在该账号的网页版正常聊一句完成验证，再回 Magpie 重试"
+                ),
+            )
+
     def _get_pow_challenge(self) -> dict[str, object]:
         body = json.dumps(
             {
@@ -2954,6 +3001,7 @@ class DeepSeekWebClient:
             )
             with self._urlopen(request, timeout=15) as response:
                 self.auth.absorb_response_cookies(response)
+                self._raise_if_waf_challenged(response)
                 payload = self.auth._read_json_response(response)
         except urllib.error.HTTPError as exc:
             error_payload = self._read_error_payload(exc)
@@ -3035,6 +3083,7 @@ class DeepSeekWebClient:
             )
             with self._urlopen(request, timeout=15) as response:
                 self.auth.absorb_response_cookies(response)
+                self._raise_if_waf_challenged(response)
                 payload = self.auth._read_json_response(response)
         except urllib.error.HTTPError as exc:
             error_payload = self._read_error_payload(exc)

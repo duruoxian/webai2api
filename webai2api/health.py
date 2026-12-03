@@ -14,6 +14,8 @@ import urllib.request
 from logging import Logger
 
 from .store import Store
+from .ua_hints import add_chromium_hints
+from .web_meta import DEEPSEEK_CLIENT_VERSION
 
 
 DEFAULT_DEEPSEEK_UA = (
@@ -47,7 +49,7 @@ def deepseek_headers(account: dict) -> dict:
         "x-device-model": platform,
         "x-client-bundle-id": "com.deepseek.chat",
         "x-client-platform": "web",
-        "x-client-version": "2.5.0",
+        "x-client-version": DEEPSEEK_CLIENT_VERSION,
         "x-client-locale": "zh_CN",
         "x-client-timezone-offset": "28800",
         "User-Agent": ua,
@@ -55,6 +57,7 @@ def deepseek_headers(account: dict) -> dict:
         "Referer": base + "/",
         "Accept": "*/*",
     }
+    add_chromium_hints(headers, ua)
     if account.get("cookie"):
         headers["Cookie"] = account["cookie"]
     return headers

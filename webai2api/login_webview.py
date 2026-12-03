@@ -31,6 +31,57 @@ DEEPSEEK_URL = "https://chat.deepseek.com/"
 CHATGLM_URL = "https://chatglm.cn/main/alltoolsdetail?lang=zh"
 KIMI_URL = "https://www.kimi.com/"
 QWEN_URL = "https://chat.qwen.ai/"
+
+# 每个平台接受哪些域的 cookie：document.cookie 只有非 HttpOnly 的，
+# WAF（aws-waf-token 等）和会话 cookie 往往是 HttpOnly，必须从 WebView2
+# 的 CookieManager 补齐，否则请求缺 WAF token 会被挑战/空响应。
+COOKIE_HOSTS: dict[str, tuple[str, ...]] = {
+    "deepseek": ("deepseek.com",),
+    "chatglm": ("chatglm.cn",),
+    "kimi": ("kimi.com",),
+    "qwen": ("qwen.ai", "aliyun.com"),
+}
+
+
+def merged_cookie_header(window, provider: str, seed: str) -> str:
+    """把 document.cookie（seed）与 WebView2 CookieManager 里的 cookie 合并。
+
+    seed 优先：页面 JS 读到的值就是当前生效值；CookieManager 只补缺
+    （主要是 HttpOnly 的 WAF/session cookie）。取不到就原样返回 seed。
+    """
+    pairs: dict[str, str] = {}
+    for part in str(seed or "").split(";"):
+        piece = part.strip()
+        if "=" in piece:
+            name, _, value = piece.partition("=")
+            if name:
+                pairs[name] = value
+    try:
+        cookies = window.get_cookies() or []
+    except Exception:  # noqa: BLE001  取不到不影响登录主流程
+        return "; ".join(f"{k}={v}" for k, v in pairs.items())
+    hosts = COOKIE_HOSTS.get(provider, ())
+    for c in cookies:
+        try:
+            if isinstance(c, dict):
+                name = str(c.get("name") or "")
+                value = str(c.get("value") or "")
+                domain = str(c.get("domain") or "")
+            else:
+                name = str(getattr(c, "name", "") or "")
+                value = str(getattr(c, "value", "") or "")
+                domain = str(getattr(c, "domain", "") or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if not name or name in pairs:
+            continue
+        dom = domain.lstrip(".").lower()
+        if hosts and not any(dom == h or dom.endswith("." + h) for h in hosts):
+            continue
+        pairs[name] = value
+    return "; ".join(f"{k}={v}" for k, v in pairs.items())
+
+
 DEEPSEEK_EXTRACT_JS = r"""
 (function(){
   const raw = {
@@ -536,7 +587,11 @@ def run_webview_login(acc_id: str) -> None:
                 "auth_token": token,
                 "device_id": creds.get("device_id", ""),
                 "settings_token": creds.get("settings_token", ""),
-                "cookie": creds.get("cookie", ""),
+                # document.cookie + WebView2 CookieManager（补 HttpOnly 的
+                # WAF/session cookie，DeepSeek 空响应/40003 的修复项之一）
+                "cookie": merged_cookie_header(
+                    window, provider, creds.get("cookie", "")
+                ),
             }
             # 记录登录时真实浏览器画像（WebView2/Edge 的 UA 与 platform），
             # 供后续 API 请求复用，避免同一 token 出现两套 UA。
