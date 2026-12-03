@@ -78,7 +78,7 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
   assert.ok(calls >= 2);
 });
 
-test("登录失败时取消 sidecar 会话", async () => {
+test("sidecar 报登录失败时不杀窗口（留给用户完成后续认领）", async () => {
   const seen = [];
   const hooks = await WebAI2API(
     fakeInput(),
@@ -103,8 +103,8 @@ test("登录失败时取消 sidecar 会话", async () => {
   const m = await hooks.auth.methods[1].authorize({});
   const r = await m.callback();
   assert.equal(r.type, "failed");
-  assert.equal(r.error, "登录被拒绝");
-  assert.ok(seen.some((u) => u.includes("/internal/login/cancel/acc-9")));
+  assert.ok(seen.some((u) => u.includes("/internal/login/status/acc-9")));
+  assert.equal(seen.some((u) => u.includes("/internal/login/cancel/")), false);
 });
 
 test("CanTrustAI 用 api key 建 sidecar 账号并固定请求到它", async () => {

@@ -31,6 +31,27 @@ def _hidden_kwargs() -> dict:
     return {"creationflags": 0x08000000}
 
 
+def _helper_kwargs() -> dict:
+    """登录窗口进程的启动参数：脱离父进程的生命周期。
+
+    Magpie 重启/自动更新时会结束插件宿主，宿主再带走 sidecar；如果登录
+    助手还挂在同一个 Windows Job 里，用户正在登录的窗口会瞬间消失。
+    DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP 让它独立存活；
+    能 breakaway 出 Job 时（Job 允许）优先 breakaway。
+    """
+    if os.name != "nt":
+        return {}
+    return {
+        "creationflags": 0x08000000   # CREATE_NO_WINDOW
+        | 0x00000008                  # DETACHED_PROCESS
+        | 0x00000200,                 # CREATE_NEW_PROCESS_GROUP
+        "close_fds": True,
+    }
+
+
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
 import re
 
 _SAFE_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -86,6 +107,15 @@ class LoginManager:
     def state(self, acc_id: str) -> dict:
         st = read_state(acc_id)
         status = str(st.get("status") or "")
+        # 登录助手进程已经退出但状态还停在 opening/waiting：说明窗口被关掉
+        # 或崩了。立刻报错，不要让插件白等十分钟。
+        if status in ("opening", "waiting"):
+            with self._lock:
+                proc = self._procs.get(acc_id)
+            if proc is not None and proc.poll() is not None:
+                write_state(acc_id, "error", "登录窗口已关闭，请重试")
+                st = read_state(acc_id)
+                status = str(st.get("status") or "")
         if status == "success" and acc_id not in self._applied_success:
             self._applied_success.add(acc_id)
             threading.Thread(target=self._refresh_async, daemon=True).start()
@@ -230,13 +260,27 @@ class LoginManager:
         self._kill_leftover_browsers(acc_id)
 
         write_state(acc_id, "opening", "正在打开内置浏览器…")
+        cmd = self._helper_cmd(acc_id)
+        helper_kw = _helper_kwargs()
+        flags = helper_kw.get("creationflags", 0)
         try:
-            proc = subprocess.Popen(
-                self._helper_cmd(acc_id),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **_hidden_kwargs(),
-            )
+            # 先尝试脱离 Magpie 的 Windows Job（Job 不允许时会拒绝），
+            # 不行就退回普通的独立进程。
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags | CREATE_BREAKAWAY_FROM_JOB if flags else 0,
+                    close_fds=True,
+                )
+            except (OSError, ValueError):
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **helper_kw,
+                )
         except Exception as exc:  # noqa: BLE001
             write_state(acc_id, "error", f"启动内置浏览器失败: {exc}")
             return {"ok": False, "error": f"启动内置浏览器失败: {exc}"}

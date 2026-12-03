@@ -363,6 +363,26 @@ def run_webview_login(acc_id: str) -> None:
         write_state(acc_id, "error", "账号不存在")
         return
 
+    log_path = data_dir / "login_helper.log"
+
+    def _log(msg: str) -> None:
+        try:
+            line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _hook(exc_type, exc, tb):
+        import traceback
+        _log("uncaught: " + "".join(traceback.format_exception(exc_type, exc, tb)))
+
+    sys.excepthook = _hook
+    try:
+        threading.excepthook = lambda a: _hook(a.exc_type, a.exc_value, a.exc_traceback)
+    except Exception:
+        pass
+    _log(f"helper start acc={acc_id}")
     provider = acc.get("provider", "deepseek")
     if provider == "chatglm":
         start_url, extract_js, title = CHATGLM_URL, CHATGLM_EXTRACT_JS, "登录 智谱清言"
@@ -419,6 +439,16 @@ def run_webview_login(acc_id: str) -> None:
     )
 
     done = {"v": False}
+
+    def _on_closed() -> None:
+        _log(f"window closed (done={done['v']})")
+        if not done["v"]:
+            write_state(acc_id, "error", "登录窗口被关闭，请重新点登录")
+
+    try:
+        window.events.closed += _on_closed
+    except Exception:
+        pass
     # 同平台其它账号已用的凭证，抓到就说明是旧会话残留
     #（「全新账号清残留」分支已删：条件恒假——fresh 蕴含 auth_token 为空，
     # 而比较对象 token 恒非空；残留由一次性 profile 兜底，2026-11-02 复审）
@@ -429,7 +459,7 @@ def run_webview_login(acc_id: str) -> None:
     }
 
     def worker() -> None:
-        deadline = time.time() + 600
+        deadline = time.time() + 1800
         announced = False
         guest_noted = False
         badge_injected = 0.0
@@ -525,6 +555,7 @@ def run_webview_login(acc_id: str) -> None:
                 except Exception:
                     pass
             store.update_account(acc_id, **fields)
+            _log(f"credentials saved for {provider}")
             done["v"] = True
             write_state(acc_id, "success", "登录成功，凭证已保存")
             # 千问要把整个 profile 搬给常驻中继，必须先让 WebView2 把
@@ -548,6 +579,7 @@ def run_webview_login(acc_id: str) -> None:
                 pass
             return
         if not done["v"]:
+            _log("deadline reached")
             write_state(acc_id, "error", "等待登录超时，请重试")
             try:
                 window.destroy()
@@ -569,7 +601,9 @@ def run_webview_login(acc_id: str) -> None:
                 # private_mode=False：站点把 cookie/localStorage 正常写进这个
                 # 一次性目录（InPrivate 下部分站点会拒绝登录），目录本身每次
                 # 都是新建的，用完即删，所以同样保证绝对干净。
+                _log("webview.start begin")
                 webview.start(private_mode=False, storage_path=str(storage))
+                _log("webview.start returned")
             except Exception as exc:  # noqa: BLE001
                 write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
             # webview.start 返回后 WebView2 可能仍有残留子进程拖着窗口不放，

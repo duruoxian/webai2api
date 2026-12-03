@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ensureSidecar, resolveCmd } from "../src/sidecar.mjs";
+import { ensureSidecar, resolveCmd, SIDECAR_RELEASE } from "../src/sidecar.mjs";
 
 const dir = () => mkdtempSync(path.join(tmpdir(), "webai2api-side-"));
 
@@ -193,7 +193,7 @@ test("内置 bin 优先于下载", async () => {
 
 test("坏 zip 解压失败后会被删掉，下次重新下载", async () => {
   const d = dir();
-  const cacheDir = path.join(d, "webai2api", "sidecar", "plugin-v0.1.1");
+  const cacheDir = path.join(d, "webai2api", "sidecar", SIDECAR_RELEASE);
   mkdirSync(cacheDir, { recursive: true });
   const zipPath = path.join(cacheDir, "sidecar.zip");
   writeFileSync(zipPath, "not a zip");

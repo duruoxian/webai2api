@@ -118,21 +118,6 @@ function makeHooks(input, options = {}) {
   const fallbackChain = combinedFallbacks();
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
-  const cancelLogin = async (sc, session) => {
-    try {
-      // 不传原 signal：用户取消后仍要完成清理请求。
-      await sidecarFetch({
-        baseUrl: sc.baseUrl,
-        token: sc.token,
-        path: `/internal/login/cancel/${encodeURIComponent(session)}`,
-        method: "POST",
-        fetchImpl: options.fetchImpl,
-      });
-    } catch {
-      // 取消失败不影响返回给用户的结果
-    }
-  };
-
   const pollLogin = async (sc, session, platform, signal) => {
     const deadline = Date.now() + loginTimeoutMs;
     let result = null;
@@ -182,14 +167,13 @@ function makeHooks(input, options = {}) {
 
     if (!result) {
       log(`[webai2api] login ended: ${message || "登录超时"}`);
-      // 宿主关掉等待窗口时不要杀登录窗：用户仍可完成登录，
-      // 凭证会留在 sidecar 里，下次点登录直接认领（不重登）。
-      if (!aborted) await cancelLogin(sc, session);
+      // 任何时候都不杀登录窗：sidecar 的窗口能独立存活 30 分钟，
+      // 完成后用户再点一次登录就会直接认领（见 sidecar 的 pending 逻辑）。
       return {
         type: "failed",
         error: aborted
           ? "登录窗口仍开着：完成登录后，再点一次登录即可把账号加进来"
-          : message || "登录超时",
+          : "还在等登录：完成登录后，再点一次登录即可把账号加进来",
       };
     }
     return result;
