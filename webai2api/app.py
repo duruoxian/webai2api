@@ -204,6 +204,8 @@ def build_app(
 
     @app.get("/health")
     async def health():
+        from .internal_api import STARTED_AT
+
         acs = registry.available()
         # 按可服务口径统计：available() 含冷却/坏号，全池冷却时若只看总数
         # 会假报健康（2026-11-02 复审）
@@ -213,6 +215,8 @@ def build_app(
             "status": "ok" if ready else "degraded",
             "version": __version__,
             "accounts_available": ready,
+            # 插件靠它识别 sidecar 重启（登录会话会随进程丢失）
+            "started_at": STARTED_AT,
         }
 
     # 面板静态页（2026-10-28 用户拍板：lite 面板冻结退役，只有开发端 index.html）

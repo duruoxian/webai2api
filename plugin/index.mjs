@@ -229,6 +229,37 @@ function makeHooks(input, options = {}) {
     let message = "";
     let aborted = false;
     let downStreak = 0;
+    // sidecar 重启检测：重启后内存里的登录会话没了，状态文件会永远停在
+    // opening/waiting（没人再写它），轮询 status 只能干等到超时。发现
+    // started_at 变了就改走「认领已完成登录」（登录助手是独立进程，凭证
+    // 照样会入库），这样用户登录完不用再点一次重试。
+    let baselineStart = 0;
+    let claimMode = false;
+
+    const successResult = (accountId) => {
+      // 面板上直接显示可读名称：平台 + 账号 id 尾四位（同平台多号也能区分）。
+      const label = `${PLATFORMS[platform].name} · ${accountId.replace(/^acc-/, "").slice(-4)}`;
+      return {
+        type: "success",
+        access: accountId,
+        accountId: label,
+        expires: 0,
+        metadata: { platform, account: accountId, label },
+      };
+    };
+
+    const tryClaim = async () => {
+      const claimRes = await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: `/internal/login/pending/${encodeURIComponent(platform)}`,
+        fetchImpl: options.fetchImpl,
+        signal,
+      });
+      const claim = await claimRes.json().catch(() => ({}));
+      return claimRes.ok && claim?.ok ? String(claim.account_id || "") : "";
+    };
+
     while (!result && Date.now() < deadline) {
       if (signal?.aborted) {
         aborted = true;
@@ -236,6 +267,16 @@ function makeHooks(input, options = {}) {
         break;
       }
       try {
+        if (claimMode) {
+          const accountId = await tryClaim();
+          if (accountId) {
+            result = successResult(accountId);
+            break;
+          }
+          // 登录助手可能还在跑：下一轮再看
+          await sleep(pollIntervalMs);
+          continue;
+        }
         const res = await sidecarFetch({
           baseUrl: sc.baseUrl,
           token: sc.token,
@@ -245,18 +286,20 @@ function makeHooks(input, options = {}) {
         });
         downStreak = 0;
         const data = await res.json().catch(() => ({}));
+        const startedAt = Number(data?.started_at || 0);
+        if (startedAt) {
+          if (!baselineStart) baselineStart = startedAt;
+          else if (startedAt !== baselineStart) {
+            log("[webai2api] sidecar 重启过，改走登录结果认领");
+            claimMode = true;
+            await sleep(0);
+            continue;
+          }
+        }
         const status = data?.state?.status;
         if (status === "success") {
           const account = String(data?.account?.id || session);
-          // 面板上直接显示可读名称：平台 + 账号 id 尾四位（同平台多号也能区分）。
-          const label = `${PLATFORMS[platform].name} · ${account.replace(/^acc-/, "").slice(-4)}`;
-          result = {
-            type: "success",
-            access: session,
-            accountId: label,
-            expires: 0,
-            metadata: { platform, account, label },
-          };
+          result = successResult(account);
           break;
         }
         if (status === "error" || status === "failed") {

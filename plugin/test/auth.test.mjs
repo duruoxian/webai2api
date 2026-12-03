@@ -186,3 +186,80 @@ test("账号池模式下 CanTrustAI API Key 仍然会落到 sidecar", async () =
   });
   assert.equal(created, true);
 });
+
+test("sidecar 重启后改走认领：登录完成不需要再点一次重试", async () => {
+  const seen = [];
+  let statusCalls = 0;
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async (url) => {
+        const u = String(url);
+        seen.push(u);
+        if (u.endsWith("/internal/login/start")) {
+          return new Response(JSON.stringify({ ok: true, session: "acc-9" }), { status: 200 });
+        }
+        if (u.includes("/internal/login/status/")) {
+          statusCalls += 1;
+          // 第一次是原 sidecar（started_at=100），之后是新 sidecar（200）
+          const started_at = statusCalls === 1 ? 100 : 200;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              state: { status: "waiting", message: "" },
+              account: { id: "acc-9" },
+              started_at,
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes("/internal/login/pending/")) {
+          return new Response(JSON.stringify({ ok: true, account_id: "acc-77" }), {
+            status: 200,
+          });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    })
+  );
+  const m = await hooks.auth.methods[0].authorize({});
+  const r = await m.callback();
+  assert.equal(r.type, "success");
+  assert.equal(r.metadata.account, "acc-77", "认领的是登录助手真正入库的账号");
+  assert.ok(seen.some((u) => u.includes("/internal/login/pending/deepseek")));
+});
+
+test("重启后认领不到（助手还没跑完）时给出可读超时结论", async () => {
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      pollIntervalMs: 1,
+      loginTimeoutMs: 60,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/internal/login/start")) {
+          return new Response(JSON.stringify({ ok: true, session: "acc-9" }), { status: 200 });
+        }
+        if (u.includes("/internal/login/status/")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              state: { status: "waiting" },
+              account: { id: "acc-9" },
+              started_at: 200,
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes("/internal/login/pending/")) {
+          return new Response(JSON.stringify({ ok: true, account_id: "" }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    })
+  );
+  const m = await hooks.auth.methods[0].authorize({});
+  const r = await m.callback();
+  assert.equal(r.type, "failed");
+  assert.doesNotMatch(r.error, /ECONNREFUSED/);
+});

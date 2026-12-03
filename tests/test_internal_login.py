@@ -124,3 +124,35 @@ def test_refresh_reports_login_state(tmp_path, monkeypatch):
     )
     assert r.status_code == 200
     assert r.json()["state"]["status"] == "idle"
+
+
+def test_login_status_carries_started_at(tmp_path, monkeypatch):
+    """插件靠 started_at 识别 sidecar 重启（登录会话已随进程丢失）。"""
+    monkeypatch.setattr(LoginManager, "start", lambda self, acc_id: {"ok": True})
+    store, client = _client(tmp_path)
+    sv = client.post(
+        "/internal/login/start", json={"platform": "deepseek"}, headers=_auth()
+    ).json()["session"]
+    r = client.get(f"/internal/login/status/{sv}", headers=_auth())
+    assert r.status_code == 200
+    assert isinstance(r.json().get("started_at"), (int, float))
+
+
+def test_login_pending_claims_completed_login(tmp_path, monkeypatch):
+    """重启后插件改调 pending 认领：有已完成未认领的账号就返回它。"""
+    monkeypatch.setattr(LoginManager, "start", lambda self, acc_id: {"ok": True})
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "ds", {"auth_token": "t"})
+    login_mod.write_state(acc["id"], "success", "登录成功")
+    r = client.get("/internal/login/pending/deepseek", headers=_auth())
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "account_id": acc["id"]}
+    # 已认领过（marker 存在）就不能重复交回去
+    r2 = client.get("/internal/login/pending/deepseek", headers=_auth())
+    assert r2.json()["account_id"] == ""
+
+
+def test_login_pending_rejects_unknown_platform(tmp_path):
+    _store, client = _client(tmp_path)
+    r = client.get("/internal/login/pending/notaplatform", headers=_auth())
+    assert r.status_code == 400

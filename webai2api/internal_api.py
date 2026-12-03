@@ -17,6 +17,11 @@ from starlette.concurrency import run_in_threadpool
 from .login import valid_account_id
 from .providers import PUBLIC_PROVIDERS
 
+# sidecar 启动时刻：插件轮询登录状态时据此识别「服务重启过」——重启后
+# 内存里的登录会话（_procs）已丢失，状态文件会永远停在 opening/waiting，
+# 插件必须尽快改走「认领已完成登录」的兜底路径，而不是干等超时。
+STARTED_AT = time.time()
+
 
 def create_internal_router(
     store, registry, login_mgr, logger: Logger, token: str
@@ -198,7 +203,27 @@ def create_internal_router(
             "ok": True,
             "state": login_mgr.state(session),
             "account": {"id": acc["id"], "name": acc.get("name", "")},
+            # 服务重启检测：值变化说明会话状态文件已不可信（见 STARTED_AT）
+            "started_at": STARTED_AT,
         }
+
+    @router.get("/login/pending/{platform}")
+    async def login_pending(platform: str, request: Request):
+        """认领「已完成登录、但 Magpie 没等到结果」的账号。
+
+        sidecar 重启会把进行中的登录会话弄丢（内存 _procs 清空、状态文件
+        停在 opening/waiting），但登录助手是独立进程、凭证照样会入库。
+        插件发现服务重启后改调这个接口，直接把已完成的登录结果交回去。
+        """
+        if not _authorized(request):
+            return _deny()
+        platform = str(platform or "").strip().lower()
+        if platform not in PUBLIC_PROVIDERS:
+            return JSONResponse(
+                status_code=400, content={"ok": False, "error": "该平台暂未开放"}
+            )
+        acc_id = await run_in_threadpool(login_mgr.pending, platform)
+        return {"ok": True, "account_id": acc_id}
 
     @router.post("/login/cancel/{session}")
     async def login_cancel(session: str, request: Request):
