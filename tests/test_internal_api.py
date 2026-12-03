@@ -138,3 +138,11 @@ def test_pending_login_is_claimed_once(tmp_path, monkeypatch):
     assert mgr.pending("kimi") == acc["id"]
     assert mgr.pending("kimi") == ""  # 已认领，不再重复返回
     assert mgr.pending("qwen") == ""
+
+
+def test_login_helper_imports_sys_for_excepthook():
+    """回归：helper 用 sys.excepthook 记崩溃日志，漏 import sys 会一启动就崩。"""
+    from webai2api import login_webview
+
+    assert hasattr(login_webview, "sys")
+    assert callable(login_webview.sys.excepthook)
