@@ -58,6 +58,15 @@ def create_internal_router(
                 "name": a.get("name", ""),
                 "enabled": bool(a.get("enabled")),
                 "health": a.get("health", "") or "",
+                # note 记账号在 Magpie 侧对应的 auth key（对账用）；hint 只给
+                # API Key 类平台的末四位，二者都不泄露完整凭证。
+                "note": a.get("note", "") or "",
+                "created_at": float(a.get("created_at") or 0),
+                "hint": (
+                    str(a.get("auth_token") or "")[-4:]
+                    if a.get("provider") == "cantrust"
+                    else ""
+                ),
                 "today_requests": int(store.get_stat(a.get("id", ""), today, "requests") or 0),
             })
         return {"ok": True, "accounts": out}
@@ -79,8 +88,12 @@ def create_internal_router(
                 status_code=400, content={"ok": False, "error": "缺少 key"}
             )
         name = str(body.get("name") or f"{platform} 账号").strip() or f"{platform} 账号"
+        note = str(body.get("note") or "").strip()
         for a in await run_in_threadpool(store.list_accounts, platform):
             if str(a.get("auth_token") or "") == key:
+                # 同 key 幂等；补记 Magpie 的 auth key，旧账号下次对账也能认出来。
+                if note and not (a.get("note") or ""):
+                    await run_in_threadpool(store.update_account, a["id"], note=note)
                 return {
                     "ok": True,
                     "existing": True,
@@ -91,7 +104,7 @@ def create_internal_router(
                     },
                 }
         acc = await run_in_threadpool(
-            store.add_account, platform, name, {"auth_token": key}, ""
+            store.add_account, platform, name, {"auth_token": key}, note
         )
         try:
             await run_in_threadpool(registry.refresh, platform)
@@ -105,6 +118,21 @@ def create_internal_router(
                 "provider": platform,
             },
         }
+
+    @router.delete("/accounts/{account_id}")
+    async def delete_account(account_id: str, request: Request):
+        """Magpie 里已删掉的账号，插件对账时把 sidecar 的副本一并清掉。"""
+        if not _authorized(request):
+            return _deny()
+        acc = await run_in_threadpool(store.get_account, account_id)
+        if not acc:
+            return {"ok": True, "deleted": False}
+        await run_in_threadpool(store.delete_account, account_id)
+        try:
+            await run_in_threadpool(registry.refresh, acc.get("provider") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("刷新账号池失败（不影响账号删除）: %s", exc)
+        return {"ok": True, "deleted": True}
 
     @router.get("/usage")
     async def usage(request: Request, account: str = "", platform: str = ""):

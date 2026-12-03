@@ -162,3 +162,41 @@ def test_deepseek_40003_counts_as_auth_failure():
         status_code=403,
         message="DeepSeek 登录已失效（40003），请在 Magpie 里重新登录该账号",
     )) == "auth"
+
+
+def test_accounts_list_carries_note_and_hint_for_reconcile(tmp_path):
+    """对账要用的两个字段：note（Magpie auth key）与 API Key 末四位 hint。"""
+    store, client = _client(tmp_path)
+    store.add_account("cantrust", "CT", {"auth_token": "sk-abcd1234"}, "webai2api#k1")
+    store.add_account("deepseek", "DS", {"auth_token": "secret"}, "")
+    rows = client.get("/internal/accounts", headers=_auth()).json()["accounts"]
+    ct = next(a for a in rows if a["provider"] == "cantrust")
+    ds = next(a for a in rows if a["provider"] == "deepseek")
+    assert ct["note"] == "webai2api#k1"
+    assert ct["hint"] == "1234"
+    assert ct["created_at"] > 0
+    assert ds["hint"] == "", "非 API Key 平台不暴露任何 token 片段"
+
+
+def test_create_account_records_magpie_note(tmp_path):
+    store, client = _client(tmp_path)
+    body = {"platform": "cantrust", "name": "CT", "key": "sk-test", "note": "webai2api#abc"}
+    r = client.post("/internal/accounts", json=body, headers=_auth())
+    assert r.status_code == 200
+    acc = store.get_account(r.json()["account"]["id"])
+    assert acc["note"] == "webai2api#abc"
+    # 同 key 再来一次会补记旧的空 note（历史账号也能被对账认出来）
+    body2 = dict(body, note="webai2api#def")
+    r2 = client.post("/internal/accounts", json=body2, headers=_auth())
+    assert r2.json()["existing"] is True
+    assert store.get_account(acc["id"])["note"] == "webai2api#abc", "已有 note 不被覆盖"
+
+
+def test_delete_account_removes_it_and_is_idempotent(tmp_path):
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "DS", {"auth_token": "x"}, "")
+    r = client.delete(f"/internal/accounts/{acc['id']}", headers=_auth())
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    assert store.get_account(acc["id"]) is None
+    r2 = client.delete(f"/internal/accounts/{acc['id']}", headers=_auth())
+    assert r2.status_code == 200 and r2.json()["deleted"] is False

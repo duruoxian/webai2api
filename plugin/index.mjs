@@ -1,5 +1,5 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   PLATFORMS,
@@ -126,6 +126,94 @@ function makeHooks(input, options = {}) {
   const fallbackChain = combinedFallbacks();
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
+  // ── 与 Magpie 的账号对账 ──────────────────────────────────────────
+  // Magpie 删账号只删 plugin-auth.json（host 的 signOut 不通知插件），
+  // sidecar 里的副本会留下继续被选号。这里读 Magpie 的认证文件，把已经没有
+  // 对应 Magpie 账号的 sidecar 账号删掉；文件读不到就整轮跳过，绝不误删。
+  // 刚入库（10 分钟内）的账号跳过：登录成功到 Magpie 落盘之间有窗口期。
+  const RECONCILE_INTERVAL_MS = 60000;
+  const RECONCILE_FRESH_MS = 10 * 60 * 1000;
+  let lastReconcileAt = 0;
+  let reconcileInflight = null;
+
+  const magpieLiveAccounts = () => {
+    const dir = String(input?.directory || "");
+    if (!dir) return null;
+    const file = path.join(dir, "plugin-auth.json");
+    if (!existsSync(file)) return null;
+    let data;
+    try {
+      data = JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+    if (!isPlainObject(data)) return null;
+    const ids = new Set(); // oauth 账号在 sidecar 的 id（metadata.account）
+    const apiKeys = new Set(); // Magpie 侧的 auth key（note 对账）
+    const apiHints = new Set(); // API Key 末四位（老账号兜底）
+    for (const [key, entry] of Object.entries(data)) {
+      if (String(key).split("#")[0] !== COMBINED_ID) continue;
+      if (!isPlainObject(entry)) continue;
+      const account = String(entry?.metadata?.account || "").trim();
+      if (account) ids.add(account);
+      if (entry.type === "api" && typeof entry.key === "string") {
+        const k = entry.key.trim();
+        if (k) {
+          apiKeys.add(key);
+          if (k.length >= 4) apiHints.add(k.slice(-4));
+        }
+      }
+    }
+    return { ids, apiKeys, apiHints };
+  };
+
+  const reconcileAccounts = async (sc) => {
+    if (!sc) return;
+    if (reconcileInflight) return reconcileInflight;
+    const now = Date.now();
+    if (now - lastReconcileAt < RECONCILE_INTERVAL_MS) return;
+    lastReconcileAt = now;
+    reconcileInflight = (async () => {
+      const live = magpieLiveAccounts();
+      if (!live) return;
+      const res = await sidecarFetch({
+        baseUrl: sc.baseUrl,
+        token: sc.token,
+        path: "/internal/accounts",
+        fetchImpl: options.fetchImpl,
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      for (const a of data.accounts || []) {
+        const id = String(a.id || "");
+        if (!id || live.ids.has(id)) continue;
+        // 刚创建的账号留给正在进行的登录认领。
+        const born = Number(a.created_at || 0);
+        if (born && now - born * 1000 < RECONCILE_FRESH_MS) continue;
+        if (String(a.provider || "") === "cantrust") {
+          const note = String(a.note || "");
+          const hint = String(a.hint || "");
+          if (note && live.apiKeys.has(note)) continue;
+          if (!note && hint && live.apiHints.has(hint)) continue;
+          if (!note && !hint) continue; // 老账号无从判断，保留
+        }
+        const del = await sidecarFetch({
+          baseUrl: sc.baseUrl,
+          token: sc.token,
+          path: `/internal/accounts/${encodeURIComponent(id)}`,
+          method: "DELETE",
+          fetchImpl: options.fetchImpl,
+        });
+        if (del.ok) log(`[webai2api] 已清理 Magpie 侧不存在的账号 ${id}`);
+      }
+    })()
+      .catch((err) => log(`[webai2api] 账号对账失败: ${err?.message || err}`))
+      .finally(() => {
+        reconcileInflight = null;
+      });
+    return reconcileInflight;
+  };
+
   const pollLogin = async (sc, session, platform, signal) => {
     const deadline = Date.now() + loginTimeoutMs;
     let result = null;
@@ -228,12 +316,20 @@ function makeHooks(input, options = {}) {
     // API Key 账号（CanTrustAI）必须先落到 sidecar，否则账号池模式下列表里没有它。
     if (auth?.type === "api" && auth.key) {
       const sc = await getSidecar();
+      // note 记 Magpie 的 auth key：Magpie 删掉这个 Key 后，对账能认出这个副本。
+      let note = "";
+      try {
+        const k = String(input?.magpie?.account?.(COMBINED_ID) || "");
+        if (k.split("#")[0] === COMBINED_ID) note = k;
+      } catch {
+        // 拿不到 scope 也不影响建号
+      }
       const res = await sidecarFetch({
         baseUrl: sc.baseUrl,
         token: sc.token,
         path: "/internal/accounts",
         method: "POST",
-        body: { platform: "cantrust", name: PLATFORMS.cantrust.name, key: auth.key },
+        body: { platform: "cantrust", name: PLATFORMS.cantrust.name, key: auth.key, note },
         fetchImpl: options.fetchImpl,
       });
       const data = await res.json().catch(() => ({}));
@@ -388,6 +484,7 @@ function makeHooks(input, options = {}) {
       async usage(getAuth) {
         try {
           const sc = await getSidecar();
+          await reconcileAccounts(sc).catch(() => {});
           const auth = await getAuth();
           const binding = await ensureAccount(auth).catch(() => ({ account: "", platform: "" }));
           const q = binding.account
@@ -426,6 +523,7 @@ function makeHooks(input, options = {}) {
         };
         try {
           const sc = await getSidecar();
+          await reconcileAccounts(sc).catch(() => {});
           const binding = await ensureAccount(auth).catch(() => ({ account: "", platform: "" }));
           const res = await sidecarFetch({
             baseUrl: sc.baseUrl,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -273,4 +273,82 @@ test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
   const qwen = await run("qwen3.8-max");
   assert.equal(qwen.res.status, 200);
   assert.equal(qwen.calls[1].model, "qwen3.7-plus");
+});
+
+// ── 账号对账：Magpie 删掉的账号，sidecar 副本也要清掉 ──────────────────
+
+async function reconcileHarness({ authFile, accounts, onDelete }) {
+  const dir = mkdtempSync(path.join(tmpdir(), "webai2api-reconcile-"));
+  if (authFile) {
+    writeFileSync(path.join(dir, "plugin-auth.json"), JSON.stringify(authFile));
+  }
+  const deleted = [];
+  const hooks = await WebAI2API(
+    fakeInput({ directory: dir }),
+    fixed({
+      fetchImpl: async (url, init = {}) => {
+        const u = new URL(String(url));
+        if (u.pathname === "/internal/accounts" && (init.method || "GET") === "GET") {
+          return new Response(JSON.stringify({ ok: true, accounts }), { status: 200 });
+        }
+        if (u.pathname.startsWith("/internal/accounts/") && init.method === "DELETE") {
+          deleted.push(decodeURIComponent(u.pathname.split("/").pop()));
+          onDelete?.(deleted.at(-1));
+          return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, usage: { windows: [] } }), { status: 200 });
+      },
+    })
+  );
+  // usage 钩子够触发对账，且不依赖模型路由。
+  await hooks.auth.usage(async () => ({ type: "oauth", access: "a", metadata: { platform: "chatglm", account: "acc-keep" } }));
+  return deleted;
+}
+
+const old = (Date.now() - 3600_000) / 1000;
+
+test("对账：Magpie 里已删除的 oauth 账号在 sidecar 一并删除", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { webai2api: { type: "oauth", access: "acc-keep", metadata: { account: "acc-keep" } } },
+    accounts: [
+      { id: "acc-keep", provider: "chatglm", created_at: old },
+      { id: "acc-ghost", provider: "deepseek", created_at: old },
+    ],
+  });
+  assert.deepEqual(deleted, ["acc-ghost"]);
+});
+
+test("对账：刚创建的账号不会被误删（登录落盘窗口期）", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { webai2api: { type: "oauth", access: "acc-keep", metadata: { account: "acc-keep" } } },
+    accounts: [
+      { id: "acc-keep", provider: "chatglm", created_at: old },
+      { id: "acc-new", provider: "kimi", created_at: Date.now() / 1000 },
+    ],
+  });
+  assert.deepEqual(deleted, []);
+});
+
+test("对账：读不到 plugin-auth.json 时整轮跳过，绝不误删", async () => {
+  const deleted = await reconcileHarness({
+    authFile: null,
+    accounts: [{ id: "acc-a", provider: "deepseek", created_at: old }],
+  });
+  assert.deepEqual(deleted, []);
+});
+
+test("对账：CanTrustAI 按 note/末四位保留仍有效的 Key，删掉已删除的", async () => {
+  const deleted = await reconcileHarness({
+    authFile: {
+      "webai2api": { type: "oauth", access: "acc-keep", metadata: { account: "acc-keep" } },
+      "webai2api#k1": { type: "api", key: "sk-live-1234" },
+    },
+    accounts: [
+      { id: "acc-keep", provider: "chatglm", created_at: old },
+      { id: "acc-ct-live", provider: "cantrust", note: "webai2api#k1", hint: "1234", created_at: old },
+      { id: "acc-ct-old", provider: "cantrust", note: "webai2api#gone", hint: "9999", created_at: old },
+      { id: "acc-ct-anon", provider: "cantrust", note: "", hint: "", created_at: old },
+    ],
+  });
+  assert.deepEqual(deleted, ["acc-ct-old"]);
 });
