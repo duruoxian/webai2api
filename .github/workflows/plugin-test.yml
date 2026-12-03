@@ -37,4 +37,4 @@ jobs:
           pip install pytest httpx
       - name: Tests
         run: |
-          python -m pytest -q tests/test_tool_bridge.py tests/test_tool_layer_matrix.py tests/test_anthropic_api.py tests/test_anthropic_nightfix_1101.py tests/test_internal_api.py tests/test_headless_mode.py tests/test_ua_consistency.py tests/test_deepseek_waf.py tests/test_login_cookie_merge.py tests/test_rate_cooldown_decay.py tests/test_tool_prompt_trim.py
+          python -m pytest -q tests/test_tool_bridge.py tests/test_tool_layer_matrix.py tests/test_anthropic_api.py tests/test_anthropic_nightfix_1101.py tests/test_internal_api.py tests/test_headless_mode.py tests/test_ua_consistency.py tests/test_deepseek_waf.py tests/test_login_cookie_merge.py tests/test_rate_cooldown_decay.py tests/test_tool_prompt_trim.py tests/test_cantrust_message_cap.py

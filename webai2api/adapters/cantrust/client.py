@@ -24,6 +24,10 @@ from ...tools.pipeline import ToolPipeline, result_budget
 from ...tools.registry import get_profile
 from .config import CanTrustConfig
 
+# 上游单次请求最多 100 条消息（2026-12-03 实测 400 "Too many messages"）。
+# 长 agent 会话（几十轮工具调用）压平后仍会超限，必须在发上游前折叠。
+MAX_UPSTREAM_MESSAGES = 100
+
 
 class CanTrustError(Exception):
     def __init__(self, message: str, status_code: int = 502, kind: str = "upstream") -> None:
@@ -118,6 +122,32 @@ def _flatten_messages(messages: list, tools: list) -> list[dict]:
     return clean
 
 
+def _cap_messages(messages: list[dict], limit: int = MAX_UPSTREAM_MESSAGES) -> list[dict]:
+    """把消息折叠到上游条数上限内：system 全留 + 首轮任务锚点 + 最近轮次。
+
+    中间省略的旧轮次用一条合成 user 消息说明，避免模型以为对话从中间开始。
+    """
+    if len(messages) <= limit:
+        return messages
+    systems = [m for m in messages if m.get("role") == "system"]
+    rest = [m for m in messages if m.get("role") != "system"]
+    if not rest:
+        return systems[-limit:]
+    # 预留 1 条给「省略说明」；首轮留 1 条作为任务锚点
+    budget = max(1, limit - len(systems) - 1)
+    head = rest[:1] if budget > 1 else []
+    tail_n = max(0, budget - len(head))
+    tail = rest[len(rest) - tail_n:] if tail_n else []
+    omitted = len(rest) - len(head) - len(tail)
+    if omitted <= 0:
+        return systems + head + tail
+    note = {
+        "role": "user",
+        "content": f"（较早的 {omitted} 条消息已省略，下面是最近的上下文）",
+    }
+    return systems + head + [note] + tail
+
+
 def _usage(payload: dict, text: str) -> dict:
     # CanTrustAI 上游 usage 不可靠时用估算；仅在响应无 usage 时兜底
     pt = max(1, len(json.dumps(payload.get("messages") or [], ensure_ascii=False)) // 3)
@@ -202,6 +232,8 @@ class CanTrustClient:
                     messages.insert(0, {"role": "system", "content": section})
         if force_tools and extra_user:
             messages.append({"role": "user", "content": extra_user})
+        # 上游硬限制 100 条消息：nudge 追加后再折叠，确保最终不超限
+        messages = _cap_messages(messages)
         body = {
             "model": model,
             "messages": messages,
