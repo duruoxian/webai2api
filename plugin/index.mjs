@@ -147,13 +147,15 @@ function makeHooks(input, options = {}) {
         const data = await res.json().catch(() => ({}));
         const status = data?.state?.status;
         if (status === "success") {
+          const account = String(data?.account?.id || session);
+          // 面板上直接显示可读名称：平台 + 账号 id 尾四位（同平台多号也能区分）。
+          const label = `${PLATFORMS[platform].name} · ${account.replace(/^acc-/, "").slice(-4)}`;
           result = {
             type: "success",
-            // access / accountId 都是 sidecar 账号 id；平台记在 metadata 里，供后续路由与用量。
             access: session,
-            accountId: data?.account?.id || session,
+            accountId: label,
             expires: 0,
-            metadata: { platform, account: data?.account?.id || session },
+            metadata: { platform, account, label },
           };
           break;
         }

@@ -71,9 +71,9 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
   assert.deepEqual(r, {
     type: "success",
     access: "acc-9",
-    accountId: "acc-9",
+    accountId: "DeepSeek 网页版 · 9",
     expires: 0,
-    metadata: { platform: "deepseek", account: "acc-9" },
+    metadata: { platform: "deepseek", account: "acc-9", label: "DeepSeek 网页版 · 9" },
   });
   assert.ok(calls >= 2);
 });
