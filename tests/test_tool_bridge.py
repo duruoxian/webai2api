@@ -422,3 +422,53 @@ def test_strip_marker_without_json_keeps_prose():
     same_line = "前文<<<TOOL_CALL>>>后文"
     out2 = strip_tool_markup(same_line, marker="<<<TOOL_CALL>>>")
     assert out2 == "前文后文"
+
+
+TOOLS_BASH = [
+    {
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "description": "Run a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "description": {"type": "string"},
+                },
+                "required": ["command", "description"],
+            },
+        },
+    }
+]
+
+
+def test_parse_accepts_parameters_key():
+    """GLM 常把 arguments 写成 parameters：必须照样提取，不能返回空参数。"""
+    text = '<tool_call>{"name": "Bash", "parameters": {"command": "ls", "description": "list"}}</tool_call>'
+    calls = parse_tool_calls(text, TOOLS_BASH, tag="tool_call")
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args == {"command": "ls", "description": "list"}
+
+
+def test_parse_accepts_flat_arguments():
+    """参数平铺在顶层时按 schema 形参名收进来。"""
+    text = '<tool_call>{"name": "Bash", "command": "ls", "description": "list"}</tool_call>'
+    calls = parse_tool_calls(text, TOOLS_BASH, tag="tool_call")
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args == {"command": "ls", "description": "list"}
+
+
+def test_parse_ignores_tool_definition_echo():
+    """回显工具定义（parameters 里是 type/properties）不能被当成调用。"""
+    text = ('<tool_call>{"name": "Bash", "description": "Run a shell command", '
+            '"parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}</tool_call>')
+    assert parse_tool_calls(text, TOOLS_BASH, tag="tool_call") == []
+
+
+def test_parse_accepts_arguments_as_json_string():
+    """arguments 是 JSON 字符串（而不是对象）也要能用。"""
+    text = '<tool_call>{"name": "Bash", "arguments": "{\\"command\\": \\"ls\\", \\"description\\": \\"list\\"}"}</tool_call>'
+    calls = parse_tool_calls(text, TOOLS_BASH, tag="tool_call")
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args == {"command": "ls", "description": "list"}

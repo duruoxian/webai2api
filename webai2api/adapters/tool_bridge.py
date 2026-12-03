@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -754,7 +755,7 @@ def _marker_blobs(text: str, marker: str) -> list:
     return out
 
 
-def _bare_blobs(text: str, allowed: set) -> list:
+def _bare_blobs(text: str, allowed: set, tools: list | None = None) -> list:
     """裸 JSON 兜底：扫描全文的花括号块，只留长得像调用的。
 
     判据（两条都要，避免误伤）：
@@ -762,6 +763,12 @@ def _bare_blobs(text: str, allowed: set) -> list:
     - 必须带 arguments / args 键——模型回显工具定义时内层也有
       {"name": ...}，但没有 arguments，不算调用。
     """
+    by_name = {}
+    for t in tools or []:
+        if isinstance(t, dict):
+            fn = t.get("function") or t
+            if fn.get("name"):
+                by_name[fn["name"]] = t
     out: list = []
     i = 0
     n = len(text)
@@ -775,16 +782,72 @@ def _bare_blobs(text: str, allowed: set) -> list:
         obj = _loads_loose(blob)
         if isinstance(obj, dict):
             name = obj.get("name") or obj.get("tool") or ""
-            if (
-                name
-                and resolve_tool_name(name, allowed)
-                and ("arguments" in obj or "args" in obj)
-            ):
+            resolved = resolve_tool_name(name, allowed) if name else ""
+            tool = by_name.get(resolved) if resolved else None
+            if (resolved and not _looks_like_definition(obj, tool)
+                    and _extract_args(obj, tool)):
                 out.append(blob)
                 i += len(blob)
                 continue
         i += 1
     return out
+
+
+logger = logging.getLogger("webai2api.tools")
+
+
+_ARG_KEYS = ("arguments", "args", "parameters", "params", "input", "tool_input")
+
+
+def _schema_props(tool: dict | None) -> dict:
+    if not isinstance(tool, dict):
+        return {}
+    params = (tool.get("function") or tool).get("parameters") or {}
+    props = params.get("properties") if isinstance(params, dict) else None
+    return props if isinstance(props, dict) else {}
+
+
+def _looks_like_definition(obj: dict, tool: dict | None) -> bool:
+    """工具定义回显：parameters/input_schema 里装的是 type/properties。
+
+    这种对象既不是调用，也不能让「平铺参数」兜底把 description 当成实参。
+    """
+    props = _schema_props(tool)
+    if not props:
+        return False
+    if "input_schema" in obj:
+        return True
+    params = obj.get("parameters")
+    return isinstance(params, dict) and not any(k in props for k in params)
+
+
+def _extract_args(obj: dict, tool: dict | None) -> dict:
+    """从调用对象里取参数，容忍模型常见的几种写法。
+
+    - arguments / args：标准写法，直接信任；
+    - parameters / params / input：常见变体，但「工具定义回显」里
+      parameters 装的是 type/properties，必须和 schema 形参名对得上才算；
+    - 参数平铺在顶层：{"name":"Bash","command":"ls"}，只收 schema 里有的键。
+    """
+    props = _schema_props(tool)
+    for key in _ARG_KEYS:
+        if key not in obj:
+            continue
+        val = obj[key]
+        if isinstance(val, str):
+            loaded = _loads_loose(val)
+            val = loaded if isinstance(loaded, dict) else {}
+        if not isinstance(val, dict):
+            continue
+        if key in ("parameters", "params", "input", "tool_input") and props:
+            if not any(k in props for k in val):
+                continue  # 工具定义回显，不是调用参数
+        return val
+    if props:
+        flat = {k: v for k, v in obj.items() if k in props}
+        if flat:
+            return flat
+    return {}
 
 
 def _fix_arg_names(args: dict, tool: dict | None) -> dict:
@@ -831,11 +894,14 @@ def _build_calls(
         name = resolve_tool_name(name, allowed)
         if not name:
             continue
-        args = obj.get("arguments", obj.get("args", {}))
-        if not isinstance(args, str):
-            args = json.dumps(
-                _fix_arg_names(args or {}, by_name.get(name)), ensure_ascii=False
-            )
+        tool = by_name.get(name)
+        if _looks_like_definition(obj, tool):
+            continue
+        args = _fix_arg_names(_extract_args(obj, tool), tool)
+        if not args:
+            # 空参数是客户端「必需参数缺失」的直接来源，留原始片段便于定位。
+            logger.warning("工具调用参数为空: %s | raw=%s", name, str(raw)[:400])
+        args = json.dumps(args, ensure_ascii=False)
         calls.append(
             {
                 "id": f"call_{uuid.uuid4().hex[:16]}",
@@ -891,7 +957,7 @@ def parse_tool_calls(
         # 裸 JSON 一律不提取——思考里的「草稿调用」（模型自言自语的
         # 合法 JSON）绝不能变成真实执行（2026-10-30 审计 KIMI-3/QWEN-3）
         return []
-    return _build_calls(_bare_blobs(text, allowed), allowed, limit, tools)
+    return _build_calls(_bare_blobs(text, allowed, tools), allowed, limit, tools)
 
 
 def strip_tool_markup(
