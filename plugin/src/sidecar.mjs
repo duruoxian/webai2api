@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -80,13 +80,24 @@ async function downloadSidecar({ dataDir, fetchImpl, log }) {
   mkdirSync(cacheDir, { recursive: true });
   const zipPath = path.join(cacheDir, "sidecar.zip");
   if (!existsSync(zipPath)) {
+    // 先写 .part 再改名：宿主中途退出时不会留下被当成完整的坏 zip。
+    const partPath = `${zipPath}.part`;
+    rmSync(partPath, { force: true });
     log(`[webai2api] sidecar 未内置，下载 ${url}`);
-    await downloadTo(url, zipPath, fetchImpl);
+    await downloadTo(url, partPath, fetchImpl);
+    const head = readFileSync(partPath).subarray(0, 2).toString("latin1");
+    if (head !== "PK") {
+      rmSync(partPath, { force: true });
+      throw new Error("sidecar 下载内容不是 zip，请检查网络或代理后重试");
+    }
+    renameSync(partPath, zipPath);
   }
 
   try {
     await run(tarBin(), ["-xf", zipPath, "-C", cacheDir]);
   } catch (err) {
+    // 坏包（下载被中断/代理改写了内容）删掉，下次启动重新下载。
+    rmSync(zipPath, { force: true });
     throw new Error(
       `sidecar 解压失败（需要系统 tar，Windows 10+ 自带）：${err?.message || err}`
     );

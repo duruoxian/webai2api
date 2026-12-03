@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ensureSidecar, resolveCmd } from "../src/sidecar.mjs";
@@ -189,4 +189,27 @@ test("内置 bin 优先于下载", async () => {
     if (oldBin !== undefined) process.env.WEBAI2API_BIN = oldBin;
     if (oldPy !== undefined) process.env.WEBAI2API_PYTHON = oldPy;
   }
+});
+
+test("坏 zip 解压失败后会被删掉，下次重新下载", async () => {
+  const d = dir();
+  const cacheDir = path.join(d, "webai2api", "sidecar", "plugin-v0.1.1");
+  mkdirSync(cacheDir, { recursive: true });
+  const zipPath = path.join(cacheDir, "sidecar.zip");
+  writeFileSync(zipPath, "not a zip");
+
+  await assert.rejects(
+    resolveCmd({
+      options: {},
+      port: 18409,
+      dataDir: path.join(d, "webai2api"),
+      fetchImpl: async () => {
+        throw new Error("不应联网");
+      },
+      log: () => {},
+      bundled: "C:/definitely/missing/webai2api.exe",
+    }),
+    /解压失败/
+  );
+  assert.equal(existsSync(zipPath), false);
 });
