@@ -456,6 +456,19 @@ def _tool_name(tool: dict) -> str:
     return str(fn.get("name", "")).strip()
 
 
+# 工具说明截断（与 tools/prompts.py 一致）：agent 客户端的 tools description
+# 常带整篇使用文档，全量进提示词每轮白烧两三万 token（2026-12-03 实测）。
+TOOL_DESC_LIMIT = 250
+PARAM_DESC_LIMIT = 100
+
+
+def _clip(text: object, limit: int) -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip() + "…"
+
+
 def _build_tool_prompt_impl(tools, tool_choice="auto"):
     if not tools:
         return ""
@@ -546,7 +559,7 @@ def _build_tool_prompt_impl(tools, tool_choice="auto"):
         name = str(fn.get("name", "")).strip()
         if not name:
             continue
-        desc = str(fn.get("description", "")).strip()
+        desc = _clip(fn.get("description", ""), TOOL_DESC_LIMIT)
         params = fn.get("parameters") or {}
         props = params.get("properties") if isinstance(params, dict) else None
         required = (
@@ -561,7 +574,7 @@ def _build_tool_prompt_impl(tools, tool_choice="auto"):
             for pname, pinfo in props.items():
                 pinfo = pinfo if isinstance(pinfo, dict) else {}
                 ptype = pinfo.get("type", "string")
-                pdesc = pinfo.get("description", "")
+                pdesc = _clip(pinfo.get("description", ""), PARAM_DESC_LIMIT)
                 req = " (required)" if pname in required else ""
                 lines.append(f"  - {pname} ({ptype}{req}): {pdesc}")
         lines.append("")

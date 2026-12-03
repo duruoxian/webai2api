@@ -57,6 +57,21 @@ _ONLY_RULES = {
 # 具名模板：key 由 profile.prompt_template 引用，适配器导入时注册。
 TEMPLATES: dict[str, Callable[[list, ToolProfile], str]] = {}
 
+# 工具说明截断阈值。agent 客户端（ZCode/OpenCode 等）的 tools description
+# 里带着整篇使用文档（几百行 markdown：When to use / Examples / Git 规则…），
+# 全量转给网页模型每轮白烧两三万 token——2026-12-03 用户实测一条「你好」
+# 的提示词达 36k token。保留用途首段 + 参数清单足够模型选择与调用；深层
+# 文档模型本来也用不上。
+TOOL_DESC_LIMIT = 250
+PARAM_DESC_LIMIT = 100
+
+
+def _clip(text: object, limit: int) -> str:
+    s = str(text or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[:limit].rstrip() + "…"
+
 
 def register_template(name: str, fn: Callable[[list, ToolProfile], str]) -> None:
     TEMPLATES[str(name)] = fn
@@ -78,18 +93,40 @@ def render_tool_lines(tools: list, style: str = "compact") -> str:
         req = set(params.get("required") or []) if isinstance(params, dict) else set()
 
         if style == "json":
-            # 千问：每行一个完整 schema，和 Qwen-Agent 官方 <tools> 段一致
-            rows.append(json.dumps(fn, ensure_ascii=False))
+            # 千问：每行一个完整 schema，和 Qwen-Agent 官方 <tools> 段一致；
+            # 描述同样要截断，否则整篇工具文档原样进提示词。
+            slim = dict(fn)
+            slim["description"] = _clip(fn.get("description"), TOOL_DESC_LIMIT)
+            params = fn.get("parameters")
+            if isinstance(params, dict):
+                props = params.get("properties")
+                if isinstance(props, dict):
+                    props = {
+                        k: (
+                            {
+                                **v,
+                                "description": _clip(
+                                    v.get("description"), PARAM_DESC_LIMIT
+                                ),
+                            }
+                            if isinstance(v, dict)
+                            else v
+                        )
+                        for k, v in props.items()
+                    }
+                    slim["parameters"] = {**params, "properties": props}
+            rows.append(json.dumps(slim, ensure_ascii=False))
             continue
 
         if style == "verbose":
-            rows.append(f"- {name}: {desc}")
+            rows.append(f"- {name}: {_clip(desc, TOOL_DESC_LIMIT)}")
             for k, v in props.items():
                 spec = v if isinstance(v, dict) else {}
                 typ = spec.get("type", "string")
                 mark = "（必填）" if k in req else ""
                 rows.append(
-                    f"    参数 {k} ({typ}){mark}: {spec.get('description', '')}"
+                    f"    参数 {k} ({typ}){mark}: "
+                    f"{_clip(spec.get('description'), PARAM_DESC_LIMIT)}"
                 )
             continue
 
@@ -97,7 +134,7 @@ def render_tool_lines(tools: list, style: str = "compact") -> str:
             f"{k}:{v.get('type', 'string')}"
             for k, v in props.items() if isinstance(v, dict)
         )
-        rows.append(f"- {name}({args}): {desc}")
+        rows.append(f"- {name}({args}): {_clip(desc, TOOL_DESC_LIMIT)}")
     return "\n".join(rows)
 
 
