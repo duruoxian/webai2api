@@ -280,12 +280,19 @@ class GenericClientPool:
         exclude = exclude or set()
         with self._lock:
             self._sync()
+            def enabled(c) -> bool:
+                # 库里 enabled=0（用户停用/连续鉴权失败自动停用）绝不参与选号
+                return int(c.account.get("enabled", 1) or 0) != 0
+
             items = [c for c in self._clients.values()
-                     if c.account["id"] not in exclude and c.healthy()
+                     if c.account["id"] not in exclude and c.healthy() and enabled(c)
+                     and (c.account.get("health") or "ok") != "expired"
                      and account_ready(c.account) and not c.daily_exhausted()]
             if not items:
                 cooling = [c for c in self._clients.values()
-                           if c.account["id"] not in exclude and account_ready(c.account)
+                           if c.account["id"] not in exclude and enabled(c)
+                           and (c.account.get("health") or "ok") != "expired"
+                           and account_ready(c.account)
                            and not c.daily_exhausted()]
                 cooling = [c for c in cooling if c.cooldown_left() <= 45]
                 items = cooling

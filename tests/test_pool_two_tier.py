@@ -106,3 +106,21 @@ def test_qwen_open_stream_closes_conn_on_request_error(tmp_path, monkeypatch):
     else:  # pragma: no cover
         raise AssertionError("应当把原始异常继续抛出")
     assert closed, "异常路径必须关闭连接"
+
+
+def test_pick_skips_expired_and_disabled_accounts(tmp_path):
+    """凭证过期(expired)或库里已停用(enabled=0)的账号不再当兜底。"""
+    store = Store(tmp_path / "data" / "webai2api.db")
+    dead = store.add_account("kimi", "过期号", {"auth_token": "tok"})
+    store.update_account(dead["id"], health="expired")
+    off = store.add_account("kimi", "停用号", {"auth_token": "tok"})
+    store.update_account(off["id"], enabled=0)
+
+    logger = logging.getLogger("test.pool.expired")
+    pool = GenericClientPool(
+        store, "kimi", logger,
+        build_config=lambda s, a: SimpleNamespace(daily_request_limit=0),
+        client_factory=lambda cfg, logger_: SimpleNamespace(),
+    )
+    pool.refresh()
+    assert pool.pick() is None

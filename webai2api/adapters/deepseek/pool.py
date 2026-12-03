@@ -233,11 +233,16 @@ class ClientPool:
         exclude = exclude or set()
         with self._lock:
             self._sync()
+            def enabled(c) -> bool:
+                return int(c.account.get("enabled", 1) or 0) != 0
+
             items = [
                 c
                 for c in self._clients.values()
                 if c.account["id"] not in exclude
                 and c.healthy()
+                and enabled(c)
+                and (c.account.get("health") or "ok") != "expired"
                 and account_ready(c.account)
                 and not c.daily_exhausted()
             ]
@@ -246,6 +251,8 @@ class ClientPool:
                     c
                     for c in self._clients.values()
                     if c.account["id"] not in exclude
+                    and enabled(c)
+                    and (c.account.get("health") or "ok") != "expired"
                     and account_ready(c.account)
                     and not c.daily_exhausted()
                 ]

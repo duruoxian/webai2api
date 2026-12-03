@@ -577,6 +577,23 @@ def create_gateway_router(
                 return _error(
                     429, f"账号都在冷却中，请约 {mins} 分钟后重试", "rate_limit_error"
                 )
+            # 有账号但全部过期/停用：直接说“重新登录”，别让用户以为是没加油。
+            try:
+                owned = store.list_accounts(prov_now)
+            except Exception:  # noqa: BLE001
+                owned = []
+            if owned and not any(
+                int(a.get("enabled", 1) or 0) != 0
+                and (a.get("auth_token") or a.get("cookie"))
+                and (a.get("health") or "ok") != "expired"
+                for a in owned
+            ):
+                disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
+                return _error(
+                    401,
+                    f"「{disp}」登录已失效或账号已停用，请在 Magpie 里重新登录该账号",
+                    "authentication_error",
+                )
             msg = (
                 "该 Key 绑定的账号暂无可用，请检查账号状态"
                 if allowed_accs
