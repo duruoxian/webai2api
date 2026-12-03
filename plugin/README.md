@@ -6,9 +6,10 @@
 
 > Community project. Not affiliated with Magpie or the upstream AI websites, and not reviewed by Magpie. Use at your own risk and for personal use only.
 
-This plugin turns the web versions of five AI services into Magpie providers. Sign in from the
-Magpie provider row; models, accounts and usage appear in Magpie's native UI. The sidecar that
-speaks to each website starts automatically and listens only on `127.0.0.1`.
+This plugin turns the web versions of five AI services into one Magpie provider, `webai2api`.
+Sign in to each website from the provider's **Sign in** menu; models, accounts and usage appear in
+Magpie's native UI. The sidecar that speaks to each website starts automatically and listens only
+on `127.0.0.1`.
 
 ## Install & sign in
 
@@ -23,24 +24,30 @@ under Magpie's plugin data directory; later starts reuse it. To use a local buil
 
 Then, in Magpie:
 
-1. Open a provider below and click **Sign in**. A local browser window opens for the website login;
-   when it finishes, Magpie creates the account and refreshes the model list.
-2. For CanTrustAI, paste an API key instead — the plugin creates the matching sidecar account.
-3. Call models as `<provider>/<model>`, e.g. `webai-deepseek/deepseek-v4.1-flash`.
+1. Open the `webai2api` provider and pick **Sign in → 登录 DeepSeek / 智谱清言 / Kimi / 通义千问**.
+   A local login window (embedded WebView2, not your daily browser) opens for that website; when
+   it finishes, Magpie creates the account and refreshes the model list.
+2. For CanTrustAI, pick **Sign in → CanTrustAI API Key** and paste a key — the plugin creates the
+   matching sidecar account.
+3. Call models as `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
 
 No separate reverse-proxy process, tray icon or admin panel is needed. The plugin starts the
 sidecar on demand and reuses one instance across all five providers.
 
 ## Providers and models
 
-| Provider ID | Website | Models |
-| --- | --- | --- |
-| `webai-deepseek` | DeepSeek | `deepseek-v4.1-flash` (thinking + web search on by default) |
-| `webai-glm` | 智谱清言 | `GLM-5.3`, `GLM-5.3-Flash` |
-| `webai-kimi` | Kimi | `kimi-k3`, `kimi-k2.8`, `kimi-k2.6` |
-| `webai-qwen` | 通义千问 | `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` |
-| `webai-cantrust` | CanTrustAI | `ct-deepseek-v4.1-flash` and five more |
+The plugin registers a single provider, `webai2api`, whose model list covers all five websites:
 
+| Website | Models |
+| --- | --- |
+| DeepSeek | `deepseek-v4.1-flash` (thinking + web search on by default) |
+| 智谱清言 | `GLM-5.3`, `GLM-5.3-Flash` |
+| Kimi | `kimi-k3`, `kimi-k2.8`, `kimi-k2.6` |
+| 通义千问 | `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` |
+| CanTrustAI | `ct-deepseek-v4.1-flash` and five more |
+
+The **Sign in** menu offers one entry per website (plus an API-key entry for CanTrustAI), so one
+provider row holds accounts from different websites; each account is routed to its own website.
 New upstream models come from the sidecar catalogue (`data/models.json`), so adding a model does
 not require a plugin change. `variants` / `tag` in that file become Magpie reasoning levels and
 model tags.
@@ -62,7 +69,7 @@ model tags.
 | --- | --- | --- | --- |
 | `poolMode` | provider options (`共享账号池`) | `false` | Rotate all signed-in accounts for this website instead of pinning one. |
 | `port` | plugin options | `18321` | Loopback port for the sidecar. |
-| `loginTimeoutMs` | plugin options | `180000` | How long to wait for a web login. |
+| `loginTimeoutMs` | plugin options | `600000` | How long to wait for a web login (matches the sidecar's 10-minute window). |
 
 ## How it works
 
@@ -106,7 +113,7 @@ sb=$(mktemp -d)
 m() { env HOME=$sb XDG_CONFIG_HOME=$sb/.config XDG_CACHE_HOME=$sb/.cache MAGPIE_ADDR=127.0.0.1:3499 magpie "$@"; }
 m plugin add ./plugin </dev/null
 m plugin
-m provider test webai-deepseek deepseek-v4.1-flash
+m provider test webai2api deepseek-v4.1-flash
 ```
 
 ## License

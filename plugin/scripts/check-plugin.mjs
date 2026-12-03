@@ -30,24 +30,17 @@ ok("package.json entry points", () => {
   assert.equal(pkg.magpie.name, "webai2api");
 });
 
-ok("module exports exactly five plugin functions + _internal", () => {
+ok("module exports exactly one plugin function + _internal", () => {
   const fnNames = Object.keys(mod).filter(
     (k) => typeof mod[k] === "function" && k !== "_internal"
   );
-  assert.equal(fnNames.length, 5, fnNames.join(","));
+  assert.deepEqual(fnNames, ["WebAI2API"]);
   assert.ok(mod._internal && typeof mod._internal === "object");
+  assert.equal(typeof mod._internal.makeHooks, "function");
 });
 
-ok("each plugin exposes config/auth/provider hooks", async () => {
-  for (const name of [
-    "WebAI2APIDeepSeek",
-    "WebAI2APIGLM",
-    "WebAI2APIKimi",
-    "WebAI2APIQwen",
-    "WebAI2APICantrust",
-  ]) {
-    assert.equal(typeof mod[name], "function", name);
-  }
+ok("plugin declares the single combined provider", async () => {
+  assert.equal(typeof mod.WebAI2API, "function");
 });
 
 if (failures) {

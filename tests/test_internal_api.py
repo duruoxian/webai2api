@@ -106,3 +106,21 @@ def test_login_page_is_public_html(tmp_path):
     r = client.get("/internal/login/acc-1")
     assert r.status_code == 200
     assert "登录窗口已打开" in r.text
+
+
+def test_active_login_reuses_one_window_per_platform(tmp_path, monkeypatch):
+    """重复点击登录时复用同平台已在进行的窗口，不再堆窗口。"""
+    from webai2api import login as login_mod
+
+    store = Store(tmp_path / "db.sqlite")
+    acc = store.add_account("deepseek", "x", {}, "")
+    mgr = login_mod.LoginManager(store, None, logging.getLogger("webai2api.test.login"))
+
+    class Alive:
+        def poll(self):
+            return None
+
+    mgr._procs[acc["id"]] = Alive()
+    monkeypatch.setattr(login_mod, "read_state", lambda _id: {"status": "waiting"})
+    assert mgr.active("deepseek") == acc["id"]
+    assert mgr.active("kimi") == ""

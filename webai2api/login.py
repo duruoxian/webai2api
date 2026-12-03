@@ -164,6 +164,23 @@ class LoginManager:
         except Exception:
             pass
 
+    def active(self, platform: str) -> str:
+        """同平台已有登录窗口时返回它的账号 id，避免每次点击都新开一个窗口。"""
+        with self._lock:
+            items = list(self._procs.items())
+        for acc_id, proc in items:
+            try:
+                if proc.poll() is not None:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            acc = self.store.get_account(acc_id)
+            if not acc or str(acc.get("provider") or "") != platform:
+                continue
+            if read_state(acc_id).get("status") in ("opening", "waiting"):
+                return acc_id
+        return ""
+
     def start(self, acc_id: str) -> dict:
         acc = self.store.get_account(acc_id)
         if not acc:

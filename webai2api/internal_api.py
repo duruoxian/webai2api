@@ -142,6 +142,10 @@ def create_internal_router(
                 status_code=400, content={"ok": False, "error": "该平台暂未开放"}
             )
         name = str(body.get("name") or "登录中").strip() or "登录中"
+        # 同平台已有登录窗口时复用，重复点击不会再堆出多个 WebView2 窗口。
+        existing = await run_in_threadpool(login_mgr.active, platform)
+        if existing:
+            return {"ok": True, "session": existing, "account_id": existing, "reused": True}
         acc = await run_in_threadpool(store.add_account, platform, name, {}, "")
         res = await run_in_threadpool(login_mgr.start, acc["id"])
         if not res.get("ok"):

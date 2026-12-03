@@ -134,6 +134,29 @@ export function providerConfigEntry(platform) {
   };
 }
 
+// 单一供应商：五个网页版平台合并成一个 Magpie provider。
+// 登录时按平台选一个方式，模型名本身已经能区分平台（glm*/kimi*/qwen*/ct-*）。
+export const COMBINED_ID = "webai2api";
+export const COMBINED_NAME = "webai2api";
+export const PLATFORM_ORDER = ["deepseek", "chatglm", "kimi", "qwen", "cantrust"];
+
+export function combinedModels() {
+  const out = {};
+  for (const platform of PLATFORM_ORDER) {
+    Object.assign(out, PLATFORMS[platform].models);
+  }
+  return out;
+}
+
+export function combinedConfigEntry() {
+  return {
+    name: COMBINED_NAME,
+    npm: "@ai-sdk/openai-compatible",
+    api: "http://127.0.0.1:18321/v1",
+    models: combinedModels(),
+  };
+}
+
 // /v1/models 返回全平台目录时，按前缀筛出本平台的模型。
 export const MODEL_PREFIXES = {
   deepseek: ["deepseek"],
@@ -155,3 +178,22 @@ export const MODEL_FALLBACKS = {
     "qwen3.8-omni-flash": ["qwen3.7-plus"],
   },
 };
+
+export function combinedFallbacks() {
+  const out = {};
+  for (const chain of Object.values(MODEL_FALLBACKS)) Object.assign(out, chain);
+  return out;
+}
+
+// 合并后的供应商接受全部平台的模型；按前缀判定模型属于哪个平台。
+export function platformForModel(model) {
+  const id = String(model || "")
+    .replace(/^[^/]+\//, "")
+    .replace(/^webai-[^/]+\//, "")
+    .toLowerCase();
+  if (!id) return "";
+  for (const platform of PLATFORM_ORDER) {
+    if ((MODEL_PREFIXES[platform] || []).some((p) => id.startsWith(p))) return platform;
+  }
+  return "";
+}
