@@ -713,10 +713,71 @@ def _escape_raw_controls(text: str) -> str:
     return "".join(out)
 
 
+_ARG_KEY_RE = re.compile(r'"([^"]+)"\s*:\s*')
+
+
+def _repair_inner_quotes(frag: str):
+    """修复字符串值里未转义的双引号（GLM 写 bash 命令时高发）。
+
+    模型常把 ``ls -la "D:/x"`` 原样塞进 JSON 字符串，内部的 ``"`` 没转义，
+    json.loads 直接失败、调用被丢。这里只处理
+    ``{"name":...,"arguments":{...}}`` 这一常见形状：按「下一个 key 起点」
+    切出每个字符串值，把内部未转义的 ``"`` 补成 ``\\"``，再交给 json.loads。
+    解析形状不认识时返回 None（调用方继续走其它修复）。
+    """
+    m = re.search(r'"arguments"\s*:\s*\{', frag)
+    if not m:
+        return None
+    start = m.end()
+    tail = frag.rstrip()
+    if not tail.endswith("}"):
+        return None
+    inner_end = tail.rfind("}", 0, len(tail) - 1)
+    if inner_end <= start:
+        return None
+    body = frag[start:inner_end]
+    nm = re.search(r'"name"\s*:\s*"((?:[^"\\]|\\.)*)"', frag)
+    if not nm:
+        return None
+    try:
+        name = json.loads(f'"{nm.group(1)}"')
+    except Exception:
+        return None
+    args: dict = {}
+    pos = 0
+    while pos < len(body):
+        km = _ARG_KEY_RE.search(body, pos)
+        if not km:
+            break
+        key = km.group(1)
+        vstart = km.end()
+        nxt = _ARG_KEY_RE.search(body, vstart)
+        vend = nxt.start() if nxt else len(body)
+        raw = body[vstart:vend].strip().rstrip(",").strip()
+        if raw.startswith('"'):
+            inner = raw[1:]
+            if inner.endswith('"'):
+                inner = inner[:-1]
+            inner = re.sub(r'(?<!\\)"', r'\\"', inner)
+            try:
+                args[key] = json.loads(f'"{inner}"')
+            except Exception:
+                return None
+        else:
+            try:
+                args[key] = json.loads(raw)
+            except Exception:
+                return None
+        pos = vend
+    if not args:
+        return None
+    return {"name": name, "arguments": args}
+
+
 def _loads_loose(raw: str):
     """宽松 JSON 解析：剥代码围栏、截取花括号、去尾逗号、修全角标点、
-    转义字符串里的裸控制字符。网页模型输出的 JSON 常带这些小毛病，
-    硬解析会白白丢调用。"""
+    转义字符串里的裸控制字符、补字符串内未转义的引号。网页模型输出的
+    JSON 常带这些小毛病，硬解析会白白丢调用。"""
     raw = (raw or "").strip().strip("`").strip()
     if raw.startswith("json"):
         raw = raw[4:].strip()
@@ -748,7 +809,8 @@ def _loads_loose(raw: str):
             return json.loads(candidate)
         except Exception:
             continue
-    return None
+    # 字符串里未转义的引号（GLM 的 bash 命令高发）——最后一道兜底
+    return _repair_inner_quotes(frag)
 
 
 def _scan_json_blob(text: str, start: int) -> str:

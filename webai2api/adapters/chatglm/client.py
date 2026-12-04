@@ -223,6 +223,8 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
    读图片/截图也用清单里的 Read 工具，不要用平台的图像工具。
 10. 如果上一轮调用了清单之外的工具（例如 edit_image），本轮直接用正确
     工具继续任务，不要重复道歉、不要在思考里反复追究这次失误。
+11. arguments 必须是合法 JSON：字符串里的双引号要转义成 \"；Bash 命令
+    尽量用单引号，不要直接写未转义的 "（否则整条调用会被丢弃）。
 """
 
 # 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器
@@ -1472,6 +1474,17 @@ class ChatGlmWebClient:
         return res
 
     # ── 对外接口 ───────────────────────────────────────
+    @staticmethod
+    def _has_tool_marker(text: str) -> bool:
+        """文本里是否还有工具调用标记（说明这不是一段可交付的正文）。"""
+        t = text or ""
+        return (
+            TOOL_MARKER in t
+            or "<|DSML|tool_calls>" in t
+            or "<|dsml|tool_calls>" in t.lower()
+            or "<tool_call>" in t
+        )
+
     def _forced_retry(
         self, payload: dict, tools: list, first_reply: str = "", hint: str = "",
         *, allow_text: bool = False,
@@ -1513,7 +1526,9 @@ class ChatGlmWebClient:
             if ev.get("__done__"):
                 conv_id = str(ev.get("conv_id") or "")
         calls = native or _parse_tool_calls(text, tools)
-        if not calls and not (allow_text and text.strip()):
+        if not calls and not (
+            allow_text and text.strip() and not self._has_tool_marker(text)
+        ):
             raise GlmError(
                 "工具调用强校验失败：重试一次后模型仍未按要求调用工具"
                 "（tool_choice=required）"
@@ -1645,6 +1660,13 @@ class ChatGlmWebClient:
                 fixed = self._stray_retry(payload, tools, text)
             if not fixed and not text.strip() and reasoning.strip():
                 fixed = self._empty_turn_retry(payload, tools)
+            if fixed:
+                text, reasoning, calls = fixed
+        # 残留工具标记 = 这条调用没解析成功。剥离后的碎片（实网出现过只剩
+        # 「税务专用」四个字）不能当最终回答，按空轮处理。
+        if tools and not calls and self._has_tool_marker(text):
+            text = ""
+            fixed = self._empty_turn_retry(payload, tools)
             if fixed:
                 text, reasoning, calls = fixed
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
@@ -1957,7 +1979,11 @@ class ChatGlmWebClient:
                         "或 JSON 残缺），已按普通文本剥离。片段: %r",
                         _strip_tool_block(tail)[:200] or tail[:200],
                     )
-                rel_tail = tool_bridge.scrub_marker_fragments(_strip_tool_block(tail))
+                if buf.opener_found:
+                    # 标记没解析成调用：剥离后的碎片不能当正文（实网「税务专用」）
+                    rel_tail = ""
+                else:
+                    rel_tail = tool_bridge.scrub_marker_fragments(_strip_tool_block(tail))
 
             if rel_tail:
                 out_r, out_c = rs.feed("", rel_tail)

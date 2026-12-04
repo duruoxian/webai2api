@@ -57,6 +57,41 @@ def test_multiline_command_with_trailing_comma() -> None:
     assert json.loads(calls[0]["function"]["arguments"])["command"] == "a\nb"
 
 
+def test_unescaped_quotes_in_command_parses() -> None:
+    """GLM 把 bash 里的 "..." 原样塞进 JSON（实网 12:55 失败原样）。"""
+    text = (
+        '<<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":'
+        '"ls -la "/d/study/软件项目管理_彭顺顺/" && echo "ok""}}'
+    )
+    calls = tool_bridge.parse_tool_calls(
+        text, TOOLS, marker="<<<TOOL_CALL>>>", limit=1
+    )
+    assert len(calls) == 1
+    cmd = json.loads(calls[0]["function"]["arguments"])["command"]
+    assert '"/d/study/软件项目管理_彭顺顺/"' in cmd
+    assert '"ok"' in cmd
+
+
+def test_unescaped_quotes_with_description_key_parses() -> None:
+    text = (
+        '<<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":'
+        '"ls -la "/d/x"","description":"list"}}'
+    )
+    calls = tool_bridge.parse_tool_calls(
+        text, TOOLS, marker="<<<TOOL_CALL>>>", limit=1
+    )
+    assert len(calls) == 1
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args["command"] == 'ls -la "/d/x"'
+    assert args["description"] == "list"
+
+
+def test_has_tool_marker_guard() -> None:
+    assert ChatGlmWebClient._has_tool_marker('<<<TOOL_CALL>>>{"name":"Bash"}')
+    assert ChatGlmWebClient._has_tool_marker("<|DSML|tool_calls>")
+    assert not ChatGlmWebClient._has_tool_marker("税务专用")
+
+
 # ── 2. 平台控制标记 ──────────────────────────────────────
 
 
@@ -98,6 +133,15 @@ def _sse_call(name: str = "Bash", args: dict | None = None) -> bytes:
                     "content": [{"type": "tool_calls", "tool_calls": {
                         "id": "call_1", "name": name,
                         "arguments": args or {"command": "ls"}}}]}]},
+        {"status": "finish", "parts": []},
+    ])
+
+
+def _sse_raw_text(text: str) -> bytes:
+    return _sse([
+        {"conversation_id": "conv-empty",
+         "parts": [{"logic_id": "t", "status": "finish",
+                    "content": [{"type": "text", "text": text}]}]},
         {"status": "finish", "parts": []},
     ])
 
@@ -187,3 +231,32 @@ def test_reasoning_still_promoted_without_tools(server) -> None:
     msg = out["choices"][0]["message"]
     assert msg["content"] == "答案是 42"
     assert not msg.get("reasoning_content")
+
+
+def test_unescaped_quote_call_recovers(server) -> None:
+    """实网 12:55：Bash 命令里的 " 没转义 → 现在能解析成真实调用。"""
+    raw = (
+        '<<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":'
+        '"ls -la "/d/study/软件项目管理_彭顺顺/" && echo "ok""}}'
+    )
+    _Handler.replies = [_sse_raw_text(raw)]
+    out = _client(server).chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "列目录"}],
+    })
+    choice = out["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    cmd = json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"])["command"]
+    assert '"/d/study/软件项目管理_彭顺顺/"' in cmd
+
+
+def test_broken_marker_fragment_not_delivered(server) -> None:
+    """彻底坏掉的调用不能把剥离碎片（「税务专用」）当回答。"""
+    broken = '<<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":"ls -la "/d/x"'
+    _Handler.replies = [_sse_raw_text(broken), _sse_raw_text(broken)]
+    out = _client(server).chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "列目录"}],
+    })
+    msg = out["choices"][0]["message"]
+    assert msg["content"] == EMPTY_TURN_NOTICE
