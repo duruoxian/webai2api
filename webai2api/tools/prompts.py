@@ -59,7 +59,7 @@ TEMPLATES: dict[str, Callable[[list, ToolProfile], str]] = {}
 
 # 提示词版本：会话指纹带上它，改提示词后旧上游会话立即作废、重新注入。
 # 不带上会被会话缓存吃掉——模型看到的还是旧规则（2026-12-04 GLM 实测）。
-PROMPT_VERSION = "2026-12-04.1"
+PROMPT_VERSION = "2026-12-04.2"
 
 # 工具说明截断阈值。agent 客户端（ZCode/OpenCode 等）的 tools description
 # 里带着整篇使用文档（几百行 markdown：When to use / Examples / Git 规则…），
