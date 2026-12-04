@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import json
 import random
+import re
 import threading
 import time
 import uuid
@@ -172,6 +173,34 @@ EMPTY_TURN_HINT = (
     "不要把思考当作回答。"
 )
 EMPTY_TURN_NOTICE = "（模型本轮没有产出工具调用，已停止；请再发「继续」重试）"
+
+# 「只说要做什么、没有真的调用工具」的计划性正文。实网里模型反复用
+# 「好的，马上继续。先…然后…」结束回合，用户只能一遍遍催「继续」。
+PREAMBLE_HINT = (
+    "你上一轮只说明了下一步要做什么，没有真正调用工具。"
+    "请直接输出工具调用（不要只宣布计划）；如果任务确实已经完成，"
+    "请给出明确的最终结论。"
+)
+_PREAMBLE_RE = re.compile(
+    r"(马上|这就|接下来|下面|现在|然后|先).{0,30}"
+    r"(继续|开始|生成|处理|执行|写|做|提取|读取|检查|看|运行|打开|确认)"
+    r"|(好的|好|收到|明白)[，,。\s]{0,3}(我)?(马上|这就|先|来|去)"
+    r"|^\s*(Let me|I'll|I will|Now I|Next,|First,)"
+    r"|(我(先|来|这就|马上)|让我).{0,20}(看|查|读|写|生成|执行|运行|提取|检查)",
+    re.I,
+)
+
+
+def _looks_like_preamble(text: str) -> bool:
+    """短正文且只是「我这就去做」的计划 → 视为空轮（没真的干活）。
+
+    不能宽到把正常短回答也吞掉：限定 ≤200 字、不含代码块、必须命中
+    明显的将来时/计划句式。命中后由调用方催一次真实工具调用。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 200 or "```" in t:
+        return False
+    return bool(_PREAMBLE_RE.search(t))
 
 # ── 断流自动续写 ────────────────────────────────────
 # 上游偶尔在长思考/长回答中途掐流且不发 status=finish 帧。检测到断流后，
@@ -1602,6 +1631,23 @@ class ChatGlmWebClient:
             return None
         return (t2, r2, c2) if (c2 or t2.strip()) else None
 
+    def _preamble_retry(
+        self, payload: dict, tools: list, text: str
+    ) -> tuple[str, str, list] | None:
+        """只宣布「我这就去做」、没有调用工具 → 催一次真实产出。"""
+        try:
+            t2, r2, c2 = self._forced_retry(
+                payload,
+                tools,
+                first_reply=_strip_tool_block(text),
+                hint=PREAMBLE_HINT,
+                allow_text=True,
+            )
+        except GlmError as exc:  # noqa: BLE001
+            self.logger.warning("计划性正文自愈失败: %s", exc)
+            return None
+        return (t2, r2, c2) if (c2 or t2.strip()) else None
+
     def chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -1667,6 +1713,11 @@ class ChatGlmWebClient:
         if tools and not calls and self._has_tool_marker(text):
             text = ""
             fixed = self._empty_turn_retry(payload, tools)
+            if fixed:
+                text, reasoning, calls = fixed
+        # 「好的，马上继续」这类计划性正文同样是死轮：催一次真实工具调用。
+        if tools and not calls and _looks_like_preamble(text):
+            fixed = self._preamble_retry(payload, tools, text)
             if fixed:
                 text, reasoning, calls = fixed
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
@@ -1931,6 +1982,19 @@ class ChatGlmWebClient:
                         fixed = self._empty_turn_retry(
                             payload, payload.get("tools") or []
                         )
+                    if fixed:
+                        rtxt, rreason, calls = fixed
+                        if rreason:
+                            yield chunk({"reasoning_content": rreason})
+                        if rtxt:
+                            sent_text += rtxt
+                            content_sent = True
+                            yield chunk({"content": _strip_tool_block(rtxt)})
+                # 「好的，马上继续」这类计划性正文：催一次真实工具调用
+                if not calls and _looks_like_preamble(sent_text):
+                    fixed = self._preamble_retry(
+                        payload, payload.get("tools") or [], sent_text
+                    )
                     if fixed:
                         rtxt, rreason, calls = fixed
                         if rreason:

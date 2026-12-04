@@ -21,6 +21,7 @@ from webai2api.adapters import tool_bridge
 from webai2api.adapters.chatglm.client import (
     EMPTY_TURN_NOTICE,
     ChatGlmWebClient,
+    _looks_like_preamble,
 )
 from webai2api.adapters.chatglm.config import GlmConfig
 from webai2api.tools.pipeline import clean_text
@@ -260,3 +261,45 @@ def test_broken_marker_fragment_not_delivered(server) -> None:
     })
     msg = out["choices"][0]["message"]
     assert msg["content"] == EMPTY_TURN_NOTICE
+
+
+# ── 4. 「只说要做什么」的计划性正文 ─────────────────────
+
+
+def test_looks_like_preamble_examples() -> None:
+    assert _looks_like_preamble(
+        "好的，马上继续。先把目录域、表题和页脚的写法取出来，然后直接生成文档。"
+    )
+    assert _looks_like_preamble(
+        "版式参数全部到手。再确认目录域、表题段落和页脚页码的写法，然后开始生成。"
+    )
+    assert _looks_like_preamble("Let me list the directory.")
+    assert not _looks_like_preamble("报告已生成，共 19 页，请查收。")
+    assert not _looks_like_preamble("```python\nprint('hi')\n```")
+    assert not _looks_like_preamble("嗯" + "很长的说明" * 60)
+
+
+def test_preamble_retries_and_recovers(server) -> None:
+    """「好的，马上继续」→ 自动催一次，拿到真实工具调用。"""
+    _Handler.replies = [
+        _sse_raw_text("好的，马上继续。先看目录，然后生成文档。"),
+        _sse_call(),
+    ]
+    out = _client(server).chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "做个文档"}],
+    })
+    choice = out["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"][0]["function"]["name"] == "Bash"
+    assert len(_Handler.captured) == 2
+
+
+def test_final_answer_not_retried(server) -> None:
+    _Handler.replies = [_sse_raw_text("报告已生成，共 19 页，请查收。")]
+    out = _client(server).chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "完成了吗"}],
+    })
+    assert out["choices"][0]["message"]["content"] == "报告已生成，共 19 页，请查收。"
+    assert len(_Handler.captured) == 1
