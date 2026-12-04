@@ -57,6 +57,10 @@ _ONLY_RULES = {
 # 具名模板：key 由 profile.prompt_template 引用，适配器导入时注册。
 TEMPLATES: dict[str, Callable[[list, ToolProfile], str]] = {}
 
+# 提示词版本：会话指纹带上它，改提示词后旧上游会话立即作废、重新注入。
+# 不带上会被会话缓存吃掉——模型看到的还是旧规则（2026-12-04 GLM 实测）。
+PROMPT_VERSION = "2026-12-04.1"
+
 # 工具说明截断阈值。agent 客户端（ZCode/OpenCode 等）的 tools description
 # 里带着整篇使用文档（几百行 markdown：When to use / Examples / Git 规则…），
 # 全量转给网页模型每轮白烧两三万 token——2026-12-03 用户实测一条「你好」
@@ -189,6 +193,9 @@ def local_facts() -> str:
             "- 绝对禁止这些说法：「隔离环境」「隔离的代码运行环境」「环境的"
             "文件区」「请你自己下载」「我无法访问 C 盘/D 盘」「把内容贴在回答里"
             "就算完成」。说了就是错的。\n"
+            "- 工具清单之外的任何工具名都不存在：平台/网页自带的能力（图片"
+            "编辑、代码沙盒、网页搜索、浏览器等）不属于你、无法执行，禁止调用，"
+            "也禁止在思考里起草它们的调用。工具名必须逐字复制清单里的写法。\n"
         )
     return _FACTS_CACHE
 

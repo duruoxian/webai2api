@@ -205,6 +205,13 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
 7. 思考内容里禁止出现任何工具调用：不要在思考里起草 {marker} 行或
    调用草稿，要调用就直接在正文输出（对齐 kimi/qwen/deepseek，
    2026-11-01 审计 G-3 补课）。
+8. 智谱清言平台自带的工具不属于你，一律不可用、禁止调用——包括
+   edit_image（图片编辑）、execute_sandbox_code（代码沙盒）、网页搜索、
+   浏览器等。上面清单之外的任何工具名都是无效调用。
+9. 工具名必须逐字复制清单里的写法；不确定就直接用清单里最接近的那个。
+   读图片/截图也用清单里的 Read 工具，不要用平台的图像工具。
+10. 如果上一轮调用了清单之外的工具（例如 edit_image），本轮直接用正确
+    工具继续任务，不要重复道歉、不要在思考里反复追究这次失误。
 """
 
 # 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器
@@ -238,7 +245,27 @@ def _inject_tools(messages: list, tools: list) -> list:
     return msgs
 
 
-def _collapse_cached_text(content: str, messages: list) -> str:
+def _turn_reminder(tools: list) -> str:
+    """每轮增量前的工具名锚定（约 200 字，远小于一次错轮）。
+
+    有状态上游只在首轮把工具清单注入 system，之后每轮只发增量。长会话
+    里模型会记歪工具名，甚至改用平台自带的工具——2026-12-04 实测同一
+    会话里反复「误触」 edit_image / execute_sandbox_code，思考里连续
+    自我纠正，白烧 token 还占掉工具调用额度。每轮用一行把名字锚回去，
+    并点名平台工具不可用。
+    """
+    names = sorted(tool_bridge.tool_names(tools or []))
+    if not names:
+        return ""
+    return (
+        "[系统] 本轮可用工具（名字必须逐字照抄）："
+        + "、".join(names)
+        + "。清单之外的任何工具名都无效——平台自带的 edit_image、"
+        "execute_sandbox_code、网页搜索等一律不可用、禁止调用。\n"
+    )
+
+
+def _collapse_cached_text(content: str, messages: list, tools: list | None = None) -> str:
     """上一轮就是工具调用轮时，给增量补一句「已执行」提示。
 
     模型在上游会话里看到自己刚发过工具调用，而会话里还没有结果（增量
@@ -250,6 +277,8 @@ def _collapse_cached_text(content: str, messages: list) -> str:
     「…请基于结果直接给出最终回答」，agent 后续本该继续调工具的轮次
     被这句带着直接文字作答——实测 GLM 因此「忘记」写文件，把文件内容
     当最终回答贴出来（2026-10-28 用户报障）。
+
+    ``tools``：传了就再前置一行工具名锚定（见 ``_turn_reminder``）。
     """
     if not content:
         return content
@@ -262,15 +291,15 @@ def _collapse_cached_text(content: str, messages: list) -> str:
         fn = (c or {}).get("function") or {}
         if fn.get("name"):
             names.append(fn["name"])
-    if not names:
-        return content
-    head = (
-        "[已执行] 上一轮发起的工具调用（"
-        + ", ".join(dict.fromkeys(names))
-        + "）均已执行完毕，下方 <tool_result> 就是执行结果。请基于结果继续："
-        "还需要其他信息或操作就再调用工具，全部完成后再给出最终回答。\n"
-    )
-    return head + content
+    head = ""
+    if names:
+        head = (
+            "[已执行] 上一轮发起的工具调用（"
+            + ", ".join(dict.fromkeys(names))
+            + "）均已执行完毕，下方 <tool_result> 就是执行结果。请基于结果继续："
+            "还需要其他信息或操作就再调用工具，全部完成后再给出最终回答。\n"
+        )
+    return _turn_reminder(tools) + head + content
 
 
 def _strip_tool_block(text: str) -> str:
@@ -403,6 +432,10 @@ class _GlmParts:
         # 否则断流跨轮重发的同一调用会被按新 id 再收一次（双重执行）
         self._call_ids: set[str] = set(seen_call_keys or ())
         self.tool_calls: list[dict] = []  # 服务端原生 tool_calls
+        # 被白名单挡掉的平台原生工具名（edit_image / execute_sandbox_code…）。
+        # 不能只丢：模型在会话历史里看到自己「调用过」却没有结果，下一轮
+        # 只会道歉重试。调用方据此在下一轮回一条纠正提示。
+        self.dropped_names: list[str] = []
         self.text = ""  # 全量正文
         self.reasoning = ""  # 全量思考
 
@@ -438,6 +471,9 @@ class _GlmParts:
             return
         name = tool_bridge.resolve_tool_name(name, self._allowed_tools)
         if not name:
+            raw = str(data.get("name") or "").strip()
+            if raw and raw not in self.dropped_names:
+                self.dropped_names.append(raw)
             return
         args = tool_bridge.arguments_json(data.get("arguments"))
         # 去重键用「名字+参数签名」而非自增序号：无 id 调用的旧键
@@ -538,6 +574,9 @@ class ChatGlmWebClient:
         # 同账号上游请求最小间隔
         self._last_call_at: float = 0.0
         self._last_call_lock = threading.Lock()
+        # conv_id → 被白名单挡掉的平台工具名（下一轮增量前回执给模型）
+        self._dropped_notes: dict[str, str] = {}
+        self._dropped_lock = threading.Lock()
         # 图片上传（chat_upload），消息含 image_url 时调用
         self.image_uploader = GlmImageUploader(self, logger)
 
@@ -583,7 +622,40 @@ class ChatGlmWebClient:
             payload.get("messages") or [],
             payload.get("model") or "",
             payload.get("_wapi_key_id") or "",
+            salt=self._tool_salt(payload.get("tools") or []),
         )
+
+    @staticmethod
+    def _tool_salt(tools: list) -> str:
+        """工具清单 + 提示词版本 → 会话盐。
+
+        有状态上游只在首轮注入工具清单：清单或提示词一变，旧会话里的
+        工具表就是过时的，模型会凭旧名字调用（实测把平台原生的
+        edit_image 当成本客户端工具）。纳入指纹后，变化即刻换新会话。
+        """
+        names = ",".join(sorted(tool_bridge.tool_names(tools or [])))
+        return f"glm|{tool_prompts.PROMPT_VERSION}|{names}"
+
+    def _remember_dropped(self, conv_id: str, names: list) -> None:
+        """记下被挡掉的平台工具名，下一轮增量前回执（只留最近一条会话）。"""
+        if not conv_id or not names:
+            return
+        note = (
+            "[系统纠正] 你上一轮尝试调用的工具（"
+            + "、".join(dict.fromkeys(names))
+            + "）不存在、未执行——平台自带的工具不属于你，一律不可用。"
+            "本轮直接改用清单里的正确工具，不要重复道歉。\n"
+        )
+        with self._dropped_lock:
+            self._dropped_notes[conv_id] = note
+            while len(self._dropped_notes) > 8:
+                self._dropped_notes.pop(next(iter(self._dropped_notes)))
+
+    def _take_dropped(self, conv_id: str) -> str:
+        if not conv_id:
+            return ""
+        with self._dropped_lock:
+            return self._dropped_notes.pop(conv_id, "")
 
     def risk_stats(self) -> dict:
         """风控指标（面板展示，进程累计；缓存规模/活跃度来自共享缓存）。"""
@@ -914,7 +986,11 @@ class ChatGlmWebClient:
             )
             if not content.strip():
                 content = _prepare_content(messages)
-            content = _collapse_cached_text(content, messages)
+            # 每轮锚定工具名；上一轮若有平台工具被挡，附一条纠正回执
+            content = _collapse_cached_text(content, messages, tools)
+            note = self._take_dropped(cached_conv)
+            if note:
+                content = note + content
         else:
             content = _prepare_content(messages)
         # 图片：首轮随全量压平附上全部图片；复用会话轮只看最后一条 user
@@ -959,6 +1035,7 @@ class ChatGlmWebClient:
         base_text = ""
         base_reasoning = ""
         all_calls: list[dict] = []
+        dropped_names: list[str] = []
         saw_finish = False
         # 续写接缝剪除（对齐 deepseek/kimi/qwen 的 SeamTrimmer）：模型
         # 「继续」常把断点前最后一段逐字重说一遍，增量开头「出现在已发
@@ -1020,6 +1097,9 @@ class ChatGlmWebClient:
                     conv_id = event["conversation_id"]
                 if isinstance(event.get("parts"), list):
                     acc.consume(event["parts"])
+                    for nm in acc.dropped_names:
+                        if nm not in dropped_names:
+                            dropped_names.append(nm)
                     _seam_feed()
                 if event.get("status") == "finish":
                     return True
@@ -1166,6 +1246,8 @@ class ChatGlmWebClient:
             )
         all_calls.extend(acc.tool_calls)
         if conv_id:
+            if dropped_names:
+                self._remember_dropped(conv_id, dropped_names)
             if self.config.session_cache_enabled:
                 # store key 与客户端多轮回传的查询 key 一致（含本轮 assistant 指纹）
                 calls = all_calls or _parse_tool_calls(text, tools)
@@ -1183,6 +1265,7 @@ class ChatGlmWebClient:
                     (payload.get("messages") or []) + [asst],
                     payload.get("model") or "",
                     payload.get("_wapi_key_id") or "",
+                    salt=self._tool_salt(payload.get("tools") or []),
                 )
                 self._store_conv(
                     store_key,
@@ -1367,6 +1450,34 @@ class ChatGlmWebClient:
             )
         return text, reasoning, calls
 
+    def _stray_retry(
+        self, payload: dict, tools: list, text: str
+    ) -> tuple[str, str, list] | None:
+        """正文里写了清单外的工具名 → 带纠正提示重试一次。
+
+        与 ``_forced_retry`` 的区别：失败不抛错（返回 None，调用方按原
+        回复继续）——自愈是尽力而为，不能把正常回答打成 502。
+        """
+        strays = tool_bridge.stray_call_names(
+            text, tools, tag="tool_call", marker=TOOL_MARKER, dsml=True
+        )
+        if not strays:
+            return None
+        self.logger.warning(
+            "GLM 调用了清单外工具 %s，带纠正提示重试一次", strays
+        )
+        try:
+            t2, r2, c2 = self._forced_retry(
+                payload,
+                tools,
+                first_reply=_strip_tool_block(text),
+                hint=tool_bridge.stray_nudge(strays, tools, marker=TOOL_MARKER),
+            )
+        except GlmError as exc:  # noqa: BLE001
+            self.logger.warning("清单外工具自愈失败，按原回复返回: %s", exc)
+            return None
+        return (t2, r2, c2) if c2 else None
+
     def chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -1410,6 +1521,13 @@ class ChatGlmWebClient:
         calls = native or (_parse_tool_calls(text, tools) if tools else [])
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
+        # 清单外工具名自愈：模型写了调用但名字不在声明清单（实测高发：
+        # 平台原生的 edit_image / execute_sandbox_code）。白名单会静默丢弃，
+        # 带纠正提示重试一次比直接回一段「误触」正文强。
+        if not calls and tools:
+            fixed = self._stray_retry(payload, tools, text)
+            if fixed:
+                text, reasoning, calls = fixed
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
         if calls and tools:
             hint = tool_bridge.incomplete_hint(
@@ -1645,6 +1763,18 @@ class ChatGlmWebClient:
 
             if has_tools:
                 calls = native or _parse_tool_calls(buf.text, payload.get("tools"))
+                # 清单外工具名自愈：还没向客户端吐过块时才重试（吐过就
+                # 不能撤回，交给下一轮的纠正回执）。GLM 实测高发。
+                if not calls and not emitted_any:
+                    fixed = self._stray_retry(
+                        payload, payload.get("tools") or [], buf.text
+                    )
+                    if fixed:
+                        rtxt, rreason, calls = fixed
+                        if rreason:
+                            yield chunk({"reasoning_content": rreason})
+                        if rtxt:
+                            yield chunk({"content": _strip_tool_block(rtxt)})
                 if calls:
                     # 扣留器在无 opener 时保守扣住末尾 max(opener) 字节；
                     # native tool_calls 场景正文里没有标记，这 18 字节是纯正文

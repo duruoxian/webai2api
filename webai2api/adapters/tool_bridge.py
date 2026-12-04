@@ -117,7 +117,9 @@ def assistant_fingerprint(msg: dict) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def conv_fingerprint(messages: list, model: str = "", key_id: str = "") -> str:
+def conv_fingerprint(
+    messages: list, model: str = "", key_id: str = "", salt: str = ""
+) -> str:
     """客户端会话指纹（会话缓存 key，三家共用）。
 
     组成：system 前 200 字 + 首条 user 前 500 字 + **首条 assistant 指纹**
@@ -126,6 +128,12 @@ def conv_fingerprint(messages: list, model: str = "", key_id: str = "") -> str:
     旧会话的上游上下文，模型生成出旧会话的内容），而模型对相同输入的
     回复几乎必然不同。首轮请求还没有 assistant（指纹不含它 → 必然查不到
     旧会话 → 新建）；多轮请求带首轮回复原文（客户端历史回传），以此锚定。
+
+    ``salt``：调用方追加的版本/清单签名（如工具名集合 + 提示词版本）。
+    有状态上游的工具清单只在首轮注入——清单变了而指纹不变，就会一直
+    复用旧会话，模型手里是过时的工具表（2026-12-04 GLM 实测：客户端
+    只发 12 个工具，模型却在调平台原生的 edit_image）。把清单纳入指纹，
+    工具集一换就换新会话、重新注入。
     """
     import hashlib
 
@@ -142,7 +150,7 @@ def conv_fingerprint(messages: list, model: str = "", key_id: str = "") -> str:
             asst = assistant_fingerprint(m)
     raw = (
         f"{system[:200]}\x00{first[:500]}\x00{asst[:200]}\x00"
-        f"{model or ''}\x00{key_id or ''}"
+        f"{model or ''}\x00{key_id or ''}\x00{salt or ''}"
     )
     return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
 
@@ -1002,6 +1010,91 @@ def parse_tool_calls(
         # 合法 JSON）绝不能变成真实执行（2026-10-30 审计 KIMI-3/QWEN-3）
         return []
     return _build_calls(_bare_blobs(text, allowed, tools), allowed, limit, tools)
+
+
+def stray_call_names(
+    text: str,
+    tools: list,
+    *,
+    tag: str | None = None,
+    marker: str | None = None,
+    dsml: bool = False,
+) -> list:
+    """模型写了调用标记、但工具名不在声明清单里的名字（去重保序）。
+
+    白名单过滤对「名字写错」是静默的：模型以为调用了，客户端什么也没
+    收到，于是下一轮道歉并重试同一个错名——GLM 实测会把平台原生的
+    图片编辑/代码沙盒工具名反复「误触」。调用方拿到名字后可以带
+    「工具不存在」的提示重试一次，把死轮变成可恢复轮。
+    """
+    allowed = tool_names(tools)
+    if not text or not allowed:
+        return []
+    names: list[str] = []
+
+    def _add(raw: object) -> None:
+        name = str(raw or "").strip()
+        if not name or name in names or resolve_tool_name(name, allowed):
+            return
+        names.append(name)
+
+    if dsml and len(text) <= _DSML_MAX_TEXT:
+        try:
+            for block in _dsml_blocks(text):
+                for m in _DSML_INVOKE_RE.finditer(block):
+                    _add(_dsml_attr(m.group(1)))
+        except RecursionError:
+            pass
+
+    blobs: list = []
+    if tag:
+        blobs += re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.S)
+    if marker:
+        blobs += _marker_blobs(text, marker)
+    for raw in blobs:
+        obj = _loads_loose(raw)
+        if isinstance(obj, dict):
+            _add(obj.get("name") or obj.get("tool"))
+    return names
+
+
+_STRAY_NUDGE = (
+    "你上一次回复调用了不存在的工具：{names}。"
+    "可用工具只有：{tools}——平台/网页自带的工具（如 edit_image、"
+    "execute_sandbox_code、网页搜索、代码沙盒）不属于你、一律不可用。"
+    "请只使用上面清单里的工具名（逐字照抄），重新输出一次工具调用，"
+    "不要道歉、不要解释。格式严格为：\n{example}"
+)
+
+
+def stray_nudge(
+    names: list,
+    tools: list,
+    *,
+    tag: str | None = None,
+    marker: str | None = None,
+    dsml: bool = False,
+) -> str:
+    """工具名不在清单里时的重试提示（含平台各自的调用示例）。"""
+    if dsml:
+        example = (
+            f"{DSML_TOOL_CALLS_OPEN}\n"
+            '  <|DSML|invoke name="工具名">\n'
+            '    <|DSML|parameter name="参数名"><![CDATA[参数值]]></|DSML|parameter>\n'
+            "  </|DSML|invoke>\n"
+            "</|DSML|tool_calls>"
+        )
+    elif tag:
+        example = f'<{tag}>{{"name":"工具名","arguments":{{"参数名":值}}}}</{tag}>'
+    else:
+        example = (
+            f"{marker or '<<<TOOL_CALL>>>'}"
+            f'{{"name":"工具名","arguments":{{"参数名":值}}}}'
+        )
+    roster = ", ".join(sorted(tool_names(tools))) or "（无）"
+    return _STRAY_NUDGE.format(
+        names=", ".join(names), tools=roster, example=example
+    )
 
 
 def strip_tool_markup(
