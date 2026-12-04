@@ -579,6 +579,44 @@ class ChatGlmWebClient:
         self._dropped_lock = threading.Lock()
         # 图片上传（chat_upload），消息含 image_url 时调用
         self.image_uploader = GlmImageUploader(self, logger)
+        self._expiry_warned = False
+        self._warn_expiry()
+
+    def _refresh_exp_days(self) -> float | None:
+        """refresh_token（JWT）剩余有效天数；解析不出返回 None。"""
+        tok = str(self.config.refresh_token or "").strip()
+        parts = tok.split(".")
+        if len(parts) != 3:
+            return None
+        try:
+            import base64
+
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload))
+            exp = float(data.get("exp") or 0)
+        except Exception:  # noqa: BLE001
+            return None
+        return (exp - time.time()) / 86400 if exp else None
+
+    def _warn_expiry(self) -> None:
+        """登录 token 快到期时留一条日志。
+
+        智谱 refresh_token 的 exp 固定在登录后约 6 个月，刷新 access_token
+        并不会延长它（2026-12-04 实网验证）——到期只能重新登录。提前 7 天
+        提醒，别让用户某天突然被踢。
+        """
+        if self._expiry_warned:
+            return
+        days = self._refresh_exp_days()
+        if days is None:
+            return
+        if days <= 7:
+            self._expiry_warned = True
+            self.logger.warning(
+                "GLM refresh_token 将在 %.1f 天后过期（固定约 6 个月，刷新不会延长），"
+                "请提前重新登录智谱清言账号",
+                days,
+            )
 
     def upload_headers(self) -> dict[str, str]:
         """图片上传请求头（含签名与 Bearer，供 uploader 复用同一出口）。"""
@@ -769,8 +807,21 @@ class ChatGlmWebClient:
                 raise GlmError("刷新 access_token 失败：响应缺少 access_token")
             self._access_token = token
             self._token_expire = time.time() + ACCESS_TOKEN_TTL - 60
-            if result.get("refresh_token"):
-                self.config.refresh_token = result["refresh_token"]
+            new_refresh = str(result.get("refresh_token") or "").strip()
+            if new_refresh and new_refresh != self.config.refresh_token:
+                # 上游若轮换 refresh_token：只留内存的话 sidecar 重启就退回
+                # 旧 token，旧 token 已作废即「登录过期」。回写数据库。
+                # （2026-12-04 实测本账号的 refresh 不下发新 token，属防御）
+                self.config.refresh_token = new_refresh
+                cb = getattr(self.config, "on_refresh_token", None)
+                if cb:
+                    try:
+                        cb(new_refresh)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logger.warning(
+                            "refresh_token 回写失败（下次重启可能需重新登录）: %s",
+                            exc,
+                        )
             return self._access_token
 
     def _assistant_id(self, model: str) -> str:

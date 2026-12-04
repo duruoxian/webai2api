@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 DEFAULT_BASE_URL = "https://chatglm.cn"
 DEFAULT_ASSISTANT_ID = "65940acff94777010aa6b796"
@@ -12,6 +13,12 @@ SIGN_SECRET = "8a1317a7468aa3ad86e997d08f3f31cb"
 class GlmConfig:
     base_url: str = DEFAULT_BASE_URL
     refresh_token: str = ""
+    # 账号 id + 轮换回写钩子。智谱的 refresh 响应**可能**下发新的
+    # refresh_token（2026-12-04 本账号实测未轮换，token 的 exp 固定到
+    # 登录后 6 个月；保留回写是防上游将来改行为）。一旦轮换而只留内存，
+    # sidecar 重启就退回旧 token，旧 token 若已作废即「登录过期」。
+    account_id: str = ""
+    on_refresh_token: Callable[[str], None] | None = None
     default_model: str = "GLM-5.3"
     default_effort: str = ""
     assistant_id: str = DEFAULT_ASSISTANT_ID
@@ -68,12 +75,45 @@ def _parse_profile(account: dict) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _device_id_from_token(account: dict) -> str:
+    """从 refresh_token（JWT）里取登录时的 device_id。
+
+    智谱的 refresh_token 是 HS256 JWT，payload 带 ``device_id``——那是
+    上游认的那台设备。登录助手没把 profile.device_id 落盘时（实测有这种
+    账号，profile 为空），旧逻辑按账号 id 派生另一个 id，每个请求都像
+    「同 token 换了设备」，既是强风控信号，也会让 refresh 提前失效。
+    """
+    import base64
+    import json
+
+    tok = str(account.get("auth_token") or "").strip()
+    parts = tok.split(".")
+    if len(parts) != 3:
+        return ""
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:  # noqa: BLE001
+        return ""
+    did = data.get("device_id") if isinstance(data, dict) else None
+    return str(did).strip() if isinstance(did, str) else ""
+
+
 def _stable_device_id(account: dict) -> str:
-    """账号级固定设备指纹：优先 profile.device_id，否则由账号 id 派生（稳定不变）。"""
+    """账号级固定设备指纹：profile.device_id > token 里的 device_id > 账号 id 派生。
+
+    中间这层是 2026-12-04 补的：登录 token 里本来就有 device_id，但登录
+    助手对智谱只写 ua/platform、不写 device_id（抓取脚本里是空串），
+    客户端便派生出与 token 不一致的 id。优先用 token 里的值，保证刷新
+    请求与 token 绑定的是同一台设备。
+    """
     import hashlib
 
     prof = _parse_profile(account)
     did = str(prof.get("device_id") or "").strip()
+    if did:
+        return did
+    did = _device_id_from_token(account)
     if did:
         return did
     seed = str(account.get("id") or account.get("name") or "")
@@ -103,9 +143,20 @@ def build_config(store, account: dict) -> GlmConfig:
             "1", "true", "yes", "on")
 
     prof = _parse_profile(account)
+    aid = str(account.get("id") or "")
+
+    def _persist_refresh(tok: str) -> None:
+        """轮换后的 refresh_token 回写数据库（否则重启即丢，见类字段注释）。"""
+        try:
+            store.update_account(aid, auth_token=tok)
+        except Exception:  # noqa: BLE001
+            pass
+
     return GlmConfig(
         base_url=g("glm_base_url", DEFAULT_BASE_URL).rstrip("/"),
         refresh_token=account.get("auth_token", ""),
+        account_id=aid,
+        on_refresh_token=_persist_refresh if aid else None,
         default_model=g("glm_default_model", "GLM-5.3"),
         default_effort=g("glm_default_effort", ""),
         assistant_id=g("glm_assistant_id", DEFAULT_ASSISTANT_ID),

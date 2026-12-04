@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 import time
@@ -100,7 +99,11 @@ def _deepseek_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, s
 
 def _chatglm_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
     from .adapters.chatglm.client import _build_headers
-    from .adapters.chatglm.config import DEFAULT_BASE_URL, SIGN_SECRET
+    from .adapters.chatglm.config import (
+        DEFAULT_BASE_URL,
+        SIGN_SECRET,
+        _stable_device_id,
+    )
 
     # 与聊天请求使用同一套账号级固定指纹，避免「同 token 换设备」的强风控信号
     def _prof() -> dict:
@@ -114,9 +117,8 @@ def _chatglm_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, st
         return data if isinstance(data, dict) else {}
 
     prof = _prof()
-    dev_id = str(prof.get("device_id") or "") or hashlib.sha256(
-        f"glm-device:{account.get('id') or account.get('name') or ''}".encode()
-    ).hexdigest()[:32]
+    # 与聊天请求同源：profile.device_id > token 里的 device_id > 账号 id 派生
+    dev_id = _stable_device_id(account)
     ua = str(prof.get("ua") or "")
     dev_model = str(prof.get("platform") or "")
 
