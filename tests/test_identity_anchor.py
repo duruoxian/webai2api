@@ -7,7 +7,7 @@ GLM / qwen 此前从未加同款锚定，导致模型经 ZCode / OpenCode 使用
 
 - 三家构建出的工具协议提示词必须以锚定块开头，且含关键句（身份与环境 /
   不在任何云端 / 本地路径 / 禁止 sandbox:// 虚拟路径）；
-- 原有调用格式示例不被锚定块破坏（GLM 单行 JSON 标记、qwen Hermes 标签、
+- 原有调用格式示例不被锚定块破坏（GLM DSML、qwen Hermes 标签、
   kimi DSML）；
 - GLM 会话复用路径的单行观测日志（轮数 / 累计字符量）。
 """
@@ -57,15 +57,18 @@ def _qwen_protocol() -> str:
     )
 
 
-# ── GLM：DSML/单行 JSON 标记格式 + 锚定块 ────────────────────
+# ── GLM：DSML 格式 + 锚定块 ──────────────────────────────────
 def test_glm_tool_prompt_starts_with_identity_anchor():
     p = _glm_protocol()
     assert p.lstrip().startswith(ANCHOR_HEAD), "GLM 工具提示词未以锚定块开头"
     for key in ANCHOR_KEYS:
         assert key in p, f"GLM 工具提示词缺锚定关键句: {key}"
-    # 原有单行 JSON 标记格式示例必须原样保留（不被锚定块破坏）
-    assert glm_client.TOOL_MARKER in p
-    assert '<<<TOOL_CALL>>>{"name":"工具名","arguments":{"参数名":值}}' in p
+    # 主协议 DSML 的调用块必须原样保留（不被锚定块破坏）
+    assert "<|DSML|tool_calls>" in p
+    assert '<|DSML|invoke name="工具名">' in p
+    assert "<![CDATA[" in p
+    # 旧单行 JSON 标记不再是主协议
+    assert "<<<TOOL_CALL>>>" not in p
     # 规则正文与工具清单占位渲染仍在
     assert "你可以调用以下工具来完成任务" in p
     assert "write" in p and "写本地文件" in p
@@ -85,7 +88,7 @@ def test_glm_inject_tools_carries_anchor_via_system():
     assert ANCHOR_HEAD in content
     for key in ANCHOR_KEYS:
         assert key in content
-    assert glm_client.TOOL_MARKER in content
+    assert "<|DSML|tool_calls>" in content
 
 
 # ── qwen：Hermes 标签格式 + 锚定块 ───────────────────────────

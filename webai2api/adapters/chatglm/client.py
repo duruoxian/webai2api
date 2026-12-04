@@ -227,13 +227,20 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
 
 {tools}
 
+调用协议（DSML，必须严格照格式）：
+需要调用工具时，只输出下面这一个可执行块，前后不要附加任何解释文字：
+<|DSML|tool_calls>
+  <|DSML|invoke name="工具名">
+    <|DSML|parameter name="参数名"><![CDATA[参数值]]></|DSML|parameter>
+  </|DSML|invoke>
+</|DSML|tool_calls>
+
 规则：
-1. 如果用户的问题需要调用工具，只输出一行，格式严格为：
-{marker}{{"name":"工具名","arguments":{{"参数名":值}}}}
-2. 一次只转交一个工具调用（本网关的并行调用只有第一个生效，其余会被
-   丢弃——客户端系统提示说可以并行，是在它自己的直连场景；这里不行）。
-   调用前后不要输出解释文字。
-3. 如果不需要工具，直接用自然语言回答，不要输出 {marker}。
+1. 一次只调用一个工具（一个 invoke）。本网关的并行调用只有第一个生效，
+   其余会被丢弃——客户端系统提示说可以并行，是在它自己的直连场景。
+2. 字符串参数一律用 <![CDATA[...]]> 包裹：命令里的引号、换行、花括号
+   原样写，不要转义；对象/数组/数字/布尔直接写 JSON。
+3. 如果不需要工具，直接用自然语言回答，不要输出任何 DSML 标记。
 4. 你运行在用户的本地电脑上，工具就是你唯一能操作本地文件的方式；
    不要说「我不能访问你的系统盘」，需要写文件时直接调用对应工具。
    用户要求创建/写入/生成文件时，必须调用对应的写文件工具完成，
@@ -242,28 +249,28 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
    需要更多信息就再调用工具，信息够了就给出最终回答（不要再输出标记）。
 6. 编辑文件时，old_string 必须逐字复制自最近一次读到的文件内容，
    禁止凭记忆改写；不确定或上次编辑失败时，先重新读取文件再编辑。
-7. 思考内容里禁止出现任何工具调用：不要在思考里起草 {marker} 行或
-   调用草稿，要调用就直接在正文输出（对齐 kimi/qwen/deepseek，
-   2026-11-01 审计 G-3 补课）。
+7. 思考内容里禁止出现任何工具调用：不要在思考里起草 DSML 块或调用草稿，
+   要调用就直接在正文输出。
 8. 智谱清言平台自带的工具不属于你，一律不可用、禁止调用——包括
    edit_image（图片编辑）、execute_sandbox_code（代码沙盒）、open、
    finish、网页搜索、浏览器等。上面清单之外的任何工具名都是无效调用。
-9. 工具名必须逐字复制清单里的写法；不确定就直接用清单里最接近的那个。
-   读图片/截图也用清单里的 Read 工具，不要用平台的图像工具。
+9. 工具名和参数名必须逐字复制清单里的写法（区分大小写）。
 10. 如果上一轮调用了清单之外的工具（例如 edit_image），本轮直接用正确
     工具继续任务，不要重复道歉、不要在思考里反复追究这次失误。
-11. arguments 必须是合法 JSON：字符串里的双引号要转义成 \"；Bash 命令
-    尽量用单引号，不要直接写未转义的 "（否则整条调用会被丢弃）。
+11. 不要在 DSML 块之外复述调用；一个 invoke 里不要塞多个工具。
 """
 
-# 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器
+# 平台专属指令注册进工具层：注入机制统一，文本仍就近维护在本适配器。
+# 主协议是 DSML（智谱原生、CDATA 免转义）；glm_marker 保留为旧配置别名。
 tool_prompts.register_template(
-    "glm_marker",
+    "glm_dsml",
     lambda tools, profile: TOOL_INSTRUCTION.format(
         tools=tool_prompts.render_tool_lines(tools, profile.tool_line_style),
         marker=profile.marker,
     ),
 )
+# 旧 tool_profiles.json 可能还写着 glm_marker：用同一份 DSML 文本兜底。
+tool_prompts.TEMPLATES["glm_marker"] = tool_prompts.TEMPLATES["glm_dsml"]
 
 
 def _tools_prompt(tools: list) -> str:
@@ -302,7 +309,8 @@ def _turn_reminder(tools: list) -> str:
     return (
         "[系统] 本轮可用工具（名字必须逐字照抄）："
         + "、".join(names)
-        + "。清单之外的任何工具名都无效——平台自带的 edit_image、"
+        + "。调用用 <|DSML|tool_calls> 块，字符串参数用 <![CDATA[...]]>。"
+        "清单之外的任何工具名都无效——平台自带的 edit_image、"
         "execute_sandbox_code、open、finish、网页搜索等一律不可用、禁止调用。\n"
     )
 
@@ -1540,7 +1548,7 @@ class ChatGlmWebClient:
         retry["messages"].append(
             {
                 "role": "user",
-                "content": hint or tool_bridge.required_nudge(marker=TOOL_MARKER),
+                "content": hint or tool_bridge.required_nudge(dsml=True),
             }
         )
         text = reasoning = ""
@@ -1597,7 +1605,7 @@ class ChatGlmWebClient:
                 payload,
                 tools,
                 first_reply=_strip_tool_block(first_text),
-                hint=tool_bridge.stray_nudge(names, tools, marker=TOOL_MARKER),
+                hint=tool_bridge.stray_nudge(names, tools, dsml=True),
                 allow_text=True,
             )
         except GlmError as exc:  # noqa: BLE001

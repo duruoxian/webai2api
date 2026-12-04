@@ -74,9 +74,11 @@ BUILTIN_PROFILES: dict[str, ToolProfile] = {
         accept=("dsml",), result="dsml", result_budget=16000,
     ),
     "chatglm": ToolProfile(
-        provider="chatglm", format="marker", result="tag",
+        # 智谱原生工具协议是 DSML：参数走 CDATA，命令里的引号/换行不用转义。
+        # 旧 marker 协议保留在 accept 里兜历史会话（2026-12-04 切主协议）。
+        provider="chatglm", format="dsml", result="tag",
         accept=("dsml", "marker", "json"), result_budget=12000,
-        tool_line_style="verbose", prompt_template="glm_marker",
+        tool_line_style="verbose", prompt_template="glm_dsml",
     ),
     "kimi": ToolProfile(
         provider="kimi", format="dsml", result="dsml",

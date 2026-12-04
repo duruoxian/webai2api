@@ -279,6 +279,16 @@ def test_looks_like_preamble_examples() -> None:
     assert not _looks_like_preamble("嗯" + "很长的说明" * 60)
 
 
+def test_glm_prompt_uses_dsml_not_json_marker() -> None:
+    """主协议是 DSML（CDATA 免转义），不再让模型手写 JSON。"""
+    from webai2api.tools.pipeline import inject_text
+
+    text = inject_text("chatglm", TOOLS)
+    assert "<|DSML|tool_calls>" in text
+    assert "<![CDATA[" in text
+    assert "<<<TOOL_CALL>>>" not in text
+
+
 def test_preamble_retries_and_recovers(server) -> None:
     """「好的，马上继续」→ 自动催一次，拿到真实工具调用。"""
     _Handler.replies = [
