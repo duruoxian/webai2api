@@ -318,7 +318,8 @@ def misroute_server():
     srv.shutdown()
 
 
-def test_misrouted_native_call_feeds_back_next_turn(misroute_server) -> None:
+def test_misrouted_native_call_feeds_back_in_turn(misroute_server) -> None:
+    """平台原生调用被挡 → 同一轮带纠正提示重试，不把死轮留到下一轮。"""
     c = ChatGlmWebClient(
         GlmConfig(
             refresh_token="rt",
@@ -331,9 +332,14 @@ def test_misrouted_native_call_feeds_back_next_turn(misroute_server) -> None:
     )
     first = [{"role": "user", "content": "看看这张图"}]
     out = c.chat_completion({"model": "GLM-5.3-Flash", "tools": TOOLS, "messages": first})
-    # 平台原生工具被挡：不冒充工具调用，也留了回执
+    # 第一次上游调用被挡，自愈重试一次拿到正文
+    assert _MisrouteHandler.calls == 2
     assert out["choices"][0]["finish_reason"] == "stop"
-    assert c._dropped_notes.get("conv-misroute")
+    assert "继续处理" in (out["choices"][0]["message"]["content"] or "")
+    # 重试请求里带着 [系统纠正] 回执
+    retry_body = _MisrouteHandler.captured[1]
+    retry_content = retry_body["messages"][0]["content"][0]["text"]
+    assert "[系统纠正]" in retry_content and "edit_image" in retry_content
 
     text = out["choices"][0]["message"]["content"]
     second = first + [
@@ -344,6 +350,5 @@ def test_misrouted_native_call_feeds_back_next_turn(misroute_server) -> None:
 
     body = _MisrouteHandler.captured[-1]
     content = body["messages"][0]["content"][0]["text"]
-    assert "[系统纠正]" in content and "edit_image" in content
     assert "[系统] 本轮可用工具" in content and "Bash" in content
 

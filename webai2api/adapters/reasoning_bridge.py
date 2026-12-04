@@ -22,18 +22,21 @@ __all__ = [
 
 
 def finalize_reasoning(content: str, reasoning: str, *,
-                       legacy: bool = False) -> tuple[str, str]:
+                       legacy: bool = False,
+                       allow_promote: bool = True) -> tuple[str, str]:
     """非流式收尾：返回 (content, reasoning) 的最终形态。
 
     - legacy=True：思考以 <think> 块并入 content，reasoning 清空；
-    - 否则保持两字段原样，仅当 content 空白而 reasoning 非空时兜底置换。
+    - allow_promote=True（默认）：正文空白而思考非空时把思考顶上来；
+      agent 工具轮必须传 False——模型只想了没调用时，把英文思考当正文
+      下发会让客户端以为本轮结束，agent 直接停摆（2026-12-04 实网）。
     """
     content = content or ""
     reasoning = reasoning or ""
     if legacy and reasoning.strip():
         merged = f"<think>\n{reasoning}\n</think>\n\n{content}".strip()
         return merged, ""
-    if not content.strip() and reasoning.strip():
+    if allow_promote and not content.strip() and reasoning.strip():
         return reasoning.strip(), ""
     return content, reasoning
 
@@ -48,10 +51,14 @@ class ReasoningStream:
     legacy 模式：思考以 <think>...</think> 包进 content 流——首段思考
     前发 "<think>\\n"，末尾由 finish() 闭合 "</think>"，顺序保证
     思考块永远在正文前面。
+
+    promote_empty=False：agent 工具轮用——正文全空且没有工具调用时，
+    绝不把思考补发成正文（那会让客户端误以为本轮已正常结束）。
     """
 
-    def __init__(self, legacy: bool = False) -> None:
+    def __init__(self, legacy: bool = False, promote_empty: bool = True) -> None:
         self._legacy = legacy
+        self._promote_empty = promote_empty
         self._think_open = False
         self._think_closed = False
         self._reasoning_total = ""
@@ -97,7 +104,7 @@ class ReasoningStream:
         返回 (补发的 reasoning增量, 补发的 content增量)。
         """
         out_c = self.close_think()
-        if not out_c and not self._legacy \
+        if not out_c and not self._legacy and self._promote_empty \
                 and not self._content_total.strip() and self._reasoning_total.strip():
             # 正文空白而思考非空：思考里就是答案，转成正文补发
             out_c += self._reasoning_total

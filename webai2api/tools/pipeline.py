@@ -186,6 +186,8 @@ class ToolPipeline:
                 rf"(?<![A-Za-z0-9])<?/?{re.escape(self.profile.tag)}\s*>", "", out
             )
         out = tool_bridge.scrub_marker_fragments(out)
+        # 平台控制标记（</agent>、<|im_end|> 等）不能漏给客户端
+        out = tool_bridge.scrub_control_tokens(out)
         return tool_bridge.strip_truncated_marker_tail(out, self._openers()).strip()
 
     def clean(self, text: str) -> str:

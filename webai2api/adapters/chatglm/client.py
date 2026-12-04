@@ -164,6 +164,15 @@ def _prepare_content(messages: list[dict]) -> str:
 
 TOOL_MARKER = "<<<TOOL_CALL>>>"
 
+# 只想了没产出（正文/调用都空）时的催促与兜底文案。思考绝不能顶成正文：
+# 客户端会把它当最终回答并结束本轮，agent 直接停摆（2026-12-04 实网）。
+EMPTY_TURN_HINT = (
+    "你上一轮只输出了思考，既没有工具调用也没有正文。"
+    "请直接输出一个工具调用（只用清单里的工具名），或给出最终回答；"
+    "不要把思考当作回答。"
+)
+EMPTY_TURN_NOTICE = "（模型本轮没有产出工具调用，已停止；请再发「继续」重试）"
+
 # ── 断流自动续写 ────────────────────────────────────
 # 上游偶尔在长思考/长回答中途掐流且不发 status=finish 帧。检测到断流后，
 # 向同一 conversation 发一条「继续」——对话历史里已有模型自己的半截回答，
@@ -192,7 +201,9 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
 规则：
 1. 如果用户的问题需要调用工具，只输出一行，格式严格为：
 {marker}{{"name":"工具名","arguments":{{"参数名":值}}}}
-2. 一次只调用一个工具。不要输出任何解释文字。
+2. 一次只转交一个工具调用（本网关的并行调用只有第一个生效，其余会被
+   丢弃——客户端系统提示说可以并行，是在它自己的直连场景；这里不行）。
+   调用前后不要输出解释文字。
 3. 如果不需要工具，直接用自然语言回答，不要输出 {marker}。
 4. 你运行在用户的本地电脑上，工具就是你唯一能操作本地文件的方式；
    不要说「我不能访问你的系统盘」，需要写文件时直接调用对应工具。
@@ -206,8 +217,8 @@ TOOL_INSTRUCTION = """【身份与环境（最重要的前提，先读这条）�
    调用草稿，要调用就直接在正文输出（对齐 kimi/qwen/deepseek，
    2026-11-01 审计 G-3 补课）。
 8. 智谱清言平台自带的工具不属于你，一律不可用、禁止调用——包括
-   edit_image（图片编辑）、execute_sandbox_code（代码沙盒）、网页搜索、
-   浏览器等。上面清单之外的任何工具名都是无效调用。
+   edit_image（图片编辑）、execute_sandbox_code（代码沙盒）、open、
+   finish、网页搜索、浏览器等。上面清单之外的任何工具名都是无效调用。
 9. 工具名必须逐字复制清单里的写法；不确定就直接用清单里最接近的那个。
    读图片/截图也用清单里的 Read 工具，不要用平台的图像工具。
 10. 如果上一轮调用了清单之外的工具（例如 edit_image），本轮直接用正确
@@ -261,7 +272,7 @@ def _turn_reminder(tools: list) -> str:
         "[系统] 本轮可用工具（名字必须逐字照抄）："
         + "、".join(names)
         + "。清单之外的任何工具名都无效——平台自带的 edit_image、"
-        "execute_sandbox_code、网页搜索等一律不可用、禁止调用。\n"
+        "execute_sandbox_code、open、finish、网页搜索等一律不可用、禁止调用。\n"
     )
 
 
@@ -1160,6 +1171,7 @@ class ChatGlmWebClient:
                     "reasoning": reasoning,
                     "conv_id": conv_id,
                     "tool_calls": all_calls + acc.tool_calls,
+                    "dropped": list(dropped_names),
                     "finish_seen": saw_finish,
                 }
             return False
@@ -1333,6 +1345,7 @@ class ChatGlmWebClient:
             "reasoning": reasoning,
             "conv_id": conv_id,
             "tool_calls": all_calls,
+            "dropped": list(dropped_names),
             "finish_seen": saw_finish,
         }
 
@@ -1460,12 +1473,15 @@ class ChatGlmWebClient:
 
     # ── 对外接口 ───────────────────────────────────────
     def _forced_retry(
-        self, payload: dict, tools: list, first_reply: str = "", hint: str = ""
+        self, payload: dict, tools: list, first_reply: str = "", hint: str = "",
+        *, allow_text: bool = False,
     ) -> tuple[str, str, list]:
         """加强指令再问一次（上限 1 次）。
 
         ``hint`` 为空时用于 tool_choice=required 强校验；传入
         ``incomplete_hint`` 则用于「调用可解析但漏必填参数」的自愈。
+        ``allow_text=True``：重试只拿到一段正常正文也算成功（清单外工具
+        自愈用——模型改用文字作答时不该被当成失败）。
         """
         self.logger.info(
             "GLM 工具调用重试一次（%s）",
@@ -1487,59 +1503,103 @@ class ChatGlmWebClient:
         )
         text = reasoning = ""
         native: list = []
+        conv_id = ""
         for ev in self._stream_events(retry):
             if isinstance(ev, str):
                 # keepalive 心跳帧（SSE 注释行）：内部消费直接丢弃
                 continue
             text, reasoning = ev["text"], ev["reasoning"]
             native = ev.get("tool_calls") or native
+            if ev.get("__done__"):
+                conv_id = str(ev.get("conv_id") or "")
         calls = native or _parse_tool_calls(text, tools)
-        if not calls:
+        if not calls and not (allow_text and text.strip()):
             raise GlmError(
                 "工具调用强校验失败：重试一次后模型仍未按要求调用工具"
                 "（tool_choice=required）"
             )
+        # 重试的上游会话带了一条额外的「催促」user 轮，指纹和客户端下一轮
+        # 的历史对不上——不补存交付侧 key，下一轮会新建会话、丢上下文。
+        if conv_id and self.config.session_cache_enabled:
+            asst = {
+                "role": "assistant",
+                "content": None if calls else _strip_tool_block(text),
+                "tool_calls": calls or None,
+            }
+            store_key = tool_bridge.conv_fingerprint(
+                list(payload.get("messages") or []) + [asst],
+                payload.get("model") or "",
+                payload.get("_wapi_key_id") or "",
+                salt=self._tool_salt(payload.get("tools") or []),
+            )
+            self._store_conv(store_key, conv_id)
         return text, reasoning, calls
 
-    def _stray_retry(
-        self, payload: dict, tools: list, text: str
+    def _invalid_tool_retry(
+        self, payload: dict, tools: list, names: list, first_text: str = ""
     ) -> tuple[str, str, list] | None:
-        """正文里写了清单外的工具名 → 带纠正提示重试一次。
+        """模型调用了清单外的工具（正文标记或平台原生）→ 带纠正提示重试。
 
-        与 ``_forced_retry`` 的区别：失败不抛错（返回 None，调用方按原
-        回复继续）——自愈是尽力而为，不能把正常回答打成 502。
+        失败返回 None，调用方按原回复继续——自愈是尽力而为，不能把正常
+        回答打成 502。
         """
-        strays = tool_bridge.stray_call_names(
-            text, tools, tag="tool_call", marker=TOOL_MARKER, dsml=True
-        )
-        if not strays:
+        if not names:
             return None
         self.logger.warning(
-            "GLM 调用了清单外工具 %s，带纠正提示重试一次", strays
+            "GLM 调用了清单外工具 %s，带纠正提示重试一次", names
         )
         try:
             t2, r2, c2 = self._forced_retry(
                 payload,
                 tools,
-                first_reply=_strip_tool_block(text),
-                hint=tool_bridge.stray_nudge(strays, tools, marker=TOOL_MARKER),
+                first_reply=_strip_tool_block(first_text),
+                hint=tool_bridge.stray_nudge(names, tools, marker=TOOL_MARKER),
+                allow_text=True,
             )
         except GlmError as exc:  # noqa: BLE001
             self.logger.warning("清单外工具自愈失败，按原回复返回: %s", exc)
             return None
-        return (t2, r2, c2) if c2 else None
+        return (t2, r2, c2) if (c2 or t2.strip()) else None
+
+    def _stray_retry(
+        self, payload: dict, tools: list, text: str
+    ) -> tuple[str, str, list] | None:
+        """正文里写了清单外的工具名 → 带纠正提示重试一次。"""
+        strays = tool_bridge.stray_call_names(
+            text, tools, tag="tool_call", marker=TOOL_MARKER, dsml=True
+        )
+        return self._invalid_tool_retry(payload, tools, strays, text)
+
+    def _empty_turn_retry(
+        self, payload: dict, tools: list
+    ) -> tuple[str, str, list] | None:
+        """只输出思考、没有正文也没有工具调用 → 催一次真实产出。
+
+        不能把思考顶成正文：客户端看到一段「回答」就结束本轮，agent 停摆
+        （2026-12-04 分享会话实测：用户连问四次「？」，看到的都是英文思考）。
+        """
+        try:
+            t2, r2, c2 = self._forced_retry(
+                payload, tools, hint=EMPTY_TURN_HINT, allow_text=True
+            )
+        except GlmError as exc:  # noqa: BLE001
+            self.logger.warning("空轮自愈失败: %s", exc)
+            return None
+        return (t2, r2, c2) if (c2 or t2.strip()) else None
 
     def chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         text = reasoning = ""
         native: list = []
+        dropped: list[str] = []
         finish_seen = True
         # P0 空响应重试（对齐 deepseek/kimi/qwen，2026-11-01 审计 G-3 补课）：
         # 上游正常结束但正文/思考/调用全空 → 弃会话重跑一次
         for attempt in range(2):
             text = reasoning = ""
             native = []
+            dropped = []
             finish_seen = True
             conv_id = ""
             for ev in self._stream_events(payload):
@@ -1548,6 +1608,7 @@ class ChatGlmWebClient:
                     continue
                 text, reasoning = ev["text"], ev["reasoning"]
                 native = ev.get("tool_calls") or native
+                dropped = ev.get("dropped") or dropped
                 if ev.get("__done__"):
                     finish_seen = bool(ev.get("finish_seen", True))
                     conv_id = str(ev.get("conv_id") or "")
@@ -1573,10 +1634,17 @@ class ChatGlmWebClient:
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
         # 清单外工具名自愈：模型写了调用但名字不在声明清单（实测高发：
-        # 平台原生的 edit_image / execute_sandbox_code）。白名单会静默丢弃，
-        # 带纠正提示重试一次比直接回一段「误触」正文强。
+        # 平台原生的 edit_image / execute_sandbox_code / open / finish）。
+        # 原生调用被白名单挡掉时 dropped 非空；正文标记写成错名走 stray。
+        # 只输出思考、什么都没产出时再催一次，绝不让思考顶成正文。
         if not calls and tools:
-            fixed = self._stray_retry(payload, tools, text)
+            fixed = None
+            if dropped:
+                fixed = self._invalid_tool_retry(payload, tools, dropped, text)
+            if not fixed:
+                fixed = self._stray_retry(payload, tools, text)
+            if not fixed and not text.strip() and reasoning.strip():
+                fixed = self._empty_turn_retry(payload, tools)
             if fixed:
                 text, reasoning, calls = fixed
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
@@ -1615,12 +1683,16 @@ class ChatGlmWebClient:
                 "usage": _usage(payload, text, reasoning),
             }
 
-        # 整段重复折叠 + 空正文兜底（思考里就是答案时顶上来）
+        # 整段重复折叠 + 空正文兜底。工具轮禁止把思考顶成正文：
+        # 客户端会把思考当「最终回答」结束本轮，agent 直接停摆。
         content, reasoning = reasoning_bridge.finalize_reasoning(
             _strip_tool_block(_dedup_repeated(text)),
             reasoning,
             legacy=self.config.legacy_reasoning_in_content,
+            allow_promote=not tools,
         )
+        if tools and not content.strip() and not calls:
+            content = EMPTY_TURN_NOTICE
         if not finish_seen:
             self.logger.warning(
                 "上游流提前中断（续写未救回），按截断返回 finish=length"
@@ -1757,6 +1829,7 @@ class ChatGlmWebClient:
         sent_text = ""
         sent_reasoning = ""
         native: list = []
+        dropped: list[str] = []
         finish_seen = True
         for attempt in range(2):
             buf = (
@@ -1769,14 +1842,17 @@ class ChatGlmWebClient:
                 else None
             )
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=self.config.legacy_reasoning_in_content,
+                promote_empty=not has_tools,
             )
             sent_text = ""
             sent_reasoning = ""
             native = []
+            dropped = []
             finish_seen = True
             conv_id = ""
             emitted_any = False
+            content_sent = False
             rel_tail = ""
             try:
                 for ev in self._stream_events(payload):
@@ -1785,6 +1861,7 @@ class ChatGlmWebClient:
                         yield ev
                         continue
                     native = ev.get("tool_calls") or native
+                    dropped = ev.get("dropped") or dropped
                     if ev.get("__done__"):
                         finish_seen = bool(ev.get("finish_seen", True))
                         conv_id = str(ev.get("conv_id") or "")
@@ -1804,6 +1881,7 @@ class ChatGlmWebClient:
                         yield chunk({"reasoning_content": out_r})
                     if out_c:
                         emitted_any = True
+                        content_sent = True
                         yield chunk({"content": out_c})
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("智谱流式请求失败: %s", exc)
@@ -1814,17 +1892,30 @@ class ChatGlmWebClient:
 
             if has_tools:
                 calls = native or _parse_tool_calls(buf.text, payload.get("tools"))
-                # 清单外工具名自愈：还没向客户端吐过块时才重试（吐过就
-                # 不能撤回，交给下一轮的纠正回执）。GLM 实测高发。
-                if not calls and not emitted_any:
-                    fixed = self._stray_retry(
-                        payload, payload.get("tools") or [], buf.text
-                    )
+                # 清单外工具名自愈：平台原生被挡 → dropped；正文写错名 → stray。
+                # 原生调用即使已经吐过解释文字也重试——模型本意就是调工具。
+                if not calls:
+                    fixed = None
+                    if dropped:
+                        fixed = self._invalid_tool_retry(
+                            payload, payload.get("tools") or [], dropped, buf.text
+                        )
+                    if not fixed:
+                        fixed = self._stray_retry(
+                            payload, payload.get("tools") or [], buf.text
+                        )
+                    if not fixed and not sent_text.strip() and sent_reasoning.strip():
+                        # 只想了没产出：催一次真实调用/回答，绝不把思考当正文
+                        fixed = self._empty_turn_retry(
+                            payload, payload.get("tools") or []
+                        )
                     if fixed:
                         rtxt, rreason, calls = fixed
                         if rreason:
                             yield chunk({"reasoning_content": rreason})
                         if rtxt:
+                            sent_text += rtxt
+                            content_sent = True
                             yield chunk({"content": _strip_tool_block(rtxt)})
                 if calls:
                     # 扣留器在无 opener 时保守扣住末尾 max(opener) 字节；
@@ -1832,9 +1923,11 @@ class ChatGlmWebClient:
                     # 尾巴，先放行再发调用（2026-10-30 审计 GLM-2）
                     held = buf.flush_prefix()
                     if held:
+                        content_sent = True
                         yield chunk({"content": held})
                     tail = rs.close_think()
                     if tail:
+                        content_sent = True
                         yield chunk({"content": tail})
                     for i, c in enumerate(calls):
                         yield chunk(
@@ -1873,6 +1966,7 @@ class ChatGlmWebClient:
                     yield chunk({"reasoning_content": out_r})
                 if out_c:
                     emitted_any = True
+                    content_sent = True
                     yield chunk({"content": out_c})
             out_r, out_c = rs.finish()
             if out_r:
@@ -1880,7 +1974,12 @@ class ChatGlmWebClient:
                 yield chunk({"reasoning_content": out_r})
             if out_c:
                 emitted_any = True
+                content_sent = True
                 yield chunk({"content": out_c})
+            if has_tools and not content_sent:
+                # 自愈也没救回：给一句可读结论，别让客户端收到一个空轮
+                content_sent = True
+                yield chunk({"content": EMPTY_TURN_NOTICE})
             if emitted_any or not finish_seen:
                 break
             if attempt == 0:

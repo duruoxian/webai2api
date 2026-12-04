@@ -676,9 +676,47 @@ def increment_text(
     return ""
 
 
+def _escape_raw_controls(text: str) -> str:
+    """把 JSON 字符串字面量里的裸换行/制表符转义。
+
+    模型写多行 bash（heredoc、for 循环）时常把命令原样塞进
+    ``arguments.command``，裸 \\n 在 JSON 里非法，硬解析失败 → 调用被丢 →
+    模型只看到「没结果」，下一轮继续重试（2026-12-04 GLM 实网）。
+    只处理字符串内部；字符串外的换行是合法空白，保持原样。
+    """
+    out: list[str] = []
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                out.append(ch)
+                esc = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
 def _loads_loose(raw: str):
-    """宽松 JSON 解析：剥代码围栏、截取花括号、去尾逗号、修全角标点。
-    网页模型输出的 JSON 常带这些小毛病，硬解析会白白丢调用。"""
+    """宽松 JSON 解析：剥代码围栏、截取花括号、去尾逗号、修全角标点、
+    转义字符串里的裸控制字符。网页模型输出的 JSON 常带这些小毛病，
+    硬解析会白白丢调用。"""
     raw = (raw or "").strip().strip("`").strip()
     if raw.startswith("json"):
         raw = raw[4:].strip()
@@ -692,11 +730,19 @@ def _loads_loose(raw: str):
     if s < 0 or e <= s:
         return None
     frag = raw[s : e + 1]
+    escaped = _escape_raw_controls(frag)
     for candidate in (
         frag,
+        escaped,
         re.sub(r",\s*([}\]])", r"\1", frag),  # 尾逗号
+        re.sub(r",\s*([}\]])", r"\1", escaped),
         frag.replace("，", ",").replace("：", ":"),  # 全角标点
-        re.sub(r",\s*([}\]])", r"\1", frag.replace("，", ",").replace("：", ":")),
+        escaped.replace("，", ",").replace("：", ":"),
+        re.sub(
+            r",\s*([}\]])",
+            r"\1",
+            escaped.replace("，", ",").replace("：", ":"),
+        ),
     ):
         try:
             return json.loads(candidate)
@@ -1335,6 +1381,27 @@ def scrub_marker_fragments(text: str) -> str:
     if not text:
         return text or ""
     return MARKER_FRAGMENT_RE.sub("", text)
+
+
+# 平台 agent 包装层的控制标记：智谱网页端偶尔把 </agent> 之类的
+# 模板特殊 token 写进正文（2026-12-04 分享会话实测），必须清掉。
+_CONTROL_TOKEN_RE = re.compile(
+    r"</?agent\s*>"
+    r"|<\|/?\s*(?:endoftext|end|start|im_end|im_start|eot_id|"
+    r"begin_of_text|end_of_text|assistant|user|system|tool|observation)\s*\|>",
+    re.I,
+)
+
+
+def scrub_control_tokens(text: str) -> str:
+    """清掉漏进正文的平台控制标记（``</agent>``、``<|im_end|>`` 等）。"""
+    if not text:
+        return text or ""
+    out = _CONTROL_TOKEN_RE.sub("", text)
+    # 工具调用 JSON 被剥掉后，偶尔只剩一个空行 + 孤立的 } / ]（实网见过）。
+    # 只认「空行分隔的末尾孤立括号」，不碰代码块里的正常闭合。
+    out = re.sub(r"\n[ \t]*\n[ \t]*[}\]]+[ \t]*$", "", out)
+    return out
 
 
 def strip_truncated_marker_tail(text: str, openers: list) -> str:
