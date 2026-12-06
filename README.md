@@ -3,21 +3,41 @@
 > English documentation: [README_EN.md](README_EN.md)
 
 把 DeepSeek、智谱清言、Kimi、通义千问四家 AI 的**网页版**反向代理成统一的
-OpenAI 兼容 API，自带中文管理面板。Windows 下解压即用，全程本机运行。
+OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 
-## Magpie 插件
+- **独立桌面版**（v0.1.53，最后一个桌面版）：双击 exe，自带窗口和管理面板，不依赖 Magpie。
+- **Magpie 插件版**（当前主推，plugin-v0.1.24）：账号、模型、用量、登录全在 Magpie 原生界面里，没有独立面板。
 
-本仓库同时提供 Magpie 供应商插件：将上述网页版模型接入 Magpie，账号、模型、用量与登录
-复用 Magpie 原生界面，不保留独立面板。把仓库链接直接交给 Magpie 即可安装：
+## 两种用法，按需要选
 
-```powershell
-magpie plugin add https://github.com/duruoxian/webai2api
-```
+### 方式 A · 独立桌面版（v0.1.53，最后一个桌面版）
 
-首次使用会自动下载本地 sidecar（约 39 MB），之后只需打开 Magpie。供应商与模型列表、
-登录方式和选项见 [plugin/README.md](plugin/README.md)。
+适合：想双击即用、要一个独立窗口和管理面板，不装 Magpie。
 
-## 界面预览
+1. 打开 [Releases](https://github.com/duruoxian/webai2api/releases)，往下找到 **v0.1.53**（不要点最上面的 Latest，那是插件 sidecar），下载 `webai2api-win64.zip`。
+2. 解压，双击 `webai2api.exe`（无需安装 Python）。
+3. 首次运行如弹出 SmartScreen：点「更多信息」→「仍要运行」。如提示「已从 Internet 下载」，右键 exe → 属性 → 勾选「解除锁定」。
+4. 自动弹出窗口面板 `http://127.0.0.1:8800/`（默认密码 `admin`）：首页点平台卡片登录；给 ZCode / opencode 的地址和 Key 在「接入我的工具」；用量、代理、模型清单在右上角「高级管理」。
+5. 关闭窗口或托盘菜单「退出」即停止服务；数据在 exe 同级的 `data/` 目录。
+
+> **v0.1.53 是最后一个独立桌面版，之后不再更新**；新功能和修复只进 Magpie 插件版。
+
+### 方式 B · Magpie 插件版（当前主推，plugin-v0.1.24）
+
+适合：已经用 Magpie 管模型 / 多个 agent，不需要独立面板。
+
+1. 安装 [Magpie](https://usemagpie.ai)。
+2. 安装插件（二选一）：
+   - 命令行：`magpie plugin add https://github.com/duruoxian/webai2api`
+   - 界面：Magpie →「插件」→「发现」→ 底部「已有想装的？」→ 填 `github:duruoxian/webai2api` → 安装
+3. 首次使用会自动下载约 39 MB 的本地 sidecar，之后复用，不用再下。
+4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问）。登录用内嵌 WebView2 窗口，不碰你日常浏览器；CanTrustAI 选「API Key」粘贴 key。
+5. 在「Agent」页给 ZCode / Claude Code / opencode 选 `webai2api/<模型>`，例如 `webai2api/deepseek-v4.1-flash`。
+
+没有独立面板、托盘或单独的反代进程；账号、模型、用量都在 Magpie 原生界面里。
+供应商、登录方式和模型清单详见 [plugin/README.md](plugin/README.md)。
+
+## 界面预览（桌面版面板）
 
 **总览**——账号健康、模型用量、请求统计一屏尽览：
 
@@ -41,14 +61,16 @@ magpie plugin add https://github.com/duruoxian/webai2api
 - **工具调用**：全平台支持——opencode、Claude Code、ZCode 等编码代理接进来能读写文件、跑命令（CanTrustAI 经伪工具调用桥接实现）
 - **图片输入**：DeepSeek 与 GLM 支持在消息里附带图片（自动上传到对应平台）
 - **用量统计**：按模型、账号、Key 统计输入/输出 token
-- **中文面板**：浏览器打开 `/admin` 可视化管理账号、Key、用量
+- **中文面板**：桌面版在 `/admin` 可视化管理账号、Key、用量；插件版直接用 Magpie 的供应商 / Agent 页面
 - **Anthropic 兼容**：`POST /v1/messages`（含工具调用与流式），Claude Code / ZCode 原生接入
 - **完全开源免费**：MIT 协议，自由使用、修改；不售卖、不出租、不需要授权码
 
 > 使用声明：本项目倡导仅供个人学习与本地自用，请勿公开分发或对外提供服务，
 > 超出自用范围的一切后果由使用者自负。完整说明见 [DISCLAIMER.md](DISCLAIMER.md)。
 
-## 快速开始（Windows exe）
+## 桌面版：详细步骤与源码运行
+
+> 对应上面的「方式 A」。只想用 Magpie 插件的话，可以跳过这一节。
 
 1. 到 [Releases](https://github.com/duruoxian/webai2api/releases) 下载
    `webai2api-win64.zip`，解压后双击 `webai2api.exe`（无需安装 Python）。
@@ -98,6 +120,8 @@ CanTrustAI（`api.cantrustai.xyz`）是 OpenAI 兼容网关，有 6 个免费文
 
 ## 添加账号
 
+> 桌面版在面板「账号管理」里操作；Magpie 插件版在供应商 `webai2api` 的「登录」菜单里选平台，流程一致。
+
 在面板「账号管理」点「添加账号」，两种方式：
 
 **方式一（推荐）：内置浏览器登录**
@@ -134,6 +158,8 @@ copy(JSON.stringify({
 | cookie | `c` |
 
 ## 接入客户端
+
+> 桌面版用面板生成的 Key 和 `http://127.0.0.1:8800/v1`；Magpie 插件版直接在 Agent 页选 `webai2api/<模型>`，不用自己填地址。
 
 可用模型：`deepseek-chat` / `deepseek-reasoner` / `GLM-5.3` / `GLM-5.3-Flash` /
 `kimi-k3` / `kimi-k2.8` / `kimi-k2.6` / `qwen3.7-plus` / `qwen3.8-max` /

@@ -3,10 +3,41 @@
 > 中文文档见 [README.md](README.md)
 
 Turn the web versions of DeepSeek, Zhipu (ChatGLM), Kimi and Qwen into a
-unified OpenAI-compatible API, with a Chinese admin panel. Runs entirely on
-your machine; ships as a ready-to-run Windows executable.
+unified OpenAI-compatible API. **Two ways to run it** — pick one:
 
-## Screenshots
+- **Standalone desktop** (v0.1.53, the last desktop build): double-click an exe, with its own window and admin panel. No Magpie needed.
+- **Magpie plugin** (current, plugin-v0.1.24): accounts, models, usage and sign-in live in Magpie's native UI; no separate panel.
+
+## Two ways to run it
+
+### Option A · Standalone desktop (v0.1.53, the last desktop build)
+
+For people who want a self-contained app with its own window and admin panel.
+
+1. Open [Releases](https://github.com/duruoxian/webai2api/releases) and scroll down to **v0.1.53** (not the Latest at the top — that is the plugin sidecar). Download `webai2api-win64.zip`.
+2. Unzip it and double-click `webai2api.exe` (no Python install needed).
+3. On the first run, if SmartScreen appears: **More info → Run anyway**. If Windows says the file came from the Internet, right-click the exe → Properties → **Unblock**.
+4. A window opens on `http://127.0.0.1:8800/` (default password `admin`). Sign in to each platform from the home page; the address and key for ZCode / opencode are under "Connect my tools"; usage, proxy and model lists are under "Advanced".
+5. Close the window or choose Quit in the tray to stop. Data lives in `data/` beside the exe.
+
+> **v0.1.53 is the last standalone desktop build and is no longer updated.** New work goes into the Magpie plugin only.
+
+### Option B · Magpie plugin (current, plugin-v0.1.24)
+
+For people already using Magpie to route models and agents.
+
+1. Install [Magpie](https://usemagpie.ai).
+2. Install the plugin (either way):
+   - Command line: `magpie plugin add https://github.com/duruoxian/webai2api`
+   - UI: Magpie → **Plugins** → **Discover** → **Have one in mind?** → `github:duruoxian/webai2api` → Install
+3. The first use downloads a ~39 MB local sidecar once; later starts reuse it.
+4. In Magpie → **Providers** → `webai2api` → **Sign in** → pick a site (DeepSeek / Zhipu / Kimi / Qwen). The login uses an embedded WebView2 window, not your daily browser; for CanTrustAI pick **API Key** and paste one.
+5. In Magpie → **Agent**, pick `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
+
+No separate panel, tray icon or standalone proxy process: accounts, models and usage are all in Magpie's UI.
+See [plugin/README.md](plugin/README.md) for the provider, sign-in and model details.
+
+## Screenshots (desktop panel)
 
 **Overview** — account health, per-model usage and request stats at a glance:
 
@@ -30,14 +61,16 @@ your machine; ships as a ready-to-run Windows executable.
 - **Tool calling**: supported on all four platforms — opencode, Claude Code and ZCode agents can read/write files and run commands
 - **Image input**: DeepSeek and GLM accept images in messages (uploaded to the platform automatically)
 - **Usage stats**: input/output tokens per model, account and key
-- **Admin panel** (Chinese): manage accounts, keys and usage at `/admin`
+- **Admin panel** (Chinese): manage accounts, keys and usage at `/admin` in the desktop build; the plugin uses Magpie's own Providers / Agents pages
 - **Anthropic-compatible**: `POST /v1/messages` (tools + streaming) for native Claude Code / ZCode access
 - **Free and open source**: MIT license; no sales, no rentals, no license keys
 
 > Disclaimer: intended for personal study and local use only. Do not
 > redistribute or offer it as a public service. See [DISCLAIMER.md](DISCLAIMER.md).
 
-## Quick start (Windows exe)
+## Desktop version: detailed steps and running from source
+
+> This is Option A above. Skip it if you only want the Magpie plugin.
 
 1. Download `webai2api-win64.zip` from
    [Releases](https://github.com/duruoxian/webai2api/releases), unzip and run
@@ -62,6 +95,8 @@ python -m webai2api            # default http://127.0.0.1:8800
 ```
 
 ## Add accounts
+
+> In the desktop build this is the panel's account page; in the Magpie plugin, use the provider's Sign in menu.
 
 Two ways, from the panel's account page:
 
@@ -98,6 +133,8 @@ copy(JSON.stringify({
 | cookie | `c` |
 
 ## Connect clients
+
+> Desktop: use the panel's key and `http://127.0.0.1:8800/v1`. Magpie plugin: pick `webai2api/<model>` in Magpie's Agent page.
 
 Available models: `deepseek-chat` / `deepseek-reasoner` / `GLM-5.3` /
 `GLM-5.3-Flash` / `kimi-k3` / `kimi-k2.8` / `kimi-k2.6` / `qwen3.7-plus` /
