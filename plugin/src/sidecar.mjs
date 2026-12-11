@@ -8,7 +8,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 插件从 GitHub 安装时仓库里没有 82MB 的 sidecar（.gitignore 排除），
 // 首次使用时按需从 Release 取一次，之后落盘复用。
 export const SIDECAR_RELEASE =
-  process.env.WEBAI2API_SIDECAR_RELEASE || "plugin-v0.1.24";
+  process.env.WEBAI2API_SIDECAR_RELEASE || "plugin-v0.1.25";
 const REPO = "duruoxian/webai2api";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bundledBin = path.join(here, "..", "bin", process.platform === "win32" ? "webai2api.exe" : "webai2api");
