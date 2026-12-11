@@ -72,6 +72,27 @@ def test_pick_recovers_after_health_reset(tmp_path):
     assert picked == {"好号", "死号"}, "health 置回 ok 后应恢复可选"
 
 
+def test_sync_drops_and_recreates_disabled_account_at_same_timestamp(tmp_path, monkeypatch):
+    monkeypatch.setattr("webai2api.store._now", lambda: 1800000000.0)
+    pool, ids = _make_pool(tmp_path, {"账号": "ok"})
+    account_id = ids["账号"]
+    first = pool.pick()
+    pool._last_sync = 0.0
+    assert pool.pick() is first, "状态未变时应复用已有客户端"
+
+    pool.store.update_account(account_id, enabled=0)
+    pool._last_sync = 0.0
+    assert pool.pick() is None
+    assert account_id not in pool._clients
+
+    pool.store.update_account(account_id, enabled=1)
+    pool._last_sync = 0.0
+    recovered = pool.pick()
+    assert recovered is not None and recovered is not first
+    assert recovered.account["id"] == account_id
+    assert recovered.account["updated_at"] == first.account["updated_at"]
+
+
 def test_pick_expired_health_also_deprioritized(tmp_path):
     pool, _ = _make_pool(tmp_path, {"好号": "ok", "过期号": "expired"})
     picked = {pool.pick().account["name"] for _ in range(10)}

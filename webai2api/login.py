@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from logging import Logger
 from pathlib import Path
 
@@ -194,6 +195,43 @@ class LoginManager:
         except Exception:
             pass
 
+    def claim(self, acc_id: str) -> bool:
+        """按账号认领已完成的登录；重复确认同一结果仍然成功。"""
+        acc = self.store.get_account(acc_id)
+        if not acc or not (str(acc.get("auth_token") or "").strip()
+                           or str(acc.get("cookie") or "").strip()):
+            return False
+        if read_state(acc_id).get("status") != "success":
+            return False
+        marker = state_path(acc_id).with_suffix(".claimed")
+        try:
+            if not marker.exists():
+                marker.write_text("1", encoding="utf-8")
+        except OSError:
+            return False
+        return True
+
+    def is_pending(self, acc_id: str) -> bool:
+        """对账只读标记：保护进行中的登录与已完成但尚未认领的结果。"""
+        status = read_state(acc_id).get("status")
+        if status == "success":
+            acc = self.store.get_account(acc_id)
+            return bool(acc and (str(acc.get("auth_token") or "").strip()
+                                 or str(acc.get("cookie") or "").strip())
+                        and not state_path(acc_id).with_suffix(".claimed").exists())
+        if status not in ("opening", "waiting"):
+            return False
+        with self._lock:
+            proc = self._procs.get(acc_id)
+        if proc is not None:
+            return proc.poll() is None
+        # sidecar 重启会丢失句柄，但助手仍可独立运行 30 分钟。只保护该
+        # 生命周期内的状态文件，不让遗弃的 waiting 占位账号永久留在池中。
+        try:
+            return time.time() - state_path(acc_id).stat().st_mtime < 30 * 60
+        except OSError:
+            return False
+
     def pending(self, platform: str) -> str:
         """已经登录成功、但还没被 Magpie 认领的账号。
 
@@ -259,6 +297,7 @@ class LoginManager:
         # 清掉该账号残留的 WebView2 进程，否则新开的窗口会复用旧会话
         self._kill_leftover_browsers(acc_id)
 
+        state_path(acc_id).with_suffix(".claimed").unlink(missing_ok=True)
         write_state(acc_id, "opening", "正在打开内置浏览器…")
         cmd = self._helper_cmd(acc_id)
         helper_kw = _helper_kwargs()

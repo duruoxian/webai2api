@@ -1,16 +1,30 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
+from webai2api import login as login_mod
 from webai2api.app import build_app
+from webai2api.login import LoginManager
 from webai2api.providers import ProviderRegistry
 from webai2api.store import Store
 
 TOKEN = "test-internal-token"
+
+
+@pytest.fixture(autouse=True)
+def _login_state_in_tmp(tmp_path, monkeypatch):
+    d = tmp_path / "login_state"
+    d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(login_mod, "_state_dir", lambda: d)
+    monkeypatch.setattr("webai2api.qwen_relay.start_memory_guard", lambda *args: None)
+    monkeypatch.setattr(ProviderRegistry, "refresh", lambda *args: None)
 
 
 def _client(tmp_path: Path) -> tuple[Store, TestClient]:
@@ -59,6 +73,7 @@ def test_accounts_list_has_no_secrets(tmp_path):
     assert acc["name"] == "测试号"
     assert "auth_token" not in acc
     assert "cookie" not in acc
+    assert acc["login_pending"] is False
 
 
 def test_accounts_filter_by_platform(tmp_path):
@@ -200,3 +215,104 @@ def test_delete_account_removes_it_and_is_idempotent(tmp_path):
     assert store.get_account(acc["id"]) is None
     r2 = client.delete(f"/internal/accounts/{acc['id']}", headers=_auth())
     assert r2.status_code == 200 and r2.json()["deleted"] is False
+
+
+@pytest.mark.parametrize("status", ["opening", "waiting"])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_accounts_protect_eleven_minute_login(tmp_path, monkeypatch, status, tracked):
+    def start(self, acc_id):
+        if tracked:
+            self._procs[acc_id] = SimpleNamespace(poll=lambda: None)
+        login_mod.write_state(acc_id, status)
+        return {"ok": True}
+
+    monkeypatch.setattr(LoginManager, "start", start)
+    store, client = _client(tmp_path)
+    old = time.time() - 11 * 60
+    monkeypatch.setattr("webai2api.store._now", lambda: old)
+    r = client.post(
+        "/internal/login/start", json={"platform": "deepseek"}, headers=_auth()
+    )
+    assert r.status_code == 200
+    sid = r.json()["session"]
+    os.utime(login_mod.state_path(sid), (old, old))
+
+    for _ in range(2):
+        r = client.get("/internal/accounts", headers=_auth())
+        assert r.status_code == 200
+        row = next(a for a in r.json()["accounts"] if a["id"] == sid)
+        assert row["created_at"] == old
+        assert row["login_pending"] is True
+        assert not login_mod.state_path(sid).with_suffix(".claimed").exists()
+    assert store.get_account(sid) is not None
+
+
+@pytest.mark.parametrize("status", ["opening", "waiting"])
+def test_accounts_expire_abandoned_login(tmp_path, status):
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "abandoned", {})
+    login_mod.write_state(acc["id"], status)
+    old = time.time() - 30 * 60 - 1
+    os.utime(login_mod.state_path(acc["id"]), (old, old))
+
+    r = client.get("/internal/accounts", headers=_auth())
+    assert r.status_code == 200
+    assert r.json()["accounts"][0]["login_pending"] is False
+
+
+def test_accounts_pending_lifetime_uses_login_state_timestamp(tmp_path, monkeypatch):
+    store, client = _client(tmp_path)
+    old = time.time() - 2 * 24 * 60 * 60
+    monkeypatch.setattr("webai2api.store._now", lambda: old)
+    acc = store.add_account("deepseek", "old-account-new-login", {})
+    login_mod.write_state(acc["id"], "waiting")
+
+    row = client.get("/internal/accounts", headers=_auth()).json()["accounts"][0]
+    assert row["created_at"] == old
+    assert row["login_pending"] is True
+
+
+def test_accounts_do_not_protect_exited_login_helper(tmp_path, monkeypatch):
+    def start(self, acc_id):
+        self._procs[acc_id] = SimpleNamespace(poll=lambda: 0)
+        login_mod.write_state(acc_id, "waiting")
+        return {"ok": True}
+
+    monkeypatch.setattr(LoginManager, "start", start)
+    _, client = _client(tmp_path)
+    client.post(
+        "/internal/login/start", json={"platform": "deepseek"}, headers=_auth()
+    )
+    row = client.get("/internal/accounts", headers=_auth()).json()["accounts"][0]
+    assert row["login_pending"] is False
+
+
+def test_accounts_completed_login_pending_until_claim(tmp_path):
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "completed", {"auth_token": "test-login-secret"})
+    login_mod.write_state(acc["id"], "success")
+    old = time.time() - 24 * 60 * 60
+    os.utime(login_mod.state_path(acc["id"]), (old, old))
+    marker = login_mod.state_path(acc["id"]).with_suffix(".claimed")
+
+    for _ in range(2):
+        r = client.get("/internal/accounts", headers=_auth())
+        assert r.status_code == 200
+        assert r.json()["accounts"][0]["login_pending"] is True
+        assert "test-login-secret" not in r.text
+        assert "auth_token" not in r.json()["accounts"][0]
+        assert not marker.exists(), "账号发现不能消费未认领的登录结果"
+
+    r = client.post(f"/internal/login/claim/{acc['id']}", headers=_auth())
+    assert r.status_code == 200
+    row = client.get("/internal/accounts", headers=_auth()).json()["accounts"][0]
+    assert row["login_pending"] is False
+
+
+@pytest.mark.parametrize("status", ["idle", "error", "success"])
+def test_accounts_without_active_or_completed_credentials_not_pending(tmp_path, status):
+    store, client = _client(tmp_path)
+    acc = store.add_account("deepseek", "placeholder", {})
+    login_mod.write_state(acc["id"], status)
+    row = client.get("/internal/accounts", headers=_auth()).json()["accounts"][0]
+    assert row["login_pending"] is False

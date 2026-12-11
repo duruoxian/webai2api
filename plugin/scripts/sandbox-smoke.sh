@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# 隔离 HOME 的 Magpie 插件冒烟：不碰用户真实配置。
+# Offline source-checkout smoke; no Magpie install, login, GUI, or live AI.
 set -euo pipefail
-SB=$(mktemp -d)
-MAGPIE="${MAGPIE:-$LOCALAPPDATA/Programs/magpie/magpie.exe}"
-m() {
-  HOME="$SB" XDG_CONFIG_HOME="$SB/.config" XDG_CACHE_HOME="$SB/.cache" \
-    MAGPIE_ADDR=127.0.0.1:3499 "$MAGPIE" "$@"
-}
-cd "$(dirname "$0")/.."
+PLUGIN_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SB="$(mktemp -d)"
+trap 'rm -rf -- "$SB"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Native Node on Windows needs a native temporary path, not Git Bash's /tmp.
+if command -v cygpath >/dev/null 2>&1; then SB="$(cygpath -m "$SB")"; fi
+export HOME="$SB" USERPROFILE="$SB" APPDATA="$SB" LOCALAPPDATA="$SB"
+export XDG_CONFIG_HOME="$SB" XDG_CACHE_HOME="$SB" TMPDIR="$SB" TMP="$SB" TEMP="$SB"
 
-echo "== plugin add =="
-m plugin add ./ </dev/null
+printf '%s\n' '== Offline plugin unit tests (mocked services) =='
+node --test "$PLUGIN_DIR"/test/*.test.mjs
 
-echo "== plugin list =="
-m plugin
+printf '\n%s\n' '== Offline combined-provider host contract =='
+node "$PLUGIN_DIR/scripts/check-plugin.mjs"
 
-echo "== provider test =="
-m provider test webai-deepseek deepseek-chat
-
-echo "SMOKE OK"
+printf '\n%s\n' 'Offline plugin smoke passed (no Magpie or live AI exercised).'

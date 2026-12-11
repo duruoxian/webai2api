@@ -1,13 +1,20 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { WebAI2API } from "../index.mjs";
 
+const directories = [];
+after(() => {
+  for (const directory of directories) rmSync(directory, { recursive: true, force: true });
+});
+
 function fakeInput(extra = {}) {
+  const directory = mkdtempSync(path.join(tmpdir(), "webai2api-auth-"));
+  directories.push(directory);
   return {
-    directory: mkdtempSync(path.join(tmpdir(), "webai2api-auth-")),
+    directory,
     $: async () => ({ exitCode: 0 }),
     client: { app: { log: () => {} } },
     magpie: { cardActions: true },
@@ -229,12 +236,16 @@ test("sidecar 重启后改走认领：登录完成不需要再点一次重试", 
   assert.ok(seen.some((u) => u.includes("/internal/login/pending/deepseek")));
 });
 
-test("重启后认领不到（助手还没跑完）时给出可读超时结论", async () => {
+test("重启后认领不到（助手还没跑完）时给出可读超时结论", async (t) => {
+  let now = 1000;
+  let statusCalls = 0;
+  let claimCalls = 0;
+  t.mock.method(Date, "now", () => now);
   const hooks = await WebAI2API(
     fakeInput(),
     fixed({
-      pollIntervalMs: 1,
-      loginTimeoutMs: 60,
+      pollIntervalMs: 0,
+      loginTimeoutMs: 10000,
       fetchImpl: async (url) => {
         const u = String(url);
         if (u.endsWith("/internal/login/start")) {
@@ -246,12 +257,14 @@ test("重启后认领不到（助手还没跑完）时给出可读超时结论",
               ok: true,
               state: { status: "waiting" },
               account: { id: "acc-9" },
-              started_at: 200,
+              started_at: ++statusCalls === 1 ? 100 : 200,
             }),
             { status: 200 }
           );
         }
         if (u.includes("/internal/login/pending/")) {
+          claimCalls += 1;
+          now += 10001;
           return new Response(JSON.stringify({ ok: true, account_id: "" }), { status: 200 });
         }
         return new Response("{}", { status: 200 });
@@ -260,6 +273,60 @@ test("重启后认领不到（助手还没跑完）时给出可读超时结论",
   );
   const m = await hooks.auth.methods[0].authorize({});
   const r = await m.callback();
+  assert.equal(statusCalls, 2);
+  assert.equal(claimCalls, 1, "确实进入了重启后的认领路径");
   assert.equal(r.type, "failed");
   assert.doesNotMatch(r.error, /ECONNREFUSED/);
 });
+
+test("正常登录成功后确认当前账号已认领，再返回成功", async () => {
+  const seen = [];
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    pollIntervalMs: 0,
+    fetchImpl: async (url, init) => {
+      const u = new URL(String(url));
+      seen.push([u.pathname, init.method]);
+      if (u.pathname === "/internal/login/start") {
+        return new Response(JSON.stringify({ ok: true, session: "acc-9" }));
+      }
+      if (u.pathname === "/internal/login/status/acc-9") {
+        return new Response(JSON.stringify({ ok: true, state: { status: "success" }, account: { id: "acc-9" } }));
+      }
+      if (u.pathname === "/internal/login/claim/acc-9") {
+        return new Response(JSON.stringify({ ok: true, account_id: "acc-9" }));
+      }
+      throw new Error(`unexpected route ${u.pathname}`);
+    },
+  }));
+  const method = await hooks.auth.methods[0].authorize({});
+  const result = await method.callback();
+  assert.equal(result.type, "success");
+  assert.deepEqual(seen.at(-1), ["/internal/login/claim/acc-9", "POST"]);
+});
+
+for (const status of [404, 409]) {
+  test(`登录确认 ${status} 时立即失败，不继续轮询`, async () => {
+    let statusCalls = 0;
+    let claims = 0;
+    const controller = new AbortController();
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname === "/internal/login/start") return new Response(JSON.stringify({ ok: true, session: "acc-9" }));
+        if (u.pathname === "/internal/login/status/acc-9") {
+          if (++statusCalls > 1) controller.abort();
+          return new Response(JSON.stringify({ ok: true, state: { status: "success" }, account: { id: "acc-9" } }));
+        }
+        if (++claims > 1) controller.abort();
+        return new Response(JSON.stringify({ ok: false, error: "login not completed" }), { status });
+      },
+    }));
+    const method = await hooks.auth.methods[0].authorize({});
+    const result = await method.callback(undefined, { signal: controller.signal });
+    assert.equal(result.type, "failed");
+    assert.equal(result.error, "login not completed");
+    assert.equal(statusCalls, 1);
+    assert.equal(claims, 1);
+  });
+}

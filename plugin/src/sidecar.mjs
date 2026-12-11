@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ export const SIDECAR_RELEASE =
   process.env.WEBAI2API_SIDECAR_RELEASE || "plugin-v0.1.24";
 const REPO = "duruoxian/webai2api";
 const here = path.dirname(fileURLToPath(import.meta.url));
-const bundledBin = path.join(here, "..", "bin", "webai2api.exe");
+const bundledBin = path.join(here, "..", "bin", process.platform === "win32" ? "webai2api.exe" : "webai2api");
 
 async function run(bin, args, { timeoutMs = 300000 } = {}) {
   const { spawn } = await import("node:child_process");
@@ -87,35 +87,42 @@ async function downloadSidecar({ dataDir, fetchImpl, log }) {
     `https://github.com/${REPO}/releases/download/${SIDECAR_RELEASE}/webai2api-sidecar-win64.zip`;
   mkdirSync(cacheDir, { recursive: true });
   const zipPath = path.join(cacheDir, "sidecar.zip");
-  if (!existsSync(zipPath)) {
-    // 先写 .part 再改名：宿主中途退出时不会留下被当成完整的坏 zip。
-    const partPath = `${zipPath}.part`;
-    rmSync(partPath, { force: true });
-    log(`[webai2api] sidecar 未内置，下载 ${url}`);
-    await downloadTo(url, partPath, fetchImpl);
-    const head = readFileSync(partPath).subarray(0, 2).toString("latin1");
-    if (head !== "PK") {
-      rmSync(partPath, { force: true });
-      throw new Error("sidecar 下载内容不是 zip，请检查网络或代理后重试");
-    }
-    renameSync(partPath, zipPath);
-  }
-
+  const partPath = `${zipPath}.part`;
+  const stagingDir = mkdtempSync(`${cacheDir}.tmp-`);
   try {
-    await run(tarBin(), ["-xf", zipPath, "-C", cacheDir]);
-  } catch (err) {
-    // 坏包（下载被中断/代理改写了内容）删掉，下次启动重新下载。
+    if (!existsSync(zipPath)) {
+      // 先写 .part 再改名：宿主中途退出时不会留下被当成完整的坏 zip。
+      rmSync(partPath, { force: true });
+      log(`[webai2api] sidecar 未内置，下载 ${url}`);
+      await downloadTo(url, partPath, fetchImpl);
+      const head = readFileSync(partPath).subarray(0, 2).toString("latin1");
+      if (head !== "PK") {
+        throw new Error("sidecar 下载内容不是 zip，请检查网络或代理后重试");
+      }
+      renameSync(partPath, zipPath);
+    }
+
+    try {
+      await run(tarBin(), ["-xf", zipPath, "-C", stagingDir]);
+    } catch (err) {
+      throw new Error(
+        `sidecar 解压失败（需要系统 tar，Windows 10+ 自带）：${err?.message || err}`
+      );
+    }
+    if (!existsSync(path.join(stagingDir, "webai2api.exe"))) {
+      throw new Error("sidecar 解压后找不到 webai2api.exe；可设置 WEBAI2API_BIN 手动指定");
+    }
+    // tar 可能先写出 exe 再报 CRC 错误；仅在完整解压成功后发布整个目录。
+    rmSync(cacheDir, { recursive: true, force: true });
+    renameSync(stagingDir, cacheDir);
+    log(`[webai2api] sidecar 已就绪: ${exe}`);
+    return exe;
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+    // 失败的包与 .part 不可复用，下次启动重新下载。
     rmSync(zipPath, { force: true });
-    throw new Error(
-      `sidecar 解压失败（需要系统 tar，Windows 10+ 自带）：${err?.message || err}`
-    );
+    rmSync(partPath, { force: true });
   }
-  if (!existsSync(exe)) {
-    throw new Error("sidecar 解压后找不到 webai2api.exe；可设置 WEBAI2API_BIN 手动指定");
-  }
-  rmSync(zipPath, { force: true });
-  log(`[webai2api] sidecar 已就绪: ${exe}`);
-  return exe;
 }
 
 export async function resolveCmd({
@@ -188,7 +195,7 @@ async function isUsableSidecar(baseUrl, token, fetchImpl) {
   try {
     const h = await fetchImpl(`${baseUrl}/health`, pingInit({ method: "GET" }));
     if (!h.ok) return false;
-    const info = await h.json().catch(() => ({}));
+    const info = await h.json();
     if (typeof info?.version !== "string") return false;
 
     const res = await fetchImpl(
@@ -196,7 +203,7 @@ async function isUsableSidecar(baseUrl, token, fetchImpl) {
       pingInit({ method: "GET", headers: { authorization: `Bearer ${token}` } })
     );
     if (!res.ok) return false;
-    const data = await res.json().catch(() => ({}));
+    const data = await res.json();
     return data?.ok === true;
   } catch {
     return false;
@@ -233,8 +240,6 @@ async function doEnsure({
   } else if (!existsSync(tokenPath)) {
     writeFileSync(tokenPath, token, { mode: 0o600 });
   }
-  if (!token) throw new Error("webai2api: missing internal token");
-
   if (await isUsableSidecar(baseUrl, token, fetchImpl)) return { baseUrl, token };
 
   const cmd = await resolveCmd({ options, port, dataDir, fetchImpl, log });
@@ -272,6 +277,7 @@ async function doEnsure({
       child.stderr?.on("data", (chunk) => {
         stderrTail = (stderrTail + String(chunk)).slice(-2000);
       });
+      child.stderr?.unref?.();
       child.unref();
     } catch (err) {
       throw new Error(`没有可用的 spawn 实现: ${err?.message || err}`);

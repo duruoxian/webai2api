@@ -1,6 +1,5 @@
 import path from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import {
   PLATFORMS,
   PLATFORM_ORDER,
@@ -24,14 +23,9 @@ const isSidecarDown = (err) =>
     String(err?.message || err)
   );
 const SIDECAR_DOWN_TEXT = "本地服务正在启动，请稍后重试（无需操作）";
-
-// 插件目录：本地安装时 bin/webai2api.exe 随插件一起分发。
-const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-const bundledSidecar = path.join(
-  pluginDir,
-  "bin",
-  process.platform === "win32" ? "webai2api.exe" : "webai2api"
-);
+const isConnectionRefused = (err) =>
+  err?.code === "ECONNREFUSED" || err?.cause?.code === "ECONNREFUSED" ||
+  /ECONNREFUSED|Connection refused/i.test(String(err?.message || err));
 
 // 一个 sidecar 服务全部平台：模块级 promise，避免并发启动多个进程。
 const sharedSidecars = new Map();
@@ -66,21 +60,12 @@ function makeRuntime(input, options = {}) {
     }
   };
 
-  // 本地安装优先用插件自带的 sidecar。
+  // 启动程序的优先级统一交给 sidecar 解析，显式配置优先于内置程序。
   const sidecarOptions = { ...options, ...magpieOpts };
-  for (const k of ["port", "baseUrl", "token", "command", "pollIntervalMs", "loginTimeoutMs", "poolMode"]) {
+  for (const k of ["port", "baseUrl", "token", "command", "bin", "download", "pollIntervalMs", "loginTimeoutMs", "poolMode"]) {
     const v = opt(k, undefined);
     if (v !== undefined) sidecarOptions[k] = v;
   }
-  if (!sidecarOptions.command && existsSync(bundledSidecar)) {
-    sidecarOptions.command = [
-      bundledSidecar,
-      "--headless",
-      "--port",
-      String(sidecarOptions.port || 18321),
-    ];
-  }
-
   // 用最终生效的端口做键：Magpie 选项里改了 port 也不会和默认端口串实例。
   const sidecarKey = [
     input?.directory || process.cwd(),
@@ -195,7 +180,7 @@ function makeHooks(input, options = {}) {
       const data = await res.json().catch(() => ({}));
       for (const a of data.accounts || []) {
         const id = String(a.id || "");
-        if (!id || live.ids.has(id)) continue;
+        if (!id || live.ids.has(id) || a.login_pending) continue;
         // 刚创建的账号留给正在进行的登录认领。
         const born = Number(a.created_at || 0);
         if (born && now - born * 1000 < RECONCILE_FRESH_MS) continue;
@@ -299,6 +284,19 @@ function makeHooks(input, options = {}) {
         const status = data?.state?.status;
         if (status === "success") {
           const account = String(data?.account?.id || session);
+          const claimRes = await sidecarFetch({
+            baseUrl: sc.baseUrl,
+            token: sc.token,
+            path: `/internal/login/claim/${encodeURIComponent(account)}`,
+            method: "POST",
+            fetchImpl: options.fetchImpl,
+            signal,
+          });
+          const claim = await claimRes.json();
+          if (!claimRes.ok || !claim.ok) {
+            message = claim.error || "登录结果确认失败，请重新点一次登录";
+            break;
+          }
           result = successResult(account);
           break;
         }
@@ -531,8 +529,8 @@ function makeHooks(input, options = {}) {
             try {
               res = await send(init?.body);
             } catch (err) {
-              // sidecar 掉线：重启一次再重试，避免整个会话卡死到重启 Magpie。
-              if (!/ECONNREFUSED|Connection refused|fetch failed|Unable to connect/i.test(String(err?.message || err))) {
+              // 仅在连接明确未建立时重试；模糊断线可能已触发生成，不能重放。
+              if (init?.signal?.aborted || !isConnectionRefused(err)) {
                 throw err;
               }
               log(`[webai2api] sidecar 掉线，重启中：${err?.message || err}`);
@@ -544,8 +542,8 @@ function makeHooks(input, options = {}) {
             const chain = model ? fallbackChain[model] : null;
             if (!RETRYABLE.has(res.status) || !chain?.length) return res;
 
-            try { await res.body?.cancel?.(); } catch { /* ignore */ }
             for (const alt of chain) {
+              try { await res.body?.cancel?.(); } catch { /* ignore */ }
               log(`[webai2api] ${model} → ${alt}（上游 ${res.status}）`);
               const altRes = await send(JSON.stringify({ ...payload, model: alt }));
               if (!RETRYABLE.has(altRes.status)) {
@@ -561,7 +559,6 @@ function makeHooks(input, options = {}) {
                   return altRes;
                 }
               }
-              try { await altRes.body?.cancel?.(); } catch { /* ignore */ }
               res = altRes;
             }
             return res;
@@ -627,7 +624,10 @@ function makeHooks(input, options = {}) {
             account: binding.account,
             fetchImpl: options.fetchImpl,
           });
-          if (!res.ok) return fallback();
+          if (!res.ok) {
+            try { await res.body?.cancel?.(); } catch { /* ignore */ }
+            return fallback();
+          }
           const data = await res.json();
           // 只列 sidecar 真正能服务的模型（没有可用账号的平台 sidecar 不会返回；
           // 模型条数以前是「静态全量预置」，导致面板上摆着一堆选了必报错的死模型）。
@@ -644,6 +644,12 @@ function makeHooks(input, options = {}) {
               limit: { context: 131072, output: 32768 },
               tool_call: true,
               ...known,
+              api: {
+                id,
+                npm: provider?.npm || "@ai-sdk/openai-compatible",
+                url: `${sc.baseUrl}/v1`,
+                ...provider?.models?.[id]?.api,
+              },
               ...(m.limit ? { limit: m.limit } : {}),
               ...(m.capabilities?.reasoning ? { reasoning: true } : {}),
             };

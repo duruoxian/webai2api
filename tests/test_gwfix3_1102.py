@@ -43,7 +43,11 @@ def _msg(content):
 
 # ── A1：/v1/models 能力元数据 ───────────────────────────────
 
-def test_models_carry_capabilities(tmp_path):
+def test_models_carry_capabilities(tmp_path, monkeypatch):
+    from webai2api import models_config
+
+    # 使用干净的默认清单，不混入本机持久化的旧模型名。
+    monkeypatch.setattr(models_config, "config_path", lambda: tmp_path / "models.json")
     _store, registry, client, hdr = _make_admin(tmp_path)
     r = client.get("/v1/models", headers={"Authorization": "Bearer bad"})
     assert r.status_code == 401
@@ -59,13 +63,12 @@ def test_models_carry_capabilities(tmp_path):
         caps = m.get("capabilities")
         assert isinstance(caps, dict) and caps.get("output") == ["text"]
         assert isinstance(m.get("limit"), dict)
-    # 真实能力：deepseek/GLM 有图片，kimi/qwen 没有；deepseek-chat 无思考
-    assert data["deepseek-chat"]["capabilities"]["input"] == ["image", "text"]
+    # 真实能力：deepseek/GLM 有图片，kimi/qwen 没有；当前 DeepSeek V4.1 Flash 支持思考。
+    assert data["deepseek-v4.1-flash"]["capabilities"]["input"] == ["image", "text"]
     assert data["GLM-5.3"]["capabilities"]["input"] == ["image", "text"]
     assert data["kimi-k3"]["capabilities"]["input"] == ["text"]
     assert data["qwen3.7-plus"]["capabilities"]["input"] == ["text"]
-    assert data["deepseek-chat"]["capabilities"]["reasoning"]["supported"] is False
-    assert data["deepseek-reasoner"]["capabilities"]["reasoning"]["supported"] is True
+    assert data["deepseek-v4.1-flash"]["capabilities"]["reasoning"]["supported"] is True
 
 
 def test_capabilities_source_shared_with_snippet(tmp_path):

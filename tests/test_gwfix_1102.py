@@ -374,7 +374,7 @@ def test_relay_rejects_missing_token(relay_server):
     server, _rt = relay_server
     url = f"http://127.0.0.1:{server.server_port}/shutdown"
     with pytest.raises(urllib.error.HTTPError) as ei:
-        urllib.request.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=5)
+        urllib.request.urlopen(urllib.request.Request(url, data=b"", method="POST"), timeout=5)
     assert ei.value.code == 403
 
 
@@ -383,12 +383,13 @@ def test_relay_accepts_valid_token(relay_server):
     url = f"http://127.0.0.1:{server.server_port}/shutdown"
     with urllib.request.urlopen(
         urllib.request.Request(
-            url, data=b"{}", method="POST", headers={"X-Relay-Token": "tok123456"}
+            url, data=b"", method="POST", headers={"X-Relay-Token": "tok123456"}
         ),
         timeout=5,
     ) as r:
         assert r.status == 200
-    assert rt.stop.is_set()
+        assert json.loads(r.read()) == {"ok": True}
+    assert rt.stop.wait(timeout=1)
 
 
 def test_relay_body_size_limit(relay_server):

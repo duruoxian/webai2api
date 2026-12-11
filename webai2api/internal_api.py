@@ -67,6 +67,7 @@ def create_internal_router(
                 # API Key 类平台的末四位，二者都不泄露完整凭证。
                 "note": a.get("note", "") or "",
                 "created_at": float(a.get("created_at") or 0),
+                "login_pending": await run_in_threadpool(login_mgr.is_pending, a["id"]),
                 "hint": (
                     str(a.get("auth_token") or "")[-4:]
                     if a.get("provider") == "cantrust"
@@ -206,6 +207,20 @@ def create_internal_router(
             # 服务重启检测：值变化说明会话状态文件已不可信（见 STARTED_AT）
             "started_at": STARTED_AT,
         }
+
+    @router.post("/login/claim/{session}")
+    async def login_claim(session: str, request: Request):
+        """正常登录成功后显式确认，状态轮询本身不消费登录结果。"""
+        if not _authorized(request):
+            return _deny()
+        if not valid_account_id(session):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
+        acc = await run_in_threadpool(store.get_account, session)
+        if not acc:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
+        if not await run_in_threadpool(login_mgr.claim, session):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "登录尚未完成或无法认领"})
+        return {"ok": True, "account_id": session}
 
     @router.get("/login/pending/{platform}")
     async def login_pending(platform: str, request: Request):
