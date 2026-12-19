@@ -113,12 +113,32 @@ def _open_log(log_dir: str):
     raise last_exc  # type: ignore[misc]
 
 
+def _install_frozen_excepthook() -> None:
+    """窗口版 exe 的未捕获异常：写日志后退出，不再弹 traceback 对话框。"""
+    if not getattr(sys, "frozen", False):
+        return
+
+    def _hook(exc_type, exc, tb):
+        try:
+            import traceback
+
+            logging.getLogger("webai2api").error(
+                "未捕获异常: %s",
+                "".join(traceback.format_exception(exc_type, exc, tb)))
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(1)
+
+    sys.excepthook = _hook
+
+
 def main() -> None:
     log_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
     # windowed exe 下 sys.stdout/stderr 为 None，会让 uvicorn / logging 报错。
     log_handler = _open_log(log_dir)
     log_path = log_handler.baseFilename
     log_dir = os.path.dirname(log_path)
+    _install_frozen_excepthook()
 
     class _LogSink:
         """windowed exe 的 stdout/stderr 兜底：把 print 写进**轮转 handler**
@@ -193,6 +213,10 @@ def main() -> None:
     _port_arg = _arg_value("--port")
     FIXED_PORT = int(_port_arg) if _port_arg.isdigit() else 0
     INTERNAL_TOKEN = os.environ.get("WAPI_INTERNAL_TOKEN", "").strip()
+    if HEADLESS and not INTERNAL_TOKEN:
+        from webai2api.internal_token import resolve as _resolve_internal_token
+
+        INTERNAL_TOKEN = _resolve_internal_token()
 
     # 内置浏览器登录辅助模式：<exe> --login <account_id>
     if len(sys.argv) >= 3 and sys.argv[1] == "--login":

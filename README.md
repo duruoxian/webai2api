@@ -250,6 +250,11 @@ webai2api/
 
 完整发布说明见 [GitHub Releases](https://github.com/duruoxian/webai2api/releases)。
 
+**插件 v0.3.1 / sidecar 0.1.27（2026-12-19）**：修 headless 缺令牌的弹窗。
+`WAPI_INTERNAL_TOKEN` 未设置时不再抛 ValueError，改为读（或生成）`data/internal-token`；
+窗口版 exe 的未捕获异常改为写日志后退出，不再弹 traceback 对话框。
+新增 `tests/test_internal_token.py`（4 条回归）。
+
 **插件 v0.3.0 / sidecar 0.1.26（2026-12-19）**：**移除 CanTrustAI（破坏性变更）**。
 第五家的整条链路（`adapters/cantrust/`、6 个 `ct-` 模型、`ct-` 前缀、面板平台卡片、
 插件「API Key」登录分支）全部删除；默认模型数 **15 → 9**，只剩 DeepSeek / 智谱清言 /

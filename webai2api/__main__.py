@@ -32,10 +32,10 @@ def main() -> None:
         uvicorn.run("webai2api.app:create_default_app", factory=True,
                     host=args.host, port=args.port, reload=True)
     else:
-        import os
-
         from .app import create_default_app
-        token = os.environ.get("WAPI_INTERNAL_TOKEN", "").strip()
+        from .internal_token import resolve as _resolve_internal_token
+
+        token = _resolve_internal_token()
         uvicorn.run(
             create_default_app(headless=args.headless, internal_token=token),
             host=args.host,
