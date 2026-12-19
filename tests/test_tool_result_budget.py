@@ -7,7 +7,7 @@ import pytest
 
 from webai2api.adapters import tool_bridge
 from webai2api.tools.pipeline import ToolPipeline
-from webai2api.tools.profile import BUILTIN_PROFILES, validate_profile
+from webai2api.tools.profile import BUILTIN_PROFILES, ToolProfile, validate_profile
 
 TOOLS = [{
     "type": "function",
@@ -110,7 +110,7 @@ def test_missing_required_treats_bad_json_as_all_missing():
 
 
 def test_finish_sets_retry_hint():
-    pipe = ToolPipeline(BUILTIN_PROFILES["cantrust"], tools=TOOLS)
+    pipe = ToolPipeline(ToolProfile(provider="x"), tools=TOOLS)
     res = pipe.finish(
         '<<<TOOL_CALL>>>{"name":"write","arguments":{"content":"x"}}'
     )
@@ -119,7 +119,7 @@ def test_finish_sets_retry_hint():
 
 
 def test_finish_no_hint_when_complete():
-    pipe = ToolPipeline(BUILTIN_PROFILES["cantrust"], tools=TOOLS)
+    pipe = ToolPipeline(ToolProfile(provider="x"), tools=TOOLS)
     res = pipe.finish(
         '<<<TOOL_CALL>>>{"name":"write","arguments":{"filePath":"a.md"}}'
     )

@@ -114,37 +114,6 @@ test("sidecar 报登录失败时不杀窗口（留给用户完成后续认领）
   assert.equal(seen.some((u) => u.includes("/internal/login/cancel/")), false);
 });
 
-test("CanTrustAI 用 api key 建 sidecar 账号并固定请求到它", async () => {
-  const seen = {};
-  const hooks = await WebAI2API(
-    fakeInput(),
-    fixed({
-      fetchImpl: async (url, init) => {
-        seen.url = String(url);
-        seen.body = init?.body;
-        seen.headers = new Headers(init?.headers);
-        if (String(url).endsWith("/internal/accounts")) {
-          return new Response(
-            JSON.stringify({ ok: true, account: { id: "acc-2", name: "CT" } }),
-            { status: 200 }
-          );
-        }
-        return new Response("{}", { status: 200 });
-      },
-    })
-  );
-  assert.equal(hooks.auth.methods.at(-1).type, "api");
-  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test" }));
-  const payload = JSON.parse(seen.body);
-  assert.equal(payload.key, "sk-test");
-  assert.equal(payload.platform, "cantrust");
-  await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({ model: "ct-hy3" }),
-  });
-  assert.equal(seen.headers.get("x-account-id"), "acc-2");
-});
-
 test("Magpie 关闭等待窗口时不杀登录窗，提示再点一次即可认领", async () => {
   const seen = [];
   const hooks = await WebAI2API(
@@ -169,29 +138,6 @@ test("Magpie 关闭等待窗口时不杀登录窗，提示再点一次即可认�
   assert.equal(r.type, "failed");
   assert.match(r.error, /再点一次登录/);
   assert.equal(seen.some((u) => u.includes("/internal/login/cancel/")), false);
-});
-
-test("账号池模式下 CanTrustAI API Key 仍然会落到 sidecar", async () => {
-  let created = false;
-  const hooks = await WebAI2API(
-    fakeInput(),
-    fixed({
-      poolMode: true,
-      fetchImpl: async (url) => {
-        if (String(url).endsWith("/internal/accounts")) {
-          created = true;
-          return new Response(JSON.stringify({ ok: true, account: { id: "acc-ct" } }), { status: 200 });
-        }
-        return new Response("{}", { status: 200 });
-      },
-    })
-  );
-  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk-x" }));
-  await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({ model: "ct-hy3" }),
-  });
-  assert.equal(created, true);
 });
 
 test("sidecar 重启后改走认领：登录完成不需要再点一次重试", async () => {

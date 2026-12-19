@@ -1,8 +1,10 @@
 # webai2api × Magpie 插件化 实施计划（M0 + M1）
 
+> 历史文档：其中一个上游平台已于 2026-12-19 从下一版移除，相关条目已清理。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 交付一个可安装的 Magpie 供应商插件：五个网页版平台（DeepSeek / 智谱 / Kimi / 千问 / CanTrustAI）在 Magpie 中自动出现、可登录、可对话、有用量，且不需要独立启动 webai2api、不保留任何面板。
+**Goal:** 交付一个可安装的 Magpie 供应商插件：四个网页版平台（DeepSeek / 智谱 / Kimi / 千问）在 Magpie 中自动出现、可登录、可对话、有用量，且不需要独立启动 webai2api、不保留任何面板。
 
 **Architecture:** 薄插件壳（零依赖 ESM，Magpie 的 OpenCode v1 hooks）+ Python 内核 sidecar（`--headless`，只监听 127.0.0.1，新增 `/internal/*` 内部接口）。插件负责供应商声明、登录编排、请求转发、用量上报与 sidecar 生命周期；所有 UI 都复用 Magpie 原生供应商页/账号卡片，插件不含任何前端资源。
 
@@ -13,7 +15,7 @@
 ## Global Constraints
 
 - **不新增任何自建 UI**：没有 `magpie.page`、没有 `magpie.panels`、没有前端资源；登录/账号/模型/用量全部用 Magpie 原生界面。
-- 供应商 id 一律 `webai-` 前缀：`webai-deepseek`、`webai-glm`、`webai-kimi`、`webai-qwen`、`webai-cantrust`。
+- 供应商 id 一律 `webai-` 前缀：`webai-deepseek`、`webai-glm`、`webai-kimi`、`webai-qwen`。
 - 插件包名 `magpie-webai2api`，目录 `plugin/`；**运行时零 npm 依赖**（只用标准 ESM 与 `fetch`）。
 - sidecar 只绑定 `127.0.0.1`；内部 token 随机生成，经环境变量 `WAPI_INTERNAL_TOKEN` 传给 Python，**不得出现在命令行参数、日志或用户可见输出里**。
 - Python 现有 865 项测试基线不得回退；新增接口必须有单测。
@@ -536,9 +538,9 @@ git commit -m "feat(sidecar): 登录编排与账号生命周期接口"
 - Modify: `plugin/test/plugin.test.mjs`
 
 **Interfaces:**
-- 导出 `WebAI2APIDeepSeek` / `WebAI2APIGLM` / `WebAI2APIKimi` / `WebAI2APIQwen` / `WebAI2APICantrust`
+- 导出 `WebAI2APIDeepSeek` / `WebAI2APIGLM` / `WebAI2APIKimi` / `WebAI2APIQwen`
 - `provider.models(provider, { auth })` → 合并静态模型与 sidecar `/v1/models?platform=` 的结果；失败返回静态
-- 模型元数据来自 `webai2api/providers.py` 的 `PROVIDER_MODELS` / `DEFAULT_LIMITS`（DeepSeek 1000000/384000；GLM 1000000/128000；Kimi 262144/32768；Qwen 262144/65536；CanTrust 1000000/128000）
+- 模型元数据来自 `webai2api/providers.py` 的 `PROVIDER_MODELS` / `DEFAULT_LIMITS`（DeepSeek 1000000/384000；GLM 1000000/128000；Kimi 262144/32768；Qwen 262144/65536）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -549,7 +551,6 @@ test("五个插件导出都声明各自的供应商", async () => {
     [WebAI2APIGLM, "webai-glm"],
     [WebAI2APIKimi, "webai-kimi"],
     [WebAI2APIQwen, "webai-qwen"],
-    [WebAI2APICantrust, "webai-cantrust"],
   ]) {
     const hooks = await fn(fakeInput(), { baseUrl: "http://127.0.0.1:8800", token: "t" });
     const cfg = { provider: {} };
@@ -602,7 +603,7 @@ git commit -m "feat(plugin): 五个平台供应商与模型发现"
 **Interfaces:**
 - `buildAuth(platform, { sidecar, fetchImpl })` → `auth` 对象，含 `usage` 与 `action`
 - `usage(getAuth)` → `{ windows: [{name, display, aside: true, used?, amount?, limit?, unit?, resetsAt?}], balance? }`
-- `actions` 最多 2 个：`relogin`（label「重新登录」）、`checkin`（label「签到」，仅 cantrust）
+- `actions` 最多 1 个：`relogin`（label「重新登录」）
 - `action(getAuth, provider, {id})` → `{message}`；`relogin` 返回 `{message: "请在供应商行重新登录"}`（M1 不自动开窗口），`checkin` 调 `/internal/checkin`
 
 - [ ] **Step 1: 写失败测试**
@@ -620,7 +621,6 @@ test("usage 无真实额度时不伪造 used", async () => {
 
 test("checkin action 调内部接口", async () => {
   let called = "";
-  const auth = buildAuth("cantrust", { sidecar: { baseUrl: "http://x", token: "t" },
     fetchImpl: async (url) => { called = String(url); return new Response('{"ok":true,"outcome":"inactive"}', { status: 200 }); } });
   const r = await auth.action(async () => ({ type: "api", key: "k", metadata: { account: "acc-2" } }),
     {}, { id: "checkin" });
@@ -666,7 +666,7 @@ git commit -m "feat(plugin): 用量上报与账号卡片操作"
   - `callback()` 每 `pollIntervalMs`（默认 1500）轮询 `GET /internal/login/status/{session}`；
     `status === "ok"` → `{type:"success", access: session, accountId: account.name, expires: 0}`；
     `error` → `{type:"failed", error: message}`；超过 `loginTimeoutMs`（默认 180000）→ 调 cancel 并返回失败
-- `method: {type: "api", label: "API Key", placeholder}`（cantrust / 自定义站点）
+- `method: {type: "api", label: "API Key", placeholder}`（自定义站点）
 
 - [ ] **Step 1: 写失败测试**
 

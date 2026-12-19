@@ -396,7 +396,7 @@ def create_admin_router(
 
     @router.get("/providers")
     async def list_providers(request: Request):
-        """可用平台：内置五家 + 已接入的自定义站点。"""
+        """可用平台：内置四家 + 已接入的自定义站点。"""
         g = _guard(request)
         if g:
             return g
@@ -419,7 +419,7 @@ def create_admin_router(
         if b is None:
             return {"ok": False, "error": "请求格式错误"}
         prov = str(b.get("provider") or "").strip().lower()
-        # 可操作范围：内置五家 ∪ 库里出现过的自定义站点
+        # 可操作范围：内置四家 ∪ 库里出现过的自定义站点
         db_provs = set(await run_in_threadpool(store.list_providers))
         if prov not in (set(STATIC_PROVIDERS) | db_provs):
             return {"ok": False, "error": "未知平台"}
@@ -434,7 +434,7 @@ def create_admin_router(
 
         改完立即触发该平台的池刷新——GenericClientPool.refresh() 会重跑
         build_config（其中从 settings 读最新协议），运行中的客户端即刻按
-        新协议工作，无需重启程序。内置五家没有这个概念，一律拒绝。
+        新协议工作，无需重启程序。内置四家没有这个概念，一律拒绝。
         """
         g = _guard(request)
         if g:
@@ -1666,7 +1666,7 @@ def _provider_cards(store, accounts: list[dict]) -> list[dict]:
         catalog = {}
     disabled = provider_disabled_set(store)
     # 自定义站点 = 账号表 / 库里出现过的、不在内置表里的平台，排序后缀在
-    # 内置五家后面（面板卡片顺序稳定）
+    # 内置四家后面（面板卡片顺序稳定）
     seen_provs = {str(a.get("provider") or "").strip() for a in accounts}
     try:
         seen_provs |= {str(p).strip() for p in store.list_providers()}

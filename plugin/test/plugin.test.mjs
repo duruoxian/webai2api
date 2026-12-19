@@ -28,7 +28,7 @@ function fakeInput(extra = {}) {
 
 const fixed = (extra = {}) => ({ baseUrl: "http://127.0.0.1:8800", token: "test-token", ...extra });
 
-test("config 声明唯一的 webai2api 供应商，模型覆盖五个平台", async () => {
+test("config 声明唯一的 webai2api 供应商，模型覆盖四个平台", async () => {
   const hooks = await WebAI2API(fakeInput(), fixed());
   const cfg = { provider: {} };
   await hooks.config(cfg);
@@ -39,7 +39,6 @@ test("config 声明唯一的 webai2api 供应商，模型覆盖五个平台", as
   assert.ok(p.models["GLM-5.3"]);
   assert.ok(p.models["kimi-k3"]);
   assert.ok(p.models["qwen3.7-plus"]);
-  assert.ok(p.models["ct-hy3"]);
 });
 
 test("入口只导出一个插件函数与 _internal 辅助对象", () => {
@@ -50,15 +49,15 @@ test("入口只导出一个插件函数与 _internal 辅助对象", () => {
   assert.equal(typeof mod._internal.makeHooks, "function");
 });
 
-test("登录方式：四个网页登录 + CanTrustAI API Key", async () => {
+test("登录方式：四个网页登录", async () => {
   const hooks = await WebAI2API(fakeInput(), fixed());
   const methods = hooks.auth.methods;
-  assert.equal(methods.length, 5);
+  assert.equal(methods.length, 4);
   assert.deepEqual(
-    methods.filter((m) => m.type === "oauth").map((m) => m.label),
+    methods.map((m) => m.label),
     ["登录 DeepSeek 网页版", "登录 智谱清言", "登录 Kimi", "登录 通义千问"]
   );
-  assert.equal(methods.at(-1).type, "api");
+  assert.ok(methods.every((m) => m.type === "oauth"));
 });
 
 test("loader 仅在同平台账号时固定 x-account-id", async () => {
@@ -201,7 +200,7 @@ test("provider.models 失败时回退静态列表", async () => {
   );
   const models = await hooks.provider.models({ models: {} });
   assert.ok(models["deepseek-v4.1-flash"]);
-  assert.ok(models["ct-hy3"]);
+  assert.ok(models["qwen3.7-plus"]);
 });
 
 test("provider.models 合并远端目录，只收内置平台的模型", async () => {
@@ -345,22 +344,6 @@ test("对账：读不到 plugin-auth.json 时整轮跳过，绝不误删", async
     accounts: [{ id: "acc-a", provider: "deepseek", created_at: old }],
   });
   assert.deepEqual(deleted, []);
-});
-
-test("对账：CanTrustAI 按 note/末四位保留仍有效的 Key，删掉已删除的", async () => {
-  const deleted = await reconcileHarness({
-    authFile: {
-      "webai2api": { type: "oauth", access: "acc-keep", metadata: { account: "acc-keep" } },
-      "webai2api#k1": { type: "api", key: "sk-live-1234" },
-    },
-    accounts: [
-      { id: "acc-keep", provider: "chatglm", created_at: old },
-      { id: "acc-ct-live", provider: "cantrust", note: "webai2api#k1", hint: "1234", created_at: old },
-      { id: "acc-ct-old", provider: "cantrust", note: "webai2api#gone", hint: "9999", created_at: old },
-      { id: "acc-ct-anon", provider: "cantrust", note: "", hint: "", created_at: old },
-    ],
-  });
-  assert.deepEqual(deleted, ["acc-ct-old"]);
 });
 
 test("provider.models 只列 sidecar 返回的模型（没有账号的平台不占位）", async () => {

@@ -1,16 +1,15 @@
-"""ToolProfile：内置 5 份、覆盖校验、注册表热加载。"""
+"""ToolProfile：内置 4 份、覆盖校验、注册表热加载。"""
 from __future__ import annotations
 
 from webai2api.tools import registry
 
 
-def test_builtin_profiles_cover_five_providers():
+def test_builtin_profiles_cover_four_providers():
     from webai2api.tools.profile import BUILTIN_PROFILES
 
-    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen", "cantrust"}
+    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen"}
     assert BUILTIN_PROFILES["deepseek"].mode == "native"
     assert BUILTIN_PROFILES["qwen"].format == "tag"
-    assert BUILTIN_PROFILES["cantrust"].format == "marker"
     assert all(p.max_calls >= 1 for p in BUILTIN_PROFILES.values())
 
 
@@ -26,9 +25,9 @@ def test_validate_profile_rejects_bad_mode():
 def test_validate_profile_accepts_partial_override():
     from webai2api.tools.profile import validate_profile
 
-    p = validate_profile("cantrust", {"format": "tag", "max_calls": 2})
+    p = validate_profile("mysite", {"format": "tag", "max_calls": 2})
     assert p is not None and p.format == "tag" and p.max_calls == 2
-    assert p.provider == "cantrust"
+    assert p.provider == "mysite"
 
 
 def test_missing_file_falls_back_to_builtin(tmp_path, monkeypatch):

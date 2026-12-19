@@ -183,7 +183,7 @@ class OpenAICompatClient:
 
         历史压平时不能把调用丢掉：工具调用轮的 assistant.content 往往为空，
         只写正文模型就看不到「自己上一轮请求了什么」，后面的工具结果失去
-        归属，实测会原地重发同一个调用（chatglm/cantrust 压平的同款教训）。
+        归属，实测会原地重发同一个调用（chatglm 压平的同款教训）。
         marker/dsml 有 tool_bridge 现成渲染器，tag/json 在此补齐。
         """
         fmt = profile.format if profile.format in ("dsml", "tag", "marker", "json") else "marker"

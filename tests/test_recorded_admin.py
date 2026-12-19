@@ -303,7 +303,7 @@ def test_create_rejects_duplicate_recording_provider(tmp_path):
 
 def test_create_rejects_builtin_name(tmp_path):
     _store, _registry, client = _make(tmp_path)
-    for prov in ("deepseek", "chatglm", "kimi", "qwen", "cantrust"):
+    for prov in ("deepseek", "chatglm", "kimi", "qwen"):
         res = _create(client, prov=prov)
         assert res["ok"] is False
         assert "内置平台" in res["error"]

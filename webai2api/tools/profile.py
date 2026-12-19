@@ -1,7 +1,7 @@
 """工具层声明式配置（ToolProfile）。
 
 把「注入哪种格式 / 解析接受哪些格式 / 工具结果回填什么形状」从各适配器里
-抽出来，一个 provider 一份。代码内置 5 份，``data/tool_profiles.json`` 可
+抽出来，一个 provider 一份。代码内置 4 份，``data/tool_profiles.json`` 可
 覆盖字段或新增平台。
 
 两个关键设计：
@@ -66,7 +66,7 @@ class ToolProfile:
     prompt_template: str = ""
 
 
-# 内置 5 份：accept 按各客户端**当前实际**的解析参数对齐，保证迁移不改变
+# 内置 4 份：accept 按各客户端**当前实际**的解析参数对齐，保证迁移不改变
 # 「哪些格式会被认」——想放宽是新版本的决定，不该混在重构里悄悄发生。
 BUILTIN_PROFILES: dict[str, ToolProfile] = {
     "deepseek": ToolProfile(
@@ -89,10 +89,6 @@ BUILTIN_PROFILES: dict[str, ToolProfile] = {
         provider="qwen", format="tag", result="tag",
         accept=("tag", "marker", "json"), result_budget=12000,
         tool_line_style="json", prompt_template="qwen_hermes",
-    ),
-    "cantrust": ToolProfile(
-        provider="cantrust", format="marker", result="tag",
-        accept=("marker", "json"), inject_scope="request", result_budget=16000,
     ),
 }
 

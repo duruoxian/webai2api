@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from webai2api.tools.profile import BUILTIN_PROFILES
+from webai2api.tools.profile import BUILTIN_PROFILES, ToolProfile
 from webai2api.tools.prompts import local_facts, render_tools_prompt
 
 TOOLS = [{
@@ -20,7 +20,8 @@ TOOLS = [{
 
 
 def test_marker_profile_contains_exact_example():
-    out = render_tools_prompt(TOOLS, BUILTIN_PROFILES["cantrust"])
+    # 未知/自定义站点的安全默认就是 marker（ToolProfile 默认值）
+    out = render_tools_prompt(TOOLS, ToolProfile(provider="x"))
     assert '<<<TOOL_CALL>>>{"name":"tool_name","arguments":{"param":"value"}}' in out
     assert "read_file(path:string): 读文件" in out
 
@@ -52,7 +53,7 @@ def test_dsml_profile_has_cdata_example():
 
 
 def test_one_call_per_turn_rule_toggle():
-    p = replace(BUILTIN_PROFILES["cantrust"], one_call_per_turn=False)
+    p = replace(ToolProfile(provider="x"), one_call_per_turn=False)
     assert "EXACTLY ONE" not in render_tools_prompt(TOOLS, p)
 
 
@@ -62,9 +63,9 @@ def test_empty_tools_returns_empty_string():
                                BUILTIN_PROFILES["kimi"]) == ""
 
 
-def test_cantrust_prompt_matches_legacy_text():
-    """迁移等价性：本机事实块之后，其余与迁移前客户端手写提示词一字不差。"""
-    out = render_tools_prompt(TOOLS, BUILTIN_PROFILES["cantrust"])
+def test_marker_prompt_text():
+    """marker 通用模板的整段文案：本机事实块之后是固定规则 + 工具清单。"""
+    out = render_tools_prompt(TOOLS, ToolProfile(provider="x"))
     expected = (
         "You have access to tools. To call a tool, output EXACTLY ONE line "
         "in this format and nothing else:\n"
@@ -88,7 +89,7 @@ def test_local_facts_bans_sandbox_narrative():
     for banned in ["隔离环境", "环境的文件区", "请你自己下载", "无法访问 C 盘/D 盘"]:
         assert banned in facts, f"必须点名禁止「{banned}」"
     # 所有平台（具名模板 + 通用模板）都必须带上
-    for prov in ("chatglm", "kimi", "qwen", "cantrust", "deepseek"):
+    for prov in ("chatglm", "kimi", "qwen", "deepseek"):
         out = render_tools_prompt(TOOLS, BUILTIN_PROFILES[prov])
         if out:
             assert "本机事实" in out, f"{prov} 缺少本机事实块"

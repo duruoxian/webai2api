@@ -31,7 +31,7 @@ For people already using Magpie to route models and agents.
    - Command line: `magpie plugin add https://github.com/duruoxian/webai2api`
    - UI: Magpie → **Plugins** → **Discover** → **Have one in mind?** → `github:duruoxian/webai2api` → Install
 3. The first use downloads a ~39 MB local sidecar once; later starts reuse it.
-4. In Magpie → **Providers** → `webai2api` → **Sign in** → pick a site (DeepSeek / Zhipu / Kimi / Qwen). The login uses an embedded WebView2 window, not your daily browser; for CanTrustAI pick **API Key** and paste one.
+4. In Magpie → **Providers** → `webai2api` → **Sign in** → pick a site (DeepSeek / Zhipu / Kimi / Qwen). The login uses an embedded WebView2 window, not your daily browser.
 5. In Magpie → **Agent**, pick `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
 
 No separate panel, tray icon or standalone proxy process: accounts, models and usage are all in Magpie's UI.
@@ -55,7 +55,7 @@ See [plugin/README.md](plugin/README.md) for the provider, sign-in and model det
 
 ## Features
 
-- **Multi-platform**: DeepSeek web, Zhipu chatglm.cn, Kimi (kimi.com), Qwen (chat.qwen.ai) — 10 models
+- **Multi-platform**: DeepSeek web, Zhipu chatglm.cn, Kimi (kimi.com), Qwen (chat.qwen.ai) — 9 models
 - **Multi-account**: independent credentials per account, pooled and rotated; does not touch your own browser sessions
 - **Multi-key**: issue separate API keys per client/use case; enable, disable or delete at any time
 - **Tool calling**: supported on all four platforms — opencode, Claude Code and ZCode agents can read/write files and run commands

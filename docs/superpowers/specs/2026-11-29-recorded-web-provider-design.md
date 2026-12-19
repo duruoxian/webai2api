@@ -1,5 +1,7 @@
 # 录制式网页版站点接入（Recorded Web Provider）— 设计文档
 
+> 历史文档：其中一个上游平台已于 2026-12-19 从下一版移除，相关条目已清理。
+
 日期：2026-11-29 ｜ 状态：待用户审阅 ｜ 作者：ZCode（全权委托批次）
 前置侦察：本文所有"现状"均经代码核实（路径:行号见文中）。
 
@@ -18,7 +20,7 @@
 ## 1. 现状地基（侦察结论）
 
 - **Transport 契约**（transport.py:70-85）：三方法 `login/ensure_session/send` + dict 事件（text/reasoning/native_tool_calls/finish）；`GenericPseudoClient`（:95-238）把 Transport 包成池客户端并自动挂模型自报。
-- **伪桥接管线现成**：ToolProfile `inject_scope="request"`（tools/profile.py:52-54，cantrust 先例）+ `pipe.feed` 扣留（唯一用例 openai_compat/client.py:463）。
+- **伪桥接管线现成**：ToolProfile `inject_scope="request"`（tools/profile.py:52-54）+ `pipe.feed` 扣留（唯一用例 openai_compat/client.py:463）。
 - **注册表缺口**：`_ensure_pool`（providers.py:252-268）对非内置平台一律走 openai_compat（强依赖 base_url，缺即 raise）——**这是唯一必须动核心的位置**。
 - **账号存储**：accounts 表有现成 `profile` JSON 列（store.py:18-37）；`add_account` 只收 7 个固定键，profile 需二段写或扩 1 键。
 - **捕获资产为零**；playwright 1.64.0 在 venv 但不在 pyproject、spec 显式 excludes（spec:88）、CI `pip install -e .` 不会带上。

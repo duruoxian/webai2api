@@ -2,11 +2,11 @@
 
 # webai2api for Magpie
 
-<p align="center">Use DeepSeek, GLM, Kimi, Qwen and CanTrustAI web accounts in [Magpie](https://usemagpie.ai) — one local headless sidecar, no separate panel.</p>
+<p align="center">Use DeepSeek, GLM, Kimi and Qwen web accounts in [Magpie](https://usemagpie.ai) — one local headless sidecar, no separate panel.</p>
 
 > Community project. Not affiliated with Magpie or the upstream AI websites, and not reviewed by Magpie. Use at your own risk and for personal use only.
 
-This plugin turns the web versions of five AI services into one Magpie provider, `webai2api`.
+This plugin turns the web versions of four AI services into one Magpie provider, `webai2api`.
 Sign in to each website from the provider's **Sign in** menu; models, accounts and usage appear in
 Magpie's native UI. The sidecar that speaks to each website starts automatically and listens only
 on `127.0.0.1`.
@@ -27,18 +27,16 @@ Then, in Magpie:
 1. Open the `webai2api` provider and pick **Sign in → 登录 DeepSeek / 智谱清言 / Kimi / 通义千问**.
    A local login window (embedded WebView2, not your daily browser) opens for that website; when
    it finishes, Magpie creates the account and refreshes the model list.
-2. For CanTrustAI, pick **Sign in → CanTrustAI API Key** and paste a key — the plugin creates the
-   matching sidecar account.
-3. Call models as `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
+2. Call models as `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
 
 No separate reverse-proxy process, tray icon or admin panel is needed. The plugin starts the
-sidecar on demand and reuses one instance for all five websites. A finished sign-in survives
+sidecar on demand and reuses one instance for all four websites. A finished sign-in survives
 Magpie restarts; if the wait panel closes early, finish the login window and click **Sign in**
 once more — the account is claimed without signing in again.
 
 ## Providers and models
 
-The plugin registers a single provider, `webai2api`, whose model list covers all five websites:
+The plugin registers a single provider, `webai2api`, whose model list covers all four websites:
 
 | Website | Models |
 | --- | --- |
@@ -46,9 +44,8 @@ The plugin registers a single provider, `webai2api`, whose model list covers all
 | 智谱清言 | `GLM-5.3`, `GLM-5.3-Flash` |
 | Kimi | `kimi-k3`, `kimi-k2.8`, `kimi-k2.6` |
 | 通义千问 | `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` |
-| CanTrustAI | `ct-deepseek-v4.1-flash` and five more |
 
-The **Sign in** menu offers one entry per website (plus an API-key entry for CanTrustAI), so one
+The **Sign in** menu offers one entry per website, so one
 provider row holds accounts from different websites; each account is routed to its own website.
 New upstream models come from the sidecar catalogue (`data/models.json`), so adding a model does
 not require a plugin change. `variants` / `tag` in that file become Magpie reasoning levels and

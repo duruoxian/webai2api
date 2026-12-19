@@ -143,22 +143,13 @@ function makeHooks(input, options = {}) {
     }
     if (!isPlainObject(data)) return null;
     const ids = new Set(); // oauth 账号在 sidecar 的 id（metadata.account）
-    const apiKeys = new Set(); // Magpie 侧的 auth key（note 对账）
-    const apiHints = new Set(); // API Key 末四位（老账号兜底）
     for (const [key, entry] of Object.entries(data)) {
       if (String(key).split("#")[0] !== COMBINED_ID) continue;
       if (!isPlainObject(entry)) continue;
       const account = String(entry?.metadata?.account || "").trim();
       if (account) ids.add(account);
-      if (entry.type === "api" && typeof entry.key === "string") {
-        const k = entry.key.trim();
-        if (k) {
-          apiKeys.add(key);
-          if (k.length >= 4) apiHints.add(k.slice(-4));
-        }
-      }
     }
-    return { ids, apiKeys, apiHints };
+    return { ids };
   };
 
   const reconcileAccounts = async (sc) => {
@@ -184,13 +175,6 @@ function makeHooks(input, options = {}) {
         // 刚创建的账号留给正在进行的登录认领。
         const born = Number(a.created_at || 0);
         if (born && now - born * 1000 < RECONCILE_FRESH_MS) continue;
-        if (String(a.provider || "") === "cantrust") {
-          const note = String(a.note || "");
-          const hint = String(a.hint || "");
-          if (note && live.apiKeys.has(note)) continue;
-          if (!note && hint && live.apiHints.has(hint)) continue;
-          if (!note && !hint) continue; // 老账号无从判断，保留
-        }
         const del = await sidecarFetch({
           baseUrl: sc.baseUrl,
           token: sc.token,
@@ -395,35 +379,9 @@ function makeHooks(input, options = {}) {
 
   // Magpie 账号 → sidecar 账号。返回 { account, platform }：
   // - 账号池模式：都不固定，交给 sidecar 按模型选池；
-  // - oauth 登录：metadata.platform 记录这是哪个平台的账号；
-  // - api key（CanTrustAI）：首次使用时在 sidecar 建账号（同 key 幂等）。
+  // - oauth 登录：metadata.platform 记录这是哪个平台的账号。
   const ensureAccount = async (auth) => {
     const platform = String(auth?.metadata?.platform || "").toLowerCase();
-    // API Key 账号（CanTrustAI）必须先落到 sidecar，否则账号池模式下列表里没有它。
-    if (auth?.type === "api" && auth.key) {
-      const sc = await getSidecar();
-      // note 记 Magpie 的 auth key：Magpie 删掉这个 Key 后，对账能认出这个副本。
-      let note = "";
-      try {
-        const k = String(input?.magpie?.account?.(COMBINED_ID) || "");
-        if (k.split("#")[0] === COMBINED_ID) note = k;
-      } catch {
-        // 拿不到 scope 也不影响建号
-      }
-      const res = await sidecarFetch({
-        baseUrl: sc.baseUrl,
-        token: sc.token,
-        path: "/internal/accounts",
-        method: "POST",
-        body: { platform: "cantrust", name: PLATFORMS.cantrust.name, key: auth.key, note },
-        fetchImpl: options.fetchImpl,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `sidecar ${res.status}`);
-      }
-      return { account: String(data.account.id), platform: "cantrust" };
-    }
     if (poolMode) return { account: "", platform: "" };
     if (auth?.metadata?.account) {
       return { account: String(auth.metadata.account), platform };
@@ -432,18 +390,11 @@ function makeHooks(input, options = {}) {
     return { account: "", platform };
   };
 
-  const methods = [
-    ...PLATFORM_ORDER.filter((p) => p !== "cantrust").map((platform) => ({
-      type: "oauth",
-      label: `登录 ${PLATFORMS[platform].name}`,
-      authorize: (_inputs, { signal } = {}) => startLogin(platform, signal),
-    })),
-    {
-      type: "api",
-      label: "CanTrustAI API Key",
-      placeholder: "sk-…",
-    },
-  ];
+  const methods = PLATFORM_ORDER.map((platform) => ({
+    type: "oauth",
+    label: `登录 ${PLATFORMS[platform].name}`,
+    authorize: (_inputs, { signal } = {}) => startLogin(platform, signal),
+  }));
 
   return {
     config: async (cfg) => {
@@ -635,7 +586,7 @@ function makeHooks(input, options = {}) {
           for (const m of data?.data || []) {
             const id = String(m?.id || "").trim();
             if (!id) continue;
-            // 只收五个内置平台的模型，别把自定义站点混进这个供应商。
+            // 只收四个内置平台的模型，别把自定义站点混进这个供应商。
             if (!platformForModel(id)) continue;
             // 以 sidecar 元数据为准；静态定义只用来补显示名/档位。
             const known = staticModelEntry(id) || {};

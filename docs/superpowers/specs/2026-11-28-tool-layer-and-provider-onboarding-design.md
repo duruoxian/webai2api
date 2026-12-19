@@ -1,12 +1,14 @@
 # 工具适配层与站点接入规范
 
+> 历史文档：其中一个上游平台已于 2026-12-19 从下一版移除，相关条目已清理。
+
 - 日期：2026-11-28
 - 状态：待评审
 - 目标版本：0.2.0
 
 ## 1. 背景
 
-当前接入 5 个上游（deepseek / chatglm / kimi / qwen / cantrust），工具调用能力分别落在：
+当前接入 4 个上游（deepseek / chatglm / kimi / qwen），工具调用能力分别落在：
 
 | 位置 | 行数 | 工具实现方式 |
 |---|---|---|
@@ -14,7 +16,6 @@
 | `adapters/chatglm/client.py` | 1711 | 伪桥接 + 上游服务端原生 tool_calls part |
 | `adapters/kimi/client.py` | 1607 | 伪桥接（DSML 优先） |
 | `adapters/qwen/client.py` | 1551 | 伪桥接（Hermes `<tool_call>` 标签） |
-| `adapters/cantrust/client.py` | 379 | 伪桥接（`<<<TOOL_CALL>>>` 标记） |
 | `adapters/tool_bridge.py` | 1221 | 共享原语（解析/清洗/扣留/渲染） |
 
 `tool_bridge` 已是格式无关的共享库，但**注入提示、格式选择、流式接线、多轮增量**四件事仍在各客户端手写。后果：接入一个新站点等于复制约 700 行接线代码，且同一处 bug 要修五遍。
@@ -179,7 +180,6 @@ class ToolProfile:
 | chatglm | pseudo | marker | tag | 1 | 优先采用服务端原生 tool_calls part |
 | kimi | pseudo | dsml | dsml | 1 | DSML 优先，marker 兜底 |
 | qwen | pseudo | tag | tag | 1 | Hermes `<tool_call>` |
-| cantrust | pseudo | marker | tag | 1 | 纯标记桥接 |
 
 ### 7.3 数据覆盖
 
@@ -250,14 +250,13 @@ idle ──prepare()──▶ preparing ──feed()*──▶ streaming ──f
 | 阶段 | 内容 | 风险 |
 |---|---|---|
 | 0 | 新增 `ToolProfile` / `ToolPipeline` / profile 注册表 / 一致性测试，**不改任何客户端** | 低 |
-| 1 | cantrust 迁移（379 行，最小） | 低 |
-| 2 | qwen 迁移（`<tool_call>` 标签） | 中 |
-| 3 | kimi 迁移（DSML + marker 兜底） | 中 |
-| 4 | chatglm 迁移（marker + 服务端原生 part 优先） | 中 |
-| 5 | deepseek 包 native 模式，随后删除与 `tool_bridge` 重复的 DSML 解析副本 | 高，见 10.1 |
-| 6 | 新站点模板 `docs/adding-a-provider.md` + Transport 骨架生成脚本 | 低 |
+| 1 | qwen 迁移（`<tool_call>` 标签） | 中 |
+| 2 | kimi 迁移（DSML + marker 兜底） | 中 |
+| 3 | chatglm 迁移（marker + 服务端原生 part 优先） | 中 |
+| 4 | deepseek 包 native 模式，随后删除与 `tool_bridge` 重复的 DSML 解析副本 | 高，见 10.1 |
+| 5 | 新站点模板 `docs/adding-a-provider.md` + Transport 骨架生成脚本 | 低 |
 
-阶段 5 的前置条件：先写出「新旧双跑对比」测试，同一输入下两条路径输出 diff 为零，才允许切换。
+阶段 4 的前置条件：先写出「新旧双跑对比」测试，同一输入下两条路径输出 diff 为零，才允许切换。
 
 ## 10. 风险
 
@@ -285,7 +284,7 @@ idle ──prepare()──▶ preparing ──feed()*──▶ streaming ──f
 
 1. 新站点只需 Transport（3 必需方法）+ 一条 profile，即可完成工具调用与模型暴露。
 2. 5 个现有 provider 全部走 ToolPipeline，`tool_bridge` 中的格式解析不再被客户端直接调用。
-3. 四份重复的实现（kimi / chatglm / qwen / cantrust 的注入与接线）删除，客户端只保留传输与站点特例。
+3. 四份重复的实现（kimi / chatglm / qwen 的注入与接线）删除，客户端只保留传输与站点特例。
 4. `data/tool_profiles.json` 改动后热生效，无需重启。
 5. 新增站点后 `/v1/models` 自动包含其模型，`/admin` 显示来源。
 6. 全量测试绿，golden 回放一致。

@@ -27,7 +27,7 @@ TOOLS = [{
     },
 }]
 
-PSEUDO = ["kimi", "chatglm", "qwen", "cantrust"]
+PSEUDO = ["kimi", "chatglm", "qwen"]
 
 MARKER_OK = '<<<TOOL_CALL>>>{"name":"write","arguments":{"filePath":"a.md"}}'
 BARE_JSON = '{"name":"write","arguments":{"filePath":"a.md"}}'

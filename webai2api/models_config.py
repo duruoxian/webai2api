@@ -32,12 +32,8 @@ DEFAULT_CONFIG: dict = {
         "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
         "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
         "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
-        "cantrust": [
-            "ct-deepseek-v4.1-flash", "ct-glm-5.3-flash", "ct-claude-haiku-5.5",
-            "ct-gpt-6-luna", "ct-mimo-v2.6-flash", "ct-hy3",
-        ],
     },
-    # 对外模型名 → 上游内部模型 ID（kimi 需要；qwen/chatglm/deepseek 原样透传，cantrust 由适配器映射）。
+    # 对外模型名 → 上游内部模型 ID（kimi 需要；qwen/chatglm/deepseek 原样透传）。
     "internal_map": {},
     # 别名 → 对外模型名（如 "latest" → "kimi-k3"）。
     "aliases": {},
@@ -47,7 +43,6 @@ DEFAULT_CONFIG: dict = {
         "chatglm": "GLM-5.3",
         "kimi": "kimi-k3",
         "qwen": "qwen3.7-plus",
-        "cantrust": "ct-deepseek-v4.1-flash",
     },
     # 模型能力/档位元数据：模型名 → {variants, tag, free, rate}。
     # 只给真正支持 reasoning_effort 的模型声明 variants；新增模型只改这里。
@@ -60,7 +55,6 @@ DEFAULT_CONFIG: dict = {
     },
     # 前缀 → provider（与 providers.MODEL_PREFIXES 保持一致）。
     "prefixes": [
-        ["ct-", "cantrust"],
         ["glm", "chatglm"],
         ["kimi", "kimi"],
         ["moonshot", "kimi"],
@@ -71,7 +65,6 @@ DEFAULT_CONFIG: dict = {
 
 # 前缀 → provider（与 providers.MODEL_PREFIXES 保持一致，外置后可独立扩充）。
 DEFAULT_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("ct-", "cantrust"),
     ("glm", "chatglm"),
     ("kimi", "kimi"),
     ("moonshot", "kimi"),

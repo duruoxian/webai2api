@@ -65,7 +65,7 @@ await ok("combined provider config and model hook use the mock sidecar", async (
     await hooks.config(cfg);
     assert.deepEqual(Object.keys(cfg.provider), ["webai2api"]);
     assert.equal(cfg.provider.webai2api.npm, "@ai-sdk/openai-compatible");
-    for (const model of [id, "GLM-5.3", "kimi-k3", "qwen3.7-plus", "ct-hy3"]) {
+    for (const model of [id, "GLM-5.3", "kimi-k3", "qwen3.7-plus"]) {
       assert.ok(cfg.provider.webai2api.models[model], `missing combined model: ${model}`);
     }
     const models = await hooks.provider.models({ models: {} });

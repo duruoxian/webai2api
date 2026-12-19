@@ -63,23 +63,19 @@ def create_internal_router(
                 "name": a.get("name", ""),
                 "enabled": bool(a.get("enabled")),
                 "health": a.get("health", "") or "",
-                # note 记账号在 Magpie 侧对应的 auth key（对账用）；hint 只给
-                # API Key 类平台的末四位，二者都不泄露完整凭证。
+                # note 记账号在 Magpie 侧对应的 auth key（对账用）；hint 保留
+                # 字段名但恒为空串（旧插件按字段名读取，响应形状不变）。
                 "note": a.get("note", "") or "",
                 "created_at": float(a.get("created_at") or 0),
                 "login_pending": await run_in_threadpool(login_mgr.is_pending, a["id"]),
-                "hint": (
-                    str(a.get("auth_token") or "")[-4:]
-                    if a.get("provider") == "cantrust"
-                    else ""
-                ),
+                "hint": "",
                 "today_requests": int(store.get_stat(a.get("id", ""), today, "requests") or 0),
             })
         return {"ok": True, "accounts": out}
 
     @router.post("/accounts")
     async def create_account(request: Request):
-        """API Key 类平台（CanTrustAI）建账号：同 key 幂等，不返回 key。"""
+        """面板/插件建号：同 key 幂等，不返回 key。"""
         if not _authorized(request):
             return _deny()
         body = await _body(request)
@@ -269,7 +265,7 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
     async def checkin(request: Request):
         if not _authorized(request):
             return _deny()
-        # M1：五家网页版暂无统一签到接口；先返回 inactive，有活动再实现。
+        # M1：四家网页版暂无统一签到接口；先返回 inactive，有活动再实现。
         return {"ok": True, "outcome": "inactive"}
 
     @router.post("/refresh")

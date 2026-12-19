@@ -11,7 +11,7 @@
 
 工具行有四种写法（``profile.tool_line_style``），按平台训练格式选：
 
-- ``compact``：``- name(arg:type): desc``（cantrust / 通用）
+- ``compact``：``- name(arg:type): desc``（通用/自定义站点）
 - ``verbose``：``- name: desc`` + 缩进参数行（kimi / 智谱）
 - ``json``：每行一个原始 JSON schema（千问，Qwen-Agent 官方模板同款）
 """

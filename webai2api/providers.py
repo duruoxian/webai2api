@@ -9,7 +9,6 @@ from .adapters.deepseek.pool import build_pool as build_deepseek_pool
 from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
 from .adapters.qwen.pool import build_pool as build_qwen_pool
-from .adapters.cantrust.pool import build_pool as build_cantrust_pool
 from .adapters.openai_compat.pool import build_pool as build_compat_pool
 from .store import Store
 from . import models_config
@@ -25,14 +24,12 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 262_144, "output": 32_768},
     "qwen": {"context": 262_144, "output": 65_536},
-    "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 MAX_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 131_072, "output": 32_768},
     "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 1_000_000, "output": 65_536},
     "qwen": {"context": 1_000_000, "output": 65_536},
-    "cantrust": {"context": 1_000_000, "output": 128_000},
 }
 
 # 每个 provider 的默认模型清单（账号侧没配置时的兜底）。
@@ -44,15 +41,10 @@ PROVIDER_MODELS: dict[str, list[str]] = {
     "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
     "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
     "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
-    "cantrust": [
-        "ct-deepseek-v4.1-flash", "ct-glm-5.3-flash", "ct-claude-haiku-5.5",
-        "ct-gpt-6-luna", "ct-mimo-v2.6-flash", "ct-hy3",
-    ],
 }
 
 # 模型名前缀 → provider（代码内兜底；运行时以 data/models.json 的 prefixes 为准）。
 MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("ct-", "cantrust"),
     ("glm", "chatglm"),
     ("kimi", "kimi"),
     ("moonshot", "kimi"),
@@ -62,12 +54,12 @@ MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
 
 DEFAULT_PROVIDER = "deepseek"
 
-# 对外可用的平台：DeepSeek / 智谱 / Kimi / 千问 / CanTrustAI。
+# 对外可用的平台：DeepSeek / 智谱 / Kimi / 千问。
 # Kimi 走网页版 Connect 协议；千问走每个账号一个隐藏 WebView2 中继（绕阿里风控）。
 # 这些是「内置适配器」，需要专门代码；用户自定义的 OpenAI 兼容站点走
 # openai_compat 通用池，不在这里。
 STATIC_PROVIDERS: tuple[str, ...] = (
-    "deepseek", "chatglm", "kimi", "qwen", "cantrust",
+    "deepseek", "chatglm", "kimi", "qwen",
 )
 PUBLIC_PROVIDERS: tuple[str, ...] = STATIC_PROVIDERS
 
@@ -77,7 +69,6 @@ PROVIDER_META: dict[str, tuple[str, str]] = {
     "chatglm": ("智谱清言", "https://chatglm.cn"),
     "kimi": ("Kimi", "https://www.kimi.com"),
     "qwen": ("通义千问", "https://chat.qwen.ai"),
-    "cantrust": ("CanTrustAI", "https://www.cantrustai.xyz"),
 }
 
 # 平台级启停开关的设置键：值为 JSON 数组（被停用的 provider 名单），
@@ -122,7 +113,7 @@ def set_provider_enabled(store, provider: str, enabled: bool) -> None:
 # 自定义站点工具协议的设置键：值为 JSON 对象 {provider: proto}，
 # 存 KV settings 表。三态：auto（原生优先+文本兜底，现状）/ pseudo
 # （强制伪桥接：不给上游发 tools，协议注 system、回复文本解析）/ native
-# （纯透传）。内置五家没有这个概念（它们各有自己的工具链路）。
+# （纯透传）。内置四家没有这个概念（它们各有自己的工具链路）。
 COMPAT_TOOL_PROTO_KEY = "compat_tool_proto"
 
 # 合法取值（读侧回退与写侧校验共用一份）
@@ -234,13 +225,11 @@ class ProviderRegistry:
         self.chatglm = build_chatglm_pool(store, logger)
         self.kimi = build_kimi_pool(store, logger)
         self.qwen = build_qwen_pool(store, logger)
-        self.cantrust = build_cantrust_pool(store, logger)
         self._pools: dict[str, GenericClientPool] = {
             "deepseek": self.deepseek,
             "chatglm": self.chatglm,
             "kimi": self.kimi,
             "qwen": self.qwen,
-            "cantrust": self.cantrust,
         }
         # 自定义站点：库里出现过、但不在内置表里的 provider，按需建通用池
         for prov in self._db_providers():
@@ -307,7 +296,7 @@ class ProviderRegistry:
         self._ensure_pool(provider)
 
     def available_providers(self) -> list[str]:
-        """当前已建池的平台（内置五家 + 已接入的自定义站点）。"""
+        """当前已建池的平台（内置四家 + 已接入的自定义站点）。"""
         return sorted(self._pools)
 
     def is_disabled(self, prov: str) -> bool:

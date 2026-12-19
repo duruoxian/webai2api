@@ -31,7 +31,7 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
    - 命令行：`magpie plugin add https://github.com/duruoxian/webai2api`
    - 界面：Magpie →「插件」→「发现」→ 底部「已有想装的？」→ 填 `github:duruoxian/webai2api` → 安装
 3. 首次使用会自动下载约 39 MB 的本地 sidecar，之后复用，不用再下。
-4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问）。登录用内嵌 WebView2 窗口，不碰你日常浏览器；CanTrustAI 选「API Key」粘贴 key。
+4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问）。登录用内嵌 WebView2 窗口，不碰你日常浏览器。
 5. 在「Agent」页给 ZCode / Claude Code / opencode 选 `webai2api/<模型>`，例如 `webai2api/deepseek-v4.1-flash`。
 
 没有独立面板、托盘或单独的反代进程；账号、模型、用量都在 Magpie 原生界面里。
@@ -55,10 +55,10 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 
 ## 功能
 
-- **多平台**：DeepSeek 网页版、智谱清言（chatglm.cn）、Kimi（kimi.com）、通义千问（chat.qwen.ai）、CanTrustAI（API 网关），共十六个模型
+- **多平台**：DeepSeek 网页版、智谱清言（chatglm.cn）、Kimi（kimi.com）、通义千问（chat.qwen.ai），共九个模型
 - **多账号**：每个账号一套独立登录凭证，轮询调度，互不冲突，也不影响你自己浏览器的登录
 - **多 API Key**：给不同客户端/用途发不同的 Key，可随时启用、停用、删除
-- **工具调用**：全平台支持——opencode、Claude Code、ZCode 等编码代理接进来能读写文件、跑命令（CanTrustAI 经伪工具调用桥接实现）
+- **工具调用**：全平台支持——opencode、Claude Code、ZCode 等编码代理接进来能读写文件、跑命令
 - **图片输入**：DeepSeek 与 GLM 支持在消息里附带图片（自动上传到对应平台）
 - **用量统计**：按模型、账号、Key 统计输入/输出 token
 - **中文面板**：桌面版在 `/admin` 可视化管理账号、Key、用量；插件版直接用 Magpie 的供应商 / Agent 页面
@@ -93,30 +93,6 @@ python -m venv .venv
 pip install -e .
 python -m webai2api            # 默认 http://127.0.0.1:8800
 ```
-
-## CanTrustAI（API 网关，无需网页登录）
-
-CanTrustAI（`api.cantrustai.xyz`）是 OpenAI 兼容网关，有 6 个免费文本模型。
-它的 API 原生不支持工具调用（拒绝空 content 和 `role=tool`），webai2api 通过
-伪工具调用桥接（`tool_bridge`）让它也能跑 ZCode / Claude Code 的工具链。
-
-**接入步骤：**
-
-1. 在 cantrustai.xyz 注册并绑定 Gmail 领取免费额度，到 `/dashboard/keys` 创建 API Key。
-2. 面板「账号管理」→ 添加账号 → 平台选 `cantrust`，auth_token 填那把 `ctai_` 开头的 Key。
-3. 客户端用下列模型名（统一 `ct-` 前缀）：
-
-| 网关模型名 | 上游模型 |
-|---|---|
-| `ct-deepseek-v4.1-flash` | deepseek/deepseek-v4.1-flash |
-| `ct-glm-5.3-flash` | z-ai/glm-5.3-flash |
-| `ct-claude-haiku-5.5` | anthropic/claude-haiku-5.5 |
-| `ct-gpt-6-luna` | openai/gpt-6-luna |
-| `ct-mimo-v2.6-flash` | xiaomi/mimo-v2.6-flash |
-| `ct-hy3` | tencent/hy3 |
-
-> 限制：伪工具调用一轮只解析一个工具调用；命中率依赖模型对提示词的遵循度，
-> `tool_choice=required` 时会自动追加 nudge 重试一次。这是第三方网关，请勿发送敏感内容。
 
 ## 添加账号
 
@@ -273,6 +249,12 @@ webai2api/
 ## 版本历史
 
 完整发布说明见 [GitHub Releases](https://github.com/duruoxian/webai2api/releases)。
+
+**插件 v0.3.0 / sidecar 0.1.26（2026-12-19）**：**移除 CanTrustAI（破坏性变更）**。
+第五家的整条链路（`adapters/cantrust/`、6 个 `ct-` 模型、`ct-` 前缀、面板平台卡片、
+插件「API Key」登录分支）全部删除；默认模型数 **15 → 9**，只剩 DeepSeek / 智谱清言 /
+Kimi / 通义千问四家。`ctai_` 凭证不再被任何平台接受。其余四家的线协议、SSE 行为、
+工具调用语义完全不变。代码版本号同步到 **0.1.54**。
 
 **v0.1.52（2026-11-01）**：夜间批次1-6 全部修复——五区深读审计 54 项、
 面板 UI 16 修复 + 3 增强、工具名模糊匹配全平台接入、Anthropic 层并行

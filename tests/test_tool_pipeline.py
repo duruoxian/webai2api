@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 from webai2api.tools.pipeline import ToolPipeline
-from webai2api.tools.profile import BUILTIN_PROFILES
+from webai2api.tools.profile import BUILTIN_PROFILES, ToolProfile
 
 TOOLS = [{
     "type": "function",
@@ -30,8 +31,10 @@ DSML_CALL = (
 )
 
 
-def _pipe(provider: str = "cantrust", **kw) -> ToolPipeline:
-    return ToolPipeline(BUILTIN_PROFILES[provider], tools=TOOLS, **kw)
+def _pipe(provider: str = "x", **kw) -> ToolPipeline:
+    # 未知平台走 default_profile 的安全默认：伪桥接 + marker + 会话注入
+    profile = BUILTIN_PROFILES.get(provider) or ToolProfile(provider=provider)
+    return ToolPipeline(profile, tools=TOOLS, **kw)
 
 
 def test_tool_choice_none_bypasses_everything():
@@ -48,7 +51,7 @@ def test_tool_choice_none_bypasses_everything():
 
 
 def test_no_tools_bypasses():
-    p = ToolPipeline(BUILTIN_PROFILES["cantrust"], tools=[])
+    p = ToolPipeline(ToolProfile(provider="x"), tools=[])
     assert p.active is False
     assert p.prepare().system_section == ""
 
@@ -159,8 +162,11 @@ def test_request_scope_injects_every_turn():
         {"role": "assistant", "content": "b"},
         {"role": "user", "content": "c"},
     ]
-    # 无状态上游（cantrust）：每轮都要带工具清单
-    assert "<<<TOOL_CALL>>>" in _pipe("cantrust", messages=msgs).prepare().system_section
+    # 无状态上游（inject_scope="request"）：每轮都要带工具清单
+    stateless = replace(ToolProfile(provider="x"), inject_scope="request")
+    assert "<<<TOOL_CALL>>>" in ToolPipeline(
+        stateless, tools=TOOLS, messages=msgs
+    ).prepare().system_section
     # 有状态网页会话（kimi）：只在首轮注入
     assert _pipe("kimi", messages=msgs).prepare().system_section == ""
 

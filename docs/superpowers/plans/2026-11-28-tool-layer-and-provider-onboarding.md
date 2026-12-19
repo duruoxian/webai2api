@@ -1,8 +1,10 @@
 # 工具适配层与站点接入 实施计划
 
+> 历史文档：其中一个上游平台已于 2026-12-19 从下一版移除，相关条目已清理。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 新增统一的 ToolProfile/ToolPipeline 工具层，把 kimi / chatglm / qwen / cantrust 四家伪桥接与 deepseek 原生全部收编，并让站点模型识别通过 Transport 契约统一。
+**Goal:** 新增统一的 ToolProfile/ToolPipeline 工具层，把 kimi / chatglm / qwen 三家伪桥接与 deepseek 原生全部收编，并让站点模型识别通过 Transport 契约统一。
 
 **Architecture:** 声明式 `ToolProfile` 描述注入格式与解析口径；`ToolPipeline` 是唯一编排实现（注入 → 扣留 → 解析 → 回填）。各站点客户端保留自己的传输与会话语义，只把工具接线换成对 pipeline 的调用。Transport 协议服务新站点，配 `GenericPseudoClient` 基类。
 
@@ -64,10 +66,9 @@ class ToolProfile:
 ```python
 def test_builtin_profiles_cover_five_providers():
     from webai2api.tools.profile import BUILTIN_PROFILES
-    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen", "cantrust"}
+    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen"}
     assert BUILTIN_PROFILES["deepseek"].mode == "native"
     assert BUILTIN_PROFILES["qwen"].format == "tag"
-    assert BUILTIN_PROFILES["cantrust"].format == "marker"
     assert all(p.max_calls >= 1 for p in BUILTIN_PROFILES.values())
 
 def test_validate_profile_rejects_bad_mode():
@@ -79,9 +80,7 @@ def test_validate_profile_rejects_bad_mode():
 
 def test_validate_profile_accepts_partial_override():
     from webai2api.tools.profile import validate_profile
-    p = validate_profile("cantrust", {"format": "tag", "max_calls": 2})
     assert p is not None and p.format == "tag" and p.max_calls == 2
-    assert p.provider == "cantrust"
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
@@ -91,7 +90,7 @@ Expected: `ModuleNotFoundError: No module named 'webai2api.tools'`
 
 - [ ] **Step 3: 实现 `profile.py`**
 
-内置值按 spec 7.2 表：deepseek `native/dsml/dsml`；chatglm `pseudo/marker/tag`；kimi `pseudo/dsml/dsml`；qwen `pseudo/tag/tag`；cantrust `pseudo/marker/tag`。`validate_profile` 只接受 dict，未知键忽略，非法值返回 `None`，合法则从对应内置 profile 派生（`dataclasses.replace`）。
+内置值按 spec 7.2 表：deepseek `native/dsml/dsml`；chatglm `pseudo/marker/tag`；kimi `pseudo/dsml/dsml`；qwen `pseudo/tag/tag`。`validate_profile` 只接受 dict，未知键忽略，非法值返回 `None`，合法则从对应 profile 构造。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -172,7 +171,6 @@ TOOLS = [{"type": "function", "function": {
 def test_marker_profile_contains_exact_example():
     from webai2api.tools.prompts import render_tools_prompt
     from webai2api.tools.profile import BUILTIN_PROFILES
-    out = render_tools_prompt(TOOLS, BUILTIN_PROFILES["cantrust"])
     assert '<<<TOOL_CALL>>>{"name":"tool_name","arguments":{"param":"value"}}' in out
     assert "read_file(path:string): 读文件" in out
 
@@ -186,7 +184,6 @@ def test_dsml_profile_has_cdata_example():
 
 def test_one_call_per_turn_rule_toggle():
     from dataclasses import replace
-    p = replace(BUILTIN_PROFILES["cantrust"], one_call_per_turn=False)
     assert "EXACTLY ONE" not in render_tools_prompt(TOOLS, p)
 
 def test_empty_tools_returns_empty_string():
@@ -227,7 +224,7 @@ TOOLS = [{"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"filePath": {"type": "string"},
                                                     "content": {"type": "string"}}}}}]
 
-def _pipe(provider="cantrust", **kw):
+def _pipe(provider="chatglm", **kw):
     from webai2api.tools.pipeline import ToolPipeline
     from webai2api.tools.profile import BUILTIN_PROFILES
     return ToolPipeline(BUILTIN_PROFILES[provider], tools=TOOLS, **kw)
@@ -326,7 +323,7 @@ Expected: 8 passed
 
 - [ ] **Step 1: 写测试**
 
-参数化 `provider ∈ {kimi, chatglm, qwen, cantrust}` × `payload ∈ {规范标记, 裸 JSON, 漏闭合, 降级全角, 标记被拆两半, 空结果}`，断言：能解析的都必须解析出同名同参调用；不能解析的 `calls == []` 且 `content` 不残留标记字符。
+参数化 `provider ∈ {kimi, chatglm, qwen}` × `payload ∈ {规范标记, 裸 JSON, 漏闭合, 降级全角, 标记被拆两半, 空结果}`，断言：能解析的都必须解析出同名同参调用；不能解析的 `calls == []` 且 `content` 不残留标记字符。
 
 - [ ] **Step 2: 跑测试**
 
@@ -335,29 +332,9 @@ Expected: 全 PASS（若失败，修 pipeline 而非放宽断言）
 
 ---
 
-### Task 6: cantrust 迁移
+### Task 6: ~~迁移已下线平台~~（作废）
 
-**Files:**
-- Modify: `webai2api/adapters/cantrust/client.py`（删除 `_tool_system_prompt` L33-55、改写 `_upstream_payload` L196-224、`chat_completion` L227-295、`stream_chat_completion` L298-379）
-- Test: `tests/test_tool_pipeline.py`（复用）+ 现有 `tests/test_cantrust_*.py`
-
-**Interfaces:**
-- Consumes: `ToolPipeline`、`registry.get_profile("cantrust")`
-- Produces: 行为等价的 `CanTrustClient`
-
-- [ ] **Step 1: 记录基线**
-
-Run: `python -m pytest tests/ -q -k cantrust`
-Expected: 全绿，记录用例数与耗时
-
-- [ ] **Step 2: 迁移实现**
-
-`_tool_system_prompt` 改为 `pipeline.prepare().system_section`；`parse_tool_calls` / `strip_tool_markup` / `scrub_marker_fragments` 三处调用改为 `pipeline.finish()`；`required_nudge` 由 `profile.nudge` 决定是否重试。`_flatten_messages` 保留（它是 cantrust 的上游限制特例，不属于通用层）。
-
-- [ ] **Step 3: 跑测试**
-
-Run: `python -m pytest tests/ -q -k cantrust && python -m pytest -q`
-Expected: 用例数与 Step 1 一致，全绿
+> 2026-12-19：该上游平台已从下一版移除，本任务整段作废，未执行；后续任务编号保持不变。
 
 ---
 

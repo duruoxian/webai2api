@@ -278,7 +278,7 @@ def result_budget(provider: str) -> int:
     """该平台的单条工具结果预算（字符，0=不限制）。
 
     客户端回填工具结果时把它传给 ``tool_bridge.increment_text`` /
-    ``render_tool_result``，五家共用一份截断规则。
+    ``render_tool_result``，四家共用一份截断规则。
     """
     from .registry import get_profile
 

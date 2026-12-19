@@ -105,7 +105,7 @@ def test_usage_unknown_account_404(tmp_path):
 
 def test_create_account_with_api_key_idempotent(tmp_path):
     store, client = _client(tmp_path)
-    body = {"platform": "cantrust", "name": "CT", "key": "sk-test"}
+    body = {"platform": "deepseek", "name": "DS", "key": "sk-test"}
     r1 = client.post("/internal/accounts", json=body, headers=_auth())
     assert r1.status_code == 200
     assert "sk-test" not in r1.text
@@ -180,22 +180,22 @@ def test_deepseek_40003_counts_as_auth_failure():
 
 
 def test_accounts_list_carries_note_and_hint_for_reconcile(tmp_path):
-    """对账要用的两个字段：note（Magpie auth key）与 API Key 末四位 hint。"""
+    """对账要用的两个字段：note（Magpie auth key）与 hint（恒空，形状不变）。"""
     store, client = _client(tmp_path)
-    store.add_account("cantrust", "CT", {"auth_token": "sk-abcd1234"}, "webai2api#k1")
-    store.add_account("deepseek", "DS", {"auth_token": "secret"}, "")
+    store.add_account("deepseek", "DS", {"auth_token": "sk-abcd1234"}, "webai2api#k1")
+    store.add_account("kimi", "KM", {"auth_token": "secret"}, "")
     rows = client.get("/internal/accounts", headers=_auth()).json()["accounts"]
-    ct = next(a for a in rows if a["provider"] == "cantrust")
     ds = next(a for a in rows if a["provider"] == "deepseek")
-    assert ct["note"] == "webai2api#k1"
-    assert ct["hint"] == "1234"
-    assert ct["created_at"] > 0
-    assert ds["hint"] == "", "非 API Key 平台不暴露任何 token 片段"
+    km = next(a for a in rows if a["provider"] == "kimi")
+    assert ds["note"] == "webai2api#k1"
+    assert ds["hint"] == "", "hint 键保留但恒为空串（不再暴露任何 token 片段）"
+    assert ds["created_at"] > 0
+    assert km["hint"] == ""
 
 
 def test_create_account_records_magpie_note(tmp_path):
     store, client = _client(tmp_path)
-    body = {"platform": "cantrust", "name": "CT", "key": "sk-test", "note": "webai2api#abc"}
+    body = {"platform": "deepseek", "name": "DS", "key": "sk-test", "note": "webai2api#abc"}
     r = client.post("/internal/accounts", json=body, headers=_auth())
     assert r.status_code == 200
     acc = store.get_account(r.json()["account"]["id"])

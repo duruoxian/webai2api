@@ -1,5 +1,7 @@
 # webai2api × Magpie 插件化重构方向（设计草案）
 
+> 历史文档：其中一个上游平台已于 2026-12-19 从下一版移除，相关条目已清理。
+
 > 状态：**草案，待评审**（本分支只提交方向与设计，不动产品代码）
 > 日期：2026-12-02
 > 分支：`feat/magpie-plugin`
@@ -37,7 +39,7 @@ Magpie 负责界面、账号、路由、用量与生命周期；webai2api 的内
 | R1 | Magpie 自动识别 webai2api 反代出的模型，不用手填模型列表 | 供应商下模型列表自动出现；新增/下线模型无需改 Magpie 配置 |
 | R2 | 用量在 Magpie 里看 | Magpie 用量页有调用数/token/费用；账号卡片有套餐/额度窗口 |
 | R3 | 只开 Magpie，不单独启动反代 | 插件宿主启动即拉起 sidecar；无托盘、无开机自启、无独立面板 |
-| R4 | 网页版供应商成为一等公民 | DeepSeek / GLM / Kimi / Qwen / CanTrustAI 以供应商条目出现，有登录、账号、模型、健康状态 |
+| R4 | 网页版供应商成为一等公民 | DeepSeek / GLM / Kimi / Qwen 以供应商条目出现，有登录、账号、模型、健康状态 |
 | R5 | webai2api 变成插件 | 以 Magpie 插件形式安装/更新；原管理面板不保留 |
 | R6 | 能在 Magpie 里添加各种网页版站点 | 自定义站点（OpenAI 兼容 / HAR 录制）通过插件配置或登录流程接入 |
 
@@ -150,7 +152,7 @@ config: async (cfg) => {
 
 | 方式 | 形态 | 适用 |
 |---|---|---|
-| `{ type: "api" }` | 输入 API Key，可带 `prompts` 先问参数 | CanTrustAI、自定义 OpenAI 兼容站点 |
+| `{ type: "api" }` | 输入 API Key，可带 `prompts` 先问参数 | 自定义 OpenAI 兼容站点 |
 | `{ type: "oauth" }` | `authorize()` 返回 `{url, instructions, method, callback}`；magpie 打开 URL/展示说明，`callback` 轮询完成 | 网页版扫码/浏览器登录、设备码 |
 
 `authorize(inputs, { signal })` 里可以启动子进程、发网络请求；`callback` 可以轮询本地 sidecar 的登录状态。
@@ -255,7 +257,7 @@ config: async (cfg) => {
 │        │  loopback + 内部 Bearer                                      │
 │        ▼                                                              │
 │  webai2api 内核 sidecar（Python，headless）                            │
-│   ├─ 五家网页版适配器（deepseek/chatglm/kimi/qwen/cantrust）           │
+│   ├─ 四家网页版适配器（deepseek/chatglm/kimi/qwen）                       │
 │   ├─ 自定义 OpenAI 兼容站点 + HAR 录制站点                             │
 │   ├─ 统一工具层 tools/pipeline.py                                      │
 │   ├─ 账号池 / 会话池 / SQLite store                                    │
@@ -276,7 +278,6 @@ config: async (cfg) => {
 | `webai-glm` | 智谱清言 | oauth | `GLM-5.3` / `GLM-5.3-Flash` |
 | `webai-kimi` | Kimi | oauth（Connect 协议） | `kimi-k3` / `kimi-k2.8` / `kimi-k2.6` |
 | `webai-qwen` | 通义千问 | oauth（WebView2 中继） | `qwen3.7-plus` / `qwen3.8-max` / `qwen3.8-omni-flash` |
-| `webai-cantrust` | CanTrustAI | api-key 或 oauth（按 sidecar 现状） | `ct-*` 六个模型 |
 | `webai-<site>` | 自定义站点 | api-key（OpenAI 兼容）/ HAR 向导 | 站点模型列表 |
 
 理由：
@@ -284,7 +285,7 @@ config: async (cfg) => {
 - 避免与 Magpie 内置预设 id（`deepseek`、`openai` 等）冲突；官方文档说明冲突会变成 `<id>-plugin`。
 - 一个插件导出多个函数即可提供多个供应商，安装仍是一个包。
 
-Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-glm-5.3-flash`。
+Agent 侧模型名示例：`webai-deepseek/deepseek-chat`。
 
 ### 5.3 账号模型（关键映射）
 
@@ -311,13 +312,13 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 2. **账号级套餐/额度**（`auth.usage`）：
    - sidecar 新接口 `GET /internal/usage?account=<id>` 返回：
      - 今日请求数（`display: "123 次"`，`aside: true`，不影响路由）；
-     - 有真实额度的平台（如 CanTrustAI）返回 `used/limit/resetsAt`；
+     - 有真实额度的平台返回 `used/limit/resetsAt`；
      - 网页版无公开额度时**不伪造 `used`**，只给 `display`；
    - 支持 `auth.action`：`relogin`（重新登录）、`checkin`（签到）、`open-panel`（可选，打开站点官网）。
 
 ### 5.6 登录（R4）
 
-- **API Key 类**（CanTrustAI / 自定义站点）：`{ type: "api", label, placeholder, prompts }`。
+- **API Key 类**（自定义站点）：`{ type: "api", label, placeholder, prompts }`。
   - 自定义站点可先问 `baseURL`、`model`、`tool_proto`，`authorize()` 调 sidecar
     `POST /admin/api/providers/custom` 建站点并返回账号 id。
 - **网页版类**：`{ type: "oauth", label: "登录 DeepSeek 网页版", authorize }`：
@@ -400,7 +401,7 @@ Agent 侧模型名示例：`webai-deepseek/deepseek-chat`、`webai-cantrust/ct-g
 
 1. sidecar 增加 `--headless`：禁用托盘/自启/面板，`/admin` 不注册；
 2. 新增 `/internal/*`：`login/start|status|cancel`、`usage`、`accounts`、`bind`、`refresh`、`checkin`；
-3. 插件实现 5 个内置供应商（deepseek/glm/kimi/qwen/cantrust）+ 多账号映射 + 用量 + 卡片操作；
+3. 插件实现 4 个内置供应商（deepseek/glm/kimi/qwen）+ 多账号映射 + 用量 + 卡片操作；
 4. 删除/停用旧面板相关入口；启动脚本改为 Magpie 插件托管；
 5. 端到端验收 R1–R5。
 

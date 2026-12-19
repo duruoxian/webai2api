@@ -77,43 +77,6 @@ export const PLATFORMS = {
       },
     },
   },
-  cantrust: {
-    id: "webai-cantrust",
-    name: "CanTrustAI",
-    platform: "cantrust",
-    models: {
-      "ct-deepseek-v4.1-flash": {
-        name: "CT DeepSeek V4.1 Flash",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-      "ct-glm-5.3-flash": {
-        name: "CT GLM-5.3 Flash",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-      "ct-claude-haiku-5.5": {
-        name: "CT Claude Haiku 5.5",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-      "ct-gpt-6-luna": {
-        name: "CT GPT-6 Luna",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-      "ct-mimo-v2.6-flash": {
-        name: "CT Mimo V2.6 Flash",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-      "ct-hy3": {
-        name: "CT HY3",
-        limit: { context: 1000000, output: 128000 },
-        tool_call: true,
-      },
-    },
-  },
 };
 
 // 网页版的「快速/深度」在侧车里已经映射到 reasoning_effort；
@@ -136,11 +99,11 @@ export function providerConfigEntry(platform) {
   };
 }
 
-// 单一供应商：五个网页版平台合并成一个 Magpie provider。
-// 登录时按平台选一个方式，模型名本身已经能区分平台（glm*/kimi*/qwen*/ct-*）。
+// 单一供应商：四个网页版平台合并成一个 Magpie provider。
+// 登录时按平台选一个方式，模型名本身已经能区分平台（glm*/kimi*/qwen*/deepseek*）。
 export const COMBINED_ID = "webai2api";
 export const COMBINED_NAME = "webai2api";
-export const PLATFORM_ORDER = ["deepseek", "chatglm", "kimi", "qwen", "cantrust"];
+export const PLATFORM_ORDER = ["deepseek", "chatglm", "kimi", "qwen"];
 
 export function combinedModels() {
   const out = {};
@@ -174,7 +137,6 @@ export const MODEL_PREFIXES = {
   chatglm: ["glm"],
   kimi: ["kimi", "moonshot"],
   qwen: ["qwen"],
-  cantrust: ["ct-"],
 };
 
 // 平台内的模型降级链：上游 429/5xx 时按顺序换模型（同平台、同账号池）。
