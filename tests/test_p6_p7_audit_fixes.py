@@ -348,8 +348,17 @@ def test_build_release_tag_gate_uses_strict_versions():
     text = json.dumps(build)
     assert "--strict" in text and "check_versions" in text
     assert "GITHUB_REF_NAME" in text
-    # 发布步骤仍在
-    assert "softprops/action-gh-release@v2" in text
+    assert "--strict --tag $env:GITHUB_REF_NAME" in text
+    assert build["needs"] == "contract"
+    # Tag CI validates/builds artifacts; only locally verified bytes are published manually.
+    assert data["permissions"]["contents"] == "read"
+    assert "softprops/action-gh-release@" not in text
+    assert "gh release" not in text
+    prepared = next(step for step in build["steps"]
+                    if step.get("with", {}).get("name") == "magpie-webai2api-prepared")
+    assert prepared["uses"] == "actions/upload-artifact@v4"
+    assert {"dist/webai2api-sidecar-*-win64.zip", "dist/release-manifest.json", "dist/*.tgz"} <= set(
+        prepared["with"]["path"].splitlines())
 
 
 def test_contract_golden_replay_has_node_test_utf8_env_and_doc_refs():

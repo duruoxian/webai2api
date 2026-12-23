@@ -654,5 +654,3 @@ def test_account_bound_platform_never_switches_account(service, monkeypatch):
     assert r.status_code == 504
     # 元宝按 conv_key 硬绑定账号：换号会撕裂上游会话，必须原地失败。
     assert calls == ["yuanbao-x"]
-
-

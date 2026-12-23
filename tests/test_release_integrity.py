@@ -37,9 +37,9 @@ def _version_tree(root: Path) -> Path:
     return root
 
 
-def _inert_zip(root: Path, platform_id: str = "win64") -> Path:
+def _inert_zip(root: Path, platform_id: str = "win64", *, core_version: str = "0.1.56") -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    archive = root / f"webai2api-sidecar-0.1.56-{platform_id}.zip"
+    archive = root / f"webai2api-sidecar-{core_version}-{platform_id}.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("webai2api.exe" if platform_id == "win64" else "webai2api", b"inert fixture, never execute")
         zf.writestr("_internal/python312.dll", b"inert dependency")
@@ -118,13 +118,16 @@ def test_prepared_plugin_manifest_passes_offline_local_install_checker(tmp_path)
     node = shutil.which("node")
     if not node:
         pytest.skip("Node unavailable")
-    root = _version_tree(tmp_path / "source")
-    archive = _inert_zip(tmp_path / "dist")
+    # This integration invokes the current source checker; legacy unit fixtures stay pinned.
+    source = check_versions.collect(ROOT)
+    core_version = source["values"]["pyproject"]
+    archive = _inert_zip(tmp_path / "dist", core_version=core_version)
     if sys.platform != "win32":
         native = ("macos-" + ("arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64")) if sys.platform == "darwin" else "linux-x64"
-        archive = _inert_zip(archive.parent, native)
+        archive = _inert_zip(archive.parent, native, core_version=core_version)
     target = tmp_path / "prepared" / "release-manifest.json"
-    stage_release.prepare_plugin_manifest([archive.parent], target, source_root=root)
+    prepared = stage_release.prepare_plugin_manifest([archive.parent], target, source_root=ROOT)
+    assert prepared["plugin_version"] == source["values"]["npm_plugin"]
     env = dict(os.environ)
     for name in ("WEBAI2API_BIN", "WEBAI2API_PYTHON", "WEBAI2API_SIDECAR_RELEASE", "WEBAI2API_SIDECAR_URL"):
         env.pop(name, None)
