@@ -102,3 +102,16 @@ def test_build_and_pack_gates_are_real_commands():
     builder = (ROOT / "plugin/scripts/build-sidecar.sh").read_text(encoding="utf-8")
     assert 'rm -rf plugin/bin' not in builder
     assert "产物目录必须是新的独立目录" in builder
+
+
+@pytest.mark.parametrize("name,directory", [
+    ("build-release.yml", "webai2api-release-test-data"),
+    ("plugin-test.yml", "webai2api-unit-test-data"),
+])
+def test_workflow_data_directory_is_initialized_in_a_runner_step(name, directory):
+    workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    assert "WAPI_DATA_DIR: ${{ runner.temp }}" not in workflow
+    initialization = f'"WAPI_DATA_DIR=$env:RUNNER_TEMP/{directory}" >> $env:GITHUB_ENV'
+    assert initialization in workflow
+    assert "shell: pwsh" in workflow[:workflow.index(initialization)]
+    assert workflow.index(initialization) < workflow.index("actions/setup-python@v5")

@@ -18,9 +18,11 @@ env:
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      WAPI_DATA_DIR: ${{ runner.temp }}/webai2api-release-test-data
     steps:
+      - name: Set offline data directory
+        shell: pwsh
+        run: |
+          "WAPI_DATA_DIR=$env:RUNNER_TEMP/webai2api-release-test-data" >> $env:GITHUB_ENV
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

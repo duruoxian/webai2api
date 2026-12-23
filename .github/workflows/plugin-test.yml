@@ -24,10 +24,13 @@ jobs:
   sidecar:
     runs-on: windows-latest
     env:
-      WAPI_DATA_DIR: ${{ runner.temp }}/webai2api-unit-test-data
       WAPI_SECRET_BACKEND: file
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
+      - name: Set offline data directory
+        shell: pwsh
+        run: |
+          "WAPI_DATA_DIR=$env:RUNNER_TEMP/webai2api-unit-test-data" >> $env:GITHUB_ENV
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
