@@ -19,7 +19,7 @@ class GlmConfig:
     # sidecar 重启就退回旧 token，旧 token 若已作废即「登录过期」。
     account_id: str = ""
     on_refresh_token: Callable[[str], None] | None = None
-    default_model: str = "GLM-5.3"
+    default_model: str = "GLM-5.4"
     default_effort: str = ""
     assistant_id: str = DEFAULT_ASSISTANT_ID
     sign_secret: str = SIGN_SECRET
@@ -157,7 +157,7 @@ def build_config(store, account: dict) -> GlmConfig:
         refresh_token=account.get("auth_token", ""),
         account_id=aid,
         on_refresh_token=_persist_refresh if aid else None,
-        default_model=g("glm_default_model", "GLM-5.3"),
+        default_model=g("glm_default_model", "GLM-5.4"),
         default_effort=g("glm_default_effort", ""),
         assistant_id=g("glm_assistant_id", DEFAULT_ASSISTANT_ID),
         sign_secret=g("glm_sign_secret", SIGN_SECRET),

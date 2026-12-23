@@ -195,5 +195,6 @@ def test_single_dead_account_still_fails_fast(tmp_path):
         headers={"Authorization": f"Bearer {key}"},
         json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
     )
-    assert r.status_code == 502, "唯一的号死了：应快速失败而不是原地空转"
+    # §5.5.6 / 冻结偏差 D5：40003 / invalid token 从 502 统一到 auth 401。
+    assert r.status_code == 401, "唯一的号死了：应快速失败而不是原地空转"
     assert boom.calls == 1

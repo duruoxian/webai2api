@@ -9,6 +9,7 @@ from .adapters.deepseek.pool import build_pool as build_deepseek_pool
 from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
 from .adapters.qwen.pool import build_pool as build_qwen_pool
+from .adapters.yuanbao.pool import build_web_pool as build_yuanbao_pool
 from .adapters.openai_compat.pool import build_pool as build_compat_pool
 from .store import Store
 from . import models_config
@@ -17,40 +18,34 @@ DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 # 各 provider 的推荐额度 + 硬上限（面板可改，但不能超过上限）
 # deepseek 网页会话实测约 128k（超限直接 400/空响应），保守标 128k。
-# GLM-5.3 官方规格就是 1M 上下文 / 128K 输出（智谱开放平台、Z.AI、阿里云百炼、
-# AWS Bedrock 模型卡一致），智谱清言网页版走同一模型，照实标 1M，别替它缩水。
+# 智谱沿用既有平台级额度兜底；目录更新不等于新版型号的线上额度或选模验收。
 DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 131_072, "output": 32_768},
     "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 262_144, "output": 32_768},
     "qwen": {"context": 262_144, "output": 65_536},
+    "yuanbao": {"context": 131_072, "output": 32_768},
 }
 MAX_LIMITS: dict[str, dict[str, int]] = {
     "deepseek": {"context": 131_072, "output": 32_768},
     "chatglm": {"context": 1_048_576, "output": 131_072},
     "kimi": {"context": 1_000_000, "output": 65_536},
     "qwen": {"context": 1_000_000, "output": 65_536},
+    "yuanbao": {"context": 1_000_000, "output": 65_536},
 }
 
-# 每个 provider 的默认模型清单（账号侧没配置时的兜底）。
-# 注意：这里是「代码内兜底」，运行时以 data/models.json 为准（改模型不重打包）。
-# qwen3.8-max 在网页反代下稳定性差（实测语序混乱/逻辑不连贯），生产建议 qwen3.7-plus。
+# 兼容旧导入的代码清单；运行目录以 models_config 的 canonical catalog 为准。
 PROVIDER_MODELS: dict[str, list[str]] = {
     # 2026-12：DeepSeek 网页版只出 V4.1 Flash 一个模型。
     "deepseek": ["deepseek-v4.1-flash"],
-    "chatglm": ["GLM-5.3", "GLM-5.3-Flash"],
+    "chatglm": ["GLM-5.4", "GLM-5.3-Flash"],
     "kimi": ["kimi-k3", "kimi-k2.8", "kimi-k2.6"],
     "qwen": ["qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
+    "yuanbao": ["hy4-flash", "hy4", "ds"],
 }
 
-# 模型名前缀 → provider（代码内兜底；运行时以 data/models.json 的 prefixes 为准）。
-MODEL_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("glm", "chatglm"),
-    ("kimi", "kimi"),
-    ("moonshot", "kimi"),
-    ("qwen", "qwen"),
-    ("deepseek", "deepseek"),
-)
+# Backwards-compatible snapshot; runtime routing reads the canonical registry.
+MODEL_PREFIXES: tuple[tuple[str, str], ...] = models_config.DEFAULT_PREFIXES
 
 DEFAULT_PROVIDER = "deepseek"
 
@@ -59,7 +54,7 @@ DEFAULT_PROVIDER = "deepseek"
 # 这些是「内置适配器」，需要专门代码；用户自定义的 OpenAI 兼容站点走
 # openai_compat 通用池，不在这里。
 STATIC_PROVIDERS: tuple[str, ...] = (
-    "deepseek", "chatglm", "kimi", "qwen",
+    "deepseek", "chatglm", "kimi", "qwen", "yuanbao",
 )
 PUBLIC_PROVIDERS: tuple[str, ...] = STATIC_PROVIDERS
 
@@ -69,6 +64,7 @@ PROVIDER_META: dict[str, tuple[str, str]] = {
     "chatglm": ("智谱清言", "https://chatglm.cn"),
     "kimi": ("Kimi", "https://www.kimi.com"),
     "qwen": ("通义千问", "https://chat.qwen.ai"),
+    "yuanbao": ("腾讯元宝", "https://yuanbao.tencent.com"),
 }
 
 # 平台级启停开关的设置键：值为 JSON 数组（被停用的 provider 名单），
@@ -173,45 +169,58 @@ def infer_provider(model: str | None) -> str:
 
 
 def model_capabilities(model: str | None) -> dict:
-    """模型真实能力声明（/v1/models 元数据与 opencode 配置生成器共用一份）。
-
-    能力只描述「网关真支持」：图片上行仅 deepseek/chatglm 有上传链路
-    （kimi/qwen 未实现，声明了客户端就会真的发图、图片被静默丢弃——
-    1.18 事故）；除明确的非思考模型外都按可输出思考处理。
-    """
-    mid = (model or "").strip().lower()
-    prov = infer_provider(model)
-    no_reasoning = mid in ("deepseek-chat", "deepseek-v4-flash")
-    vision = prov in ("deepseek", "chatglm")
+    """Return the model's catalog-declared capabilities (no provider allowlist)."""
+    record = models_config.model_entry(model)
+    caps = record.get("capabilities")
+    if isinstance(caps, dict):
+        return json.loads(json.dumps(caps, ensure_ascii=False))
+    # Unregistered/pass-through models receive the conservative generic shape;
+    # known models always use their per-model catalog entry.
     return {
-        "input": ["image", "text"] if vision else ["text"],
+        "input": ["text"],
         "output": ["text"],
-        "reasoning": {"supported": not no_reasoning},
+        "reasoning": {"supported": True},
     }
 
 
 def model_limits(model: str | None) -> dict:
-    return dict(DEFAULT_LIMITS.get(infer_provider(model), DEFAULT_LIMITS["deepseek"]))
+    """Resolve per-model limits, then platform defaults; outward limits are ints."""
+    provider = infer_provider(model)
+    fallback = DEFAULT_LIMITS.get(provider, DEFAULT_LIMITS["deepseek"])
+    record = models_config.model_entry(model)
+    limits = record.get("limits") if isinstance(record.get("limits"), dict) else {}
+    resolved: dict[str, int] = {}
+    unresolved = False
+    for key in ("context", "output"):
+        value = limits.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            resolved[key] = value
+        else:
+            resolved[key] = int(fallback[key])
+            unresolved = True
+    if unresolved:
+        resolved["limit_source"] = str(record.get("limits_source") or "platform_default")
+        resolved["limit_unverified"] = True
+    return resolved
+
+
+def is_unknown_model(model: str | None) -> bool:
+    """Predicate for the gateway's future 400 unknown_model boundary."""
+    return models_config.is_unknown_model(model)
+
 
 def _all_provider_models() -> dict[str, list[str]]:
-    """运行时清单：外置配置 ∪ 代码兜底（配置缺某平台时用代码清单补上）。"""
-    out: dict[str, list[str]] = {}
+    """Runtime catalog from the canonical v2 registry only."""
     try:
-        out = {k: list(v) for k, v in models_config.all_models().items()}
+        return models_config.all_models()
     except Exception:  # noqa: BLE001
-        pass
-    for prov, ids in PROVIDER_MODELS.items():
-        cur = out.setdefault(prov, [])
-        for mid in ids:
-            if mid not in cur:
-                cur.append(mid)
-    return out
+        return {provider: list(ids) for provider, ids in PROVIDER_MODELS.items()}
 
 
-# 兼容旧引用（静态快照；动态清单请用 ProviderRegistry.model_catalog）
+# 兼容旧引用；快照由 canonical catalog 初始化，动态消费者应使用 model_catalog。
 MODELS = [
     {"id": mid, "object": "model", "owned_by": f"{prov}-web"}
-    for prov, ids in PROVIDER_MODELS.items()
+    for prov, ids in _all_provider_models().items()
     for mid in ids
 ]
 
@@ -225,11 +234,13 @@ class ProviderRegistry:
         self.chatglm = build_chatglm_pool(store, logger)
         self.kimi = build_kimi_pool(store, logger)
         self.qwen = build_qwen_pool(store, logger)
+        self.yuanbao = build_yuanbao_pool(store, logger)
         self._pools: dict[str, GenericClientPool] = {
             "deepseek": self.deepseek,
             "chatglm": self.chatglm,
             "kimi": self.kimi,
             "qwen": self.qwen,
+            "yuanbao": self.yuanbao,
         }
         # 自定义站点：库里出现过、但不在内置表里的 provider，按需建通用池
         for prov in self._db_providers():
@@ -315,6 +326,11 @@ class ProviderRegistry:
         """
         seen: set[str] = set()
         out: list[dict] = []
+        try:
+            if bool(models_config.load().get("catalog_empty")):
+                return []
+        except Exception:  # noqa: BLE001
+            pass
         # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）；
         #    被停用的平台即使还有账号也不展示。
         #    「可用」与选号同口径：enabled=0（停用/连续鉴权失败自动停用）和
@@ -342,8 +358,13 @@ class ProviderRegistry:
         #    账号已删/已过期的平台同样跳过（用量历史不是「现在还能用」）。
         try:
             for row in self.store.list_used_models(limit=100):
-                mid = (row.get("model") or "").strip()
-                if len(mid) >= 3 and mid not in seen:
+                mid = models_config.resolve_model(str(row.get("model") or "").strip())
+                record = models_config.load().get("models", {}).get(mid)
+                # History is not a model registration. Compatibility-only names
+                # remain accepted on requests, not re-advertised after use.
+                if not isinstance(record, dict) or not record.get("provider"):
+                    continue
+                if mid and mid not in seen:
                     prov = infer_provider(mid)
                     if self.is_disabled(prov) or prov not in active:
                         continue
@@ -351,36 +372,42 @@ class ProviderRegistry:
                     out.append(self._model_entry(mid, prov))
         except Exception:
             pass
-        # 全部平台被停用时宁可返回空清单，也不落回静态 MODELS（那会把
-        # 停用平台也亮出去）；没人动开关时保持原兜底。
-        return out or (MODELS if not self.disabled_providers() else [])
+        # v2 models 是完整目录；显式空目录必须保留为空，不能被旧静态快照复活。
+        return out
 
     @staticmethod
     def _model_entry(mid: str, prov: str) -> dict:
-        # 附带真实能力/额度元数据：客户端可据此自动配置，不再依赖
-        # 静态写死（OpenAI schema 之外的字段客户端会忽略，加字段安全）
+        # The external model record is authoritative for ownership and capability.
+        record = models_config.model_entry(mid)
+        actual_provider = str(record.get("provider") or prov)
         entry = {
             "id": mid,
             "object": "model",
-            "owned_by": f"{prov}-web",
+            "owned_by": f"{actual_provider}-web",
             "capabilities": model_capabilities(mid),
             "limit": model_limits(mid),
         }
-        # 档位/标签等外置元数据（data/models.json 的 meta），新增模型无需改代码。
         meta = models_config.model_meta(mid)
         for key in ("variants", "tag", "free", "rate"):
             if key in meta:
                 entry[key] = meta[key]
+        model_quality = models_config.quality(mid)
+        if model_quality:
+            entry["quality"] = model_quality
+        policy = models_config.fallback_policy(actual_provider)
+        chain = models_config.fallback_chain(mid)
+        if policy.get("enabled") and chain:
+            entry["fallback"] = chain
         return entry
 
     def pool_for_model(self, model: str | None) -> GenericClientPool:
         m = (model or "").strip().lower()
         # 24 位以上纯小写字母数字 = 智谱智能体 ID（同样受平台开关约束）
-        if len(m) >= 24 and m.isalnum():
+        if len(m) >= 24 and m.isalnum() and models_config.is_unknown_model(model):
             if self.is_disabled("chatglm"):
                 raise ProviderDisabledError("chatglm")
             return self.chatglm
-        prov = infer_provider(m)
+        prov = infer_provider(model)
         if self.is_disabled(prov):
             raise ProviderDisabledError(prov)
         pool = self._pools.get(prov) or self._ensure_pool(prov)

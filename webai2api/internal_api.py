@@ -49,6 +49,56 @@ def create_internal_router(
     def _today() -> str:
         return time.strftime("%Y-%m-%d")
 
+    @router.get("/meta")
+    async def meta(request: Request):
+        """协议/能力协商（P1 W-07）：只回版本与能力位，不含任何账号数据。
+
+        版本轴分开：``protocol_version`` 只与插件 EXPECTED_PROTOCOL_VERSION 比较；
+        ``core_version`` 只作诊断，两者不得互相比较（§5.9）。
+        """
+        if not _authorized(request):
+            return _deny()
+        import os
+
+        from . import __version__ as core_version
+        from .platform.paths import platform_id
+
+        try:
+            plat = platform_id()
+        except Exception:  # noqa: BLE001
+            plat = f"{os.name}-unknown"
+        relay_ok = os.name == "nt"
+        capabilities = {
+            "qwen_relay": {
+                "supported": relay_ok,
+                "reason": "" if relay_ok else "windows_only",
+                "engine": "webview2" if relay_ok else "",
+            },
+            "qwen_direct": {"supported": True, "reason": "", "engine": "http"},
+            # 元宝网页中继：Windows + WebView2；非 Windows 不注册可服务账号。
+            "yuanbao_relay": {
+                "supported": relay_ok,
+                "reason": "" if relay_ok else "windows_only",
+                "engine": "webview2" if relay_ok else "",
+            },
+            "adapter_kinds": {p: "web" for p in PUBLIC_PROVIDERS},
+            # 网关拥有规范降级链；插件只透传 x-webai2api-fallback。
+            "model_fallback": "gateway",
+            "legacyDeepSeek": {
+                "supported": True,
+                "request_only": True,
+                "models": ["deepseek-chat", "deepseek-r1", "deepseek-reasoner"],
+            },
+        }
+        return {
+            "ok": True,
+            "protocol_version": 1,
+            "core_version": core_version,
+            "build_id": os.environ.get("WEBAI2API_BUILD_ID", ""),
+            "platform": plat,
+            "capabilities": capabilities,
+        }
+
     @router.get("/accounts")
     async def accounts(request: Request, platform: str = ""):
         if not _authorized(request):
@@ -126,15 +176,10 @@ def create_internal_router(
         """Magpie 里已删掉的账号，插件对账时把 sidecar 的副本一并清掉。"""
         if not _authorized(request):
             return _deny()
-        acc = await run_in_threadpool(store.get_account, account_id)
-        if not acc:
-            return {"ok": True, "deleted": False}
-        await run_in_threadpool(store.delete_account, account_id)
-        try:
-            await run_in_threadpool(registry.refresh, acc.get("provider") or "")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("刷新账号池失败（不影响账号删除）: %s", exc)
-        return {"ok": True, "deleted": True}
+        if not valid_account_id(account_id):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid account id"})
+        result = await run_in_threadpool(login_mgr.delete_account, account_id)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     @router.get("/usage")
     async def usage(request: Request, account: str = "", platform: str = ""):
@@ -142,7 +187,7 @@ def create_internal_router(
             return _deny()
         today = _today()
         if account:
-            acc = await run_in_threadpool(store.get_account, account)
+            acc = await run_in_threadpool(store.get_account_metadata, account)
             if not acc:
                 return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
             n = int(store.get_stat(account, today, "requests") or 0)
@@ -193,7 +238,7 @@ def create_internal_router(
             return _deny()
         if not valid_account_id(session):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
-        acc = await run_in_threadpool(store.get_account, session)
+        acc = await run_in_threadpool(store.get_account_metadata, session)
         if not acc:
             return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
         return {
@@ -211,7 +256,7 @@ def create_internal_router(
             return _deny()
         if not valid_account_id(session):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
-        acc = await run_in_threadpool(store.get_account, session)
+        acc = await run_in_threadpool(store.get_account_metadata, session)
         if not acc:
             return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
         if not await run_in_threadpool(login_mgr.claim, session):
@@ -242,7 +287,8 @@ def create_internal_router(
             return _deny()
         if not valid_account_id(session):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
-        return await run_in_threadpool(login_mgr.cancel, session)
+        result = await run_in_threadpool(login_mgr.cancel, session)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     @router.get("/login/{session}", response_class=HTMLResponse)
     async def login_page(session: str):
@@ -276,7 +322,7 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
         account = str(body.get("account") or "").strip()
         if not account:
             return {"ok": False, "error": "缺少 account"}
-        acc = await run_in_threadpool(store.get_account, account)
+        acc = await run_in_threadpool(store.get_account_metadata, account)
         if not acc:
             return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
         return {"ok": True, "state": login_mgr.state(account)}

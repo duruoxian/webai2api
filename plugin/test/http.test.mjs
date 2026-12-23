@@ -2,6 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { sidecarFetch } from "../src/http.mjs";
 
+for (const account of ["", "acc-bound"]) {
+  test(`x-account-id follows only the current trusted binding (${account || "pool"})`, async () => {
+    let sent;
+    await sidecarFetch({
+      baseUrl: "http://127.0.0.1:1",
+      token: "test-internal",
+      path: "/v1/chat/completions",
+      headers: { "x-account-id": "stale-host-account" },
+      account,
+      fetchImpl: async (_url, init) => {
+        sent = new Headers(init.headers);
+        return new Response("{}");
+      },
+    });
+    assert.equal(sent.get("x-account-id"), account || null);
+  });
+}
+
 test("ArrayBuffer body 逐字节透传", async () => {
   const bytes = new TextEncoder().encode('{"model":"x"}').buffer;
   let seen;

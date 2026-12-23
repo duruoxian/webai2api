@@ -10,9 +10,29 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
+
+from ... import models_config
 
 DEFAULT_BASE_URL = "https://chat.qwen.ai"
+LEGACY_DEFAULT_MODEL = "qwen3.8-max"
+log = logging.getLogger("webai2api.adapters.qwen.config")
+
+
+def _registry_default_model() -> str:
+    try:
+        resolved = models_config.default_model("qwen")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("读取 Qwen 注册表默认模型失败，回落到旧默认值: %s", exc)
+        return LEGACY_DEFAULT_MODEL
+    if resolved:
+        return resolved
+    log.warning(
+        "模型注册表没有可用的 Qwen 默认模型（缺失或全部 degraded），回落到旧默认值 %s",
+        LEGACY_DEFAULT_MODEL,
+    )
+    return LEGACY_DEFAULT_MODEL
 
 
 @dataclass(slots=True)
@@ -20,7 +40,7 @@ class QwenConfig:
     base_url: str = DEFAULT_BASE_URL
     auth_token: str = ""
     cookie: str = ""
-    default_model: str = "qwen3.8-max"
+    default_model: str = field(default_factory=_registry_default_model)
     default_effort: str = ""
     request_timeout: int = 180
     delete_conversation: bool = False
@@ -107,11 +127,22 @@ def build_config(store, account: dict) -> QwenConfig:
             "1", "true", "yes", "on")
 
     prof = _parse_profile(account)
+    registry_default = _registry_default_model()
+    stored_default = str(g("qwen_default_model", "") or "").strip()
+    if stored_default:
+        default_model = stored_default
+        if stored_default != registry_default:
+            log.warning(
+                "保留已保存的 Qwen 默认模型 %s；注册表默认值为 %s",
+                stored_default, registry_default,
+            )
+    else:
+        default_model = registry_default
     return QwenConfig(
         base_url=g("qwen_base_url", DEFAULT_BASE_URL).rstrip("/"),
         auth_token=account.get("auth_token", ""),
         cookie=account.get("cookie", ""),
-        default_model=g("qwen_default_model", "qwen3.8-max"),
+        default_model=default_model,
         default_effort=g("qwen_default_effort", ""),
         request_timeout=int(g("qwen_timeout", "180")),
         delete_conversation=not gb("qwen_session_cache", True),

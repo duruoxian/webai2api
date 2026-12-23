@@ -620,8 +620,12 @@ def test_panels_have_anthropic_snippet_section():
     assert "buildClaudeSnippet" in html and "buildZCodeSnippet" in html, "缺构建函数"
     assert "ANTHROPIC_BASE_URL" in html, "缺 Claude Code 环境变量"
     assert "anthropic-messages" in html, "缺 ZCode 协议指引"
-    # 随所选 Key 联动
-    assert "buildClaudeSnippet(k?k.key:'')" in html, "片段未跟随 Key 选择刷新"
+    # 随所选 Key 联动：/state 只回掩码，片段用 reveal 端点的明文（P1 A12）
+    assert "full?buildClaudeSnippet(full):pending" in html, "Claude 片段必须等明文读取成功后生成"
+    assert "full?buildZCodeSnippet(full):pending" in html, "ZCode 片段必须等明文读取成功后生成"
+    assert "full?buildSnippet(models,full):''" in html, "OpenCode 片段必须等明文读取成功后生成"
+    assert "full||(k?k.key:'')" not in html and "buildClaudeSnippet(k?k.key:'')" not in html, "不得回退到 /state 掩码"
+    assert "revealKeyById" in html and "/reveal" in html, "缺 Key 明文短时揭示链路"
     # 2026-11-29 五 tab 改版：独立「接入」tab 退役，两张接入卡并入「Key 与接入」
     assert 'id="tab-connect"' not in html and 'data-tab="connect"' not in html, (
         "tab-connect 应已并入「Key 与接入」pane"

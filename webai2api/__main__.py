@@ -32,15 +32,23 @@ def main() -> None:
         uvicorn.run("webai2api.app:create_default_app", factory=True,
                     host=args.host, port=args.port, reload=True)
     else:
-        from .app import create_default_app
-        from .internal_token import resolve as _resolve_internal_token
+        from .app import create_default_app, shutdown_app
+        from .bootstrap import ensure_ready, shutdown_ready
+        from .internal_token import resolve
 
-        token = _resolve_internal_token()
-        uvicorn.run(
-            create_default_app(headless=args.headless, internal_token=token),
-            host=args.host,
-            port=args.port,
-        )
+        app = None
+        try:
+            store = ensure_ready()
+            app = create_default_app(headless=args.headless, internal_token=resolve(), store=store)
+            server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
+            app.state.shutdown_callback = lambda: setattr(server, "should_exit", True)
+            server.run()
+        finally:
+            try:
+                if app is not None:
+                    shutdown_app(app)
+            finally:
+                shutdown_ready()
 
 
 if __name__ == "__main__":

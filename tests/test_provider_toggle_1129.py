@@ -150,9 +150,9 @@ def test_state_provider_cards_shape(tmp_path):
     registry.refresh()
     state = client.get("/admin/api/state").json()
     order = [c["id"] for c in state["providers"]]
-    # 内置四家按 STATIC_PROVIDERS 顺序在前，自定义站点 sorted 在后
-    assert order[:4] == ["deepseek", "chatglm", "kimi", "qwen"]
-    assert order[4:] == ["mysite"]
+    # 内置平台按 STATIC_PROVIDERS 顺序在前，自定义站点 sorted 在后
+    assert order[:5] == ["deepseek", "chatglm", "kimi", "qwen", "yuanbao"]
+    assert order[5:] == ["mysite"]
     cards = {c["id"]: c for c in state["providers"]}
     assert cards["deepseek"] == {
         "id": "deepseek",

@@ -1,0 +1,64 @@
+flowchart TD
+  C["客户端<br/>Claude Code / ZCode / opencode / curl"]
+
+  subgraph L1["L1 协议面 · 职责：验 Key、限体积、定形状 · 判据：零站点知识，只认 OpenAI 与 Anthropic 两套 JSON"]
+    E1["POST /v1/chat/completions<br/>gateway.py:920"]
+    E2["POST /v1/messages<br/>gateway.py:925"]
+    E3["GET /v1/models<br/>gateway.py:457"]
+    AUTH["取 Key + 作用域归一<br/>gateway.py:62 / gateway.py:97"]
+    ANTH["Anthropic 入口转 OpenAI 形状<br/>anthropic_adapter.py:61"]
+  end
+
+  subgraph L2["L2 路由选号 · 职责：模型名→平台→账号 · 判据：只需站点名与模型前缀，不碰请求协议"]
+    INF["模型名→provider，前缀降序匹配<br/>models_config.py:264"]
+    REG["ProviderRegistry.pick<br/>providers.py:389"]
+    POOL["GenericClientPool.pick<br/>adapters/base.py:287"]
+  end
+
+  subgraph L3["L3 工具层 · 职责：注入 / 扣留 / 解析 / 回填 · 判据：只碰 profile 与文本渲染；三家走 pipeline，DS 自研"]
+    PIPE["ToolPipeline / inject_text / parse_calls<br/>tools/pipeline.py:42"]
+    PROF["ToolProfile：format / accept / result_budget<br/>tools/profile.py:44"]
+    TC["DeepSeek 自研工具文本层<br/>deepseek/services/tool_calling.py:610"]
+  end
+
+  subgraph L4["L4 适配器 · 职责：站点协议 / 鉴权 / 断流续写 / 风控 · 判据：必须写站点 URL、请求字段、流帧语义"]
+    DS["DeepSeek<br/>deepseek_client.py"]
+    GLM["智谱<br/>chatglm/client.py:608"]
+    KM["Kimi<br/>kimi/client.py:432"]
+    QW["千问<br/>qwen/client.py:334"]
+    TR["Transport 通用契约<br/>transport.py:71"]
+  end
+
+  subgraph L5["L5 上游网页 · 职责：真实生成 · 判据：完全站点专属，连帧格式都不统一"]
+    UP["网页会话<br/>SSE 或 Connect 帧"]
+  end
+
+  RET["回流：SSE 逐行透传 / 非流式 JSON 回译<br/>gateway.py:864 / anthropic_adapter.py:212"]
+
+  C -->|"Bearer sk-…"| E1
+  C -->|"x-api-key"| E2
+  C -->|"只读模型清单"| E3
+  E2 -->|"同一份 payload 内存交接"| ANTH
+  ANTH --> AUTH
+  E1 --> AUTH
+  AUTH -->|"key_row + 账号/模型白名单"| INF
+  INF -->|"provider"| REG
+  REG -->|"按平台取池"| POOL
+  POOL -->|"AccountClient"| PIPE
+  TC -->|"提示词 + 解析在本文件内"| DS
+  PIPE -->|"命中智谱时"| GLM
+  PIPE -->|"命中 Kimi 时"| KM
+  PIPE -->|"命中千问时"| QW
+  PIPE -->|"接入新站时"| TR
+  DS --> UP
+  GLM --> UP
+  KM --> UP
+  QW --> UP
+  UP -->|"正文 / 思考 / 原生调用"| RET
+  RET -->|"OpenAI chunk 或 Anthropic event"| C
+
+  DS -.->|"自研实现，不经 pipeline"| TC
+  GLM -.->|"调用 inject_text / parse_calls"| PIPE
+  KM -.->|"调用 inject_text / parse_calls"| PIPE
+  QW -.->|"调用 inject_text / parse_calls"| PIPE
+  PROF -.->|"按 provider 取一份"| PIPE

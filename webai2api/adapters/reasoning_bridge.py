@@ -88,6 +88,16 @@ class ReasoningStream:
             out_c += d_content
         return out_r, out_c
 
+    def enable_promote_empty(self) -> None:
+        """平台已声明本轮完成时，允许收尾把思考补发为正文。
+
+        Agent 工具轮默认 promote_empty=False（避免把「我准备读文件」这类
+        计划性思考当最终回答）；但模型输出平台原生 ``finish`` 后正文为空、
+        完整答案在思考里时，必须把思考补成 content，否则客户端只能看到
+        一段空白回答或催办后的元解释。
+        """
+        self._promote_empty = True
+
     def close_think(self) -> str:
         """只闭合未闭的 </think>（工具调用收尾用），不做空正文兜底。
 

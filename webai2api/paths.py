@@ -59,13 +59,36 @@ def user_data_dir() -> Path:
     if override:
         d = Path(override).expanduser()
         d.mkdir(parents=True, exist_ok=True)
+        _harden(d)
         return d
     d = _exe_dir() / "data"
     if _writable(d):
+        _harden(d)
         return d
     alt = _fallback_data_dir()
     alt.mkdir(parents=True, exist_ok=True)
+    _harden(alt)
     return alt
+
+
+_hardened: set[str] = set()
+
+
+def _harden(d: Path) -> None:
+    """数据目录 0700/ACL，每进程一次（Windows icacls 有进程启动开销）。"""
+    key = str(d)
+    if key in _hardened:
+        return
+    _hardened.add(key)
+    try:
+        if os.name != "nt":
+            os.chmod(d, 0o700)
+            return
+        from .platform.paths import apply_windows_acl
+
+        apply_windows_acl(d, private=True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def default_wasm_path() -> str:

@@ -18,7 +18,8 @@ def test_register_provider_adds_prefix_and_fallback(tmp_path, monkeypatch):
     pairs = [p for p in cfg["prefixes"] if p[1] == "mysite"]
     assert len(pairs) == 1 and pairs[0][0].startswith("mysite")
     assert cfg["fallbacks"]["mysite"] == "mysite-1"
-    assert cfg["models"]["mysite"] == ["mysite-1", "mysite-2"]
+    assert cfg["models"]["mysite-1"]["provider"] == "mysite"
+    assert cfg["models"]["mysite-2"]["provider"] == "mysite"
     assert models_config.provider_for("mysite-2") == "mysite"
 
 
@@ -39,7 +40,8 @@ def test_register_provider_is_idempotent(tmp_path, monkeypatch):
     cfg = models_config.load(force=True)
     pairs = [p for p in cfg["prefixes"] if p[1] == "mysite"]
     assert len(pairs) == 1
-    assert cfg["models"]["mysite"] == ["mysite-1", "mysite-2"]
+    assert cfg["models"]["mysite-1"]["provider"] == "mysite"
+    assert cfg["models"]["mysite-2"]["provider"] == "mysite"
 
 
 def test_register_transport_wires_discovery(tmp_path, monkeypatch):

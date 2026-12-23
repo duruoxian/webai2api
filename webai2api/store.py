@@ -14,6 +14,37 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .platform import secrets as _secrets
+
+CRED_FIELDS = _secrets.CRED_FIELDS
+
+
+def _enc_cred(value: Any, field: str) -> str:
+    """空值原样；非空一律加密（已是 enc: 前缀的幂等返回）。"""
+    raw = "" if value is None else str(value)
+    return _secrets.encrypt(raw, field=field) if raw else ""
+
+
+def _dec_account_row(row: dict) -> dict:
+    """解密账号行四个凭据列；任何一列失败整行置空并标 keys_lost。
+
+    只改内存副本，不回写库——密钥丢失是环境问题，不能把密文抹掉
+    （换回正确密钥后仍要能解开）。
+    """
+    out = dict(row)
+    for field in CRED_FIELDS:
+        val = out.get(field) or ""
+        if not val:
+            continue
+        try:
+            out[field] = _secrets.decrypt(str(val), field=field)
+        except Exception:  # noqa: BLE001
+            for f in CRED_FIELDS:
+                out[f] = ""
+            out["health"] = "keys_lost"
+            break
+    return out
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -51,6 +82,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE TABLE IF NOT EXISTS usage_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     ts           REAL NOT NULL,
+    request_id   TEXT NOT NULL DEFAULT '',
     api_key_id   TEXT,
     api_key_name TEXT,
     account_id   TEXT,
@@ -63,7 +95,11 @@ CREATE TABLE IF NOT EXISTS usage_log (
     status       TEXT NOT NULL DEFAULT 'ok',
     latency_ms   INTEGER NOT NULL DEFAULT 0,
     first_token_ms INTEGER NOT NULL DEFAULT 0,
-    error_code   TEXT NOT NULL DEFAULT ''
+    error_code   TEXT NOT NULL DEFAULT '',
+    attempts     INTEGER NOT NULL DEFAULT 1,
+    retry_reasons TEXT NOT NULL DEFAULT '[]',
+    model_effective TEXT NOT NULL DEFAULT '',
+    fallback_hops INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_log(model);
@@ -88,8 +124,24 @@ CREATE TABLE IF NOT EXISTS acc_stats (
 """
 
 
+_NOW_LOCK = threading.Lock()
+_NOW_LAST = 0.0
+
+
 def _now() -> float:
-    return time.time()
+    """当前时间戳（秒）；同进程内严格递增。
+
+    Windows ``time.time()`` 粒度可达 ~15.6ms，同一 tick 内连续写入会得到相等的
+    ``updated_at``，让依赖「值是否变化」的池刷新（A7 DeepSeek 三字段比较）漏检。
+    这里保证每次调用都比上一次大 1 微秒。
+    """
+    global _NOW_LAST
+    with _NOW_LOCK:
+        t = time.time()
+        if t <= _NOW_LAST:
+            t = _NOW_LAST + 1e-6
+        _NOW_LAST = t
+        return t
 
 
 def gen_id(prefix: str) -> str:
@@ -124,9 +176,14 @@ class Store:
             if "note" not in cols:
                 c.execute("ALTER TABLE api_keys ADD COLUMN note TEXT NOT NULL DEFAULT ''")
             ucols = {r["name"] for r in c.execute("PRAGMA table_info(usage_log)")}
-            for col, ddl in (("latency_ms", "INTEGER NOT NULL DEFAULT 0"),
+            for col, ddl in (("request_id", "TEXT NOT NULL DEFAULT ''"),
+                             ("latency_ms", "INTEGER NOT NULL DEFAULT 0"),
                              ("first_token_ms", "INTEGER NOT NULL DEFAULT 0"),
-                             ("error_code", "TEXT NOT NULL DEFAULT ''")):
+                             ("error_code", "TEXT NOT NULL DEFAULT ''"),
+                             ("attempts", "INTEGER NOT NULL DEFAULT 1"),
+                             ("retry_reasons", "TEXT NOT NULL DEFAULT '[]'"),
+                             ("model_effective", "TEXT NOT NULL DEFAULT ''"),
+                             ("fallback_hops", "INTEGER NOT NULL DEFAULT 0")):
                 if col not in ucols:
                     c.execute(f"ALTER TABLE usage_log ADD COLUMN {col} {ddl}")
             acols = {r["name"] for r in c.execute("PRAGMA table_info(accounts)")}
@@ -276,12 +333,29 @@ class Store:
                 ).fetchall()
             else:
                 rows = c.execute("SELECT * FROM accounts ORDER BY provider, created_at").fetchall()
-        return [dict(r) for r in rows]
+        return [_dec_account_row(dict(r)) for r in rows]
+
+    def get_account_metadata(self, account_id: str) -> dict | None:
+        """管理平面的账号元数据：不读取/解密凭据，密钥丢失也能恢复或删号。"""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id, provider, name, base_url, enabled, note, profile, proxy, "
+                "egress, health, checked_at, created_at, updated_at "
+                "FROM accounts WHERE id=?", (account_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_account(self, account_id: str) -> dict | None:
         with self._conn() as c:
             row = c.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        out = dict(row)
+        for field in CRED_FIELDS:
+            val = out.get(field) or ""
+            if val:
+                out[field] = _secrets.decrypt(str(val), field=field)
+        return out
 
     def add_account(self, provider: str, name: str, credentials: dict, note: str = "") -> dict:
         aid = gen_id("acc")
@@ -301,10 +375,10 @@ class Store:
                     base_url, enabled, note, proxy, egress, profile, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)""",
                 (aid, provider, name,
-                 credentials.get("auth_token", ""),
-                 credentials.get("device_id", ""),
-                 credentials.get("settings_token", ""),
-                 credentials.get("cookie", ""),
+                 _enc_cred(credentials.get("auth_token", ""), "auth_token"),
+                 _enc_cred(credentials.get("device_id", ""), "device_id"),
+                 _enc_cred(credentials.get("settings_token", ""), "settings_token"),
+                 _enc_cred(credentials.get("cookie", ""), "cookie"),
                  credentials.get("base_url", ""),
                  note, credentials.get("proxy", ""),
                  credentials.get("egress", "system"), prof, t, t),
@@ -319,21 +393,40 @@ class Store:
             ).fetchall()
         return [str(r[0]) for r in rows if str(r[0]).strip()]
 
-    def update_account(self, account_id: str, **fields: Any) -> None:
+    def update_account(self, account_id: str, *, recover_credentials: bool = False,
+                       **fields: Any) -> None:
+        """更新账号；仅显式管理恢复可丢弃不可解密的旧凭据。
+
+        恢复检查、清旧四列与替换值在同一事务里；普通元数据编辑绝不抹密文。
+        数据平面的 get_account/list_accounts 也不会启用这条破坏性恢复路径。
+        """
         allowed = {"name", "auth_token", "device_id", "settings_token", "cookie",
                    "base_url", "enabled", "note", "profile", "proxy", "egress",
                    "health", "checked_at"}
-        sets, vals = [], []
-        for k, v in fields.items():
-            if k in allowed:
-                sets.append(f"{k}=?")
-                vals.append(v)
-        if not sets:
-            return
-        sets.append("updated_at=?")
-        vals.append(_now())
-        vals.append(account_id)
+        fields = {k: v for k, v in fields.items() if k in allowed}
         with self._conn() as c:
+            if recover_credentials:
+                # SELECT 本身不会开启 sqlite 事务；先占写事务，避免助手在
+                # 检查旧列与 UPDATE 间写入新凭据，却被恢复分支误清掉。
+                if not c.in_transaction:
+                    c.execute("BEGIN IMMEDIATE")
+                row = c.execute(
+                    "SELECT auth_token, device_id, settings_token, cookie "
+                    "FROM accounts WHERE id=?", (account_id,),
+                ).fetchone()
+                if row and _dec_account_row(dict(row)).get("health") == "keys_lost":
+                    for field in CRED_FIELDS:
+                        fields.setdefault(field, "")
+                    fields.setdefault("health", "")
+                    fields.setdefault("checked_at", 0.0)
+            if not fields:
+                return
+            sets, vals = [], []
+            for k, v in fields.items():
+                sets.append(f"{k}=?")
+                vals.append(_enc_cred(v, k) if k in CRED_FIELDS else v)
+            sets.append("updated_at=?")
+            vals.extend((_now(), account_id))
             c.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", vals)
 
     def delete_account(self, account_id: str) -> None:
@@ -351,13 +444,78 @@ class Store:
             vals.append(json.dumps(profile, ensure_ascii=False))
         if auth_token:
             sets.append("auth_token=?")
-            vals.append(auth_token)
+            vals.append(_enc_cred(auth_token, "auth_token"))
         if settings_token:
             sets.append("settings_token=?")
-            vals.append(settings_token)
+            vals.append(_enc_cred(settings_token, "settings_token"))
         vals.append(account_id)
         with self._conn() as c:
             c.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", vals)
+
+    def merge_account_profile(self, account_id: str, patch: dict,
+                              *, delete_keys: tuple[str, ...] = ()) -> dict | None:
+        """事务内读-改-写 profile（§5.10.2）；禁止整列覆盖抹掉 ua/device_id。
+
+        patch 为浅合并（调用方按需嵌套合并）；delete_keys 在合并后删除。
+        返回合并后的完整账号行（已解密）。
+        """
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT profile FROM accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                prof = json.loads(row["profile"] or "{}")
+            except Exception:  # noqa: BLE001
+                prof = {}
+            if not isinstance(prof, dict):
+                prof = {}
+            for key, value in (patch or {}).items():
+                if isinstance(value, dict) and isinstance(prof.get(key), dict):
+                    merged = dict(prof[key])
+                    merged.update(value)
+                    prof[key] = merged
+                else:
+                    prof[key] = value
+            for key in delete_keys:
+                prof.pop(key, None)
+            c.execute(
+                "UPDATE accounts SET profile=?, updated_at=? WHERE id=?",
+                (json.dumps(prof, ensure_ascii=False), _now(), account_id),
+            )
+        return self.get_account(account_id)
+
+    def encrypt_credentials(self) -> int:
+        """把存量明文凭据列原地加密（幂等）；返回改动的列数。
+
+        失败行（已损坏的 enc: 值）跳过并记 warning，不阻断启动——真正的
+        拦截在解密路径（四列空 → account_ready false → pick 跳过）。
+        """
+        changed = 0
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT id, auth_token, device_id, settings_token, cookie FROM accounts"
+            ).fetchall()
+            for row in rows:
+                sets: list[str] = []
+                vals: list[Any] = []
+                for field in CRED_FIELDS:
+                    val = str(row[field] or "")
+                    if not val or _secrets.is_encrypted(val):
+                        continue
+                    try:
+                        sets.append(f"{field}=?")
+                        vals.append(_secrets.encrypt(val, field=field))
+                    except Exception:  # noqa: BLE001
+                        continue
+                if sets:
+                    vals.append(row["id"])
+                    c.execute(
+                        f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", vals
+                    )
+                    changed += len(sets)
+        return changed
 
     # ── API Key ───────────────────────────────────────
     def list_keys(self) -> list[dict]:
@@ -456,11 +614,13 @@ class Store:
         with self._conn() as c:
             c.execute(
                 """INSERT INTO usage_log
-                   (ts, api_key_id, api_key_name, account_id, account_name, provider,
+                   (ts, request_id, api_key_id, api_key_name, account_id, account_name, provider,
                     model, prompt_tokens, completion_tokens, total_tokens, status,
-                    latency_ms, first_token_ms, error_code)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    latency_ms, first_token_ms, error_code,
+                    attempts, retry_reasons, model_effective, fallback_hops)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (_now(),
+                 str(kw.get("request_id") or ""),
                  kw.get("api_key_id"), kw.get("api_key_name"),
                  kw.get("account_id"), kw.get("account_name"), kw.get("provider"),
                  kw.get("model"),
@@ -470,7 +630,13 @@ class Store:
                  kw.get("status", "ok"),
                  int(kw.get("latency_ms", 0) or 0),
                  int(kw.get("first_token_ms", 0) or 0),
-                 str(kw.get("error_code", "") or "")),
+                 str(kw.get("error_code", "") or ""),
+                 int(kw.get("attempts", 1)),
+                 json.dumps(kw.get("retry_reasons") or [], ensure_ascii=False)
+                 if not isinstance(kw.get("retry_reasons"), str)
+                 else kw["retry_reasons"],
+                 str(kw.get("model_effective") or kw.get("model") or ""),
+                 int(kw.get("fallback_hops", 0) or 0)),
             )
 
     def recent_account_errors(self, days: int = 7) -> dict:
@@ -608,8 +774,9 @@ class Store:
 
     def recent_usage(self, limit: int = 100, offset: int = 0,
                      model: str = "", status: str = "",
-                     key_id: str = "", account_id: str = "") -> list[dict]:
-        """最近请求，支持分页与简单筛选。"""
+                     key_id: str = "", account_id: str = "",
+                     request_id: str = "") -> list[dict]:
+        """最近请求，支持分页与简单筛选（含按 request_id 反查）。"""
         conds, args = [], []
         if model:
             conds.append("model = ?")
@@ -626,6 +793,9 @@ class Store:
         if account_id:
             conds.append("account_id = ?")
             args.append(account_id)
+        if request_id:
+            conds.append("request_id = ?")
+            args.append(request_id)
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
         args.extend([max(1, int(limit)), max(0, int(offset))])
         with self._conn() as c:
@@ -697,7 +867,8 @@ class Store:
 
     def export_usage(self, since_ts: float | None = None,
                      until_ts: float | None = None, status: str = "",
-                     key_id: str = "", account_id: str = "") -> list[dict]:
+                     key_id: str = "", account_id: str = "",
+                     request_id: str = "") -> list[dict]:
         conds, args = [], []
         if since_ts is not None:
             conds.append("ts>=?")
@@ -718,13 +889,17 @@ class Store:
         if account_id:
             conds.append("account_id = ?")
             args.append(account_id)
+        if request_id:
+            conds.append("request_id = ?")
+            args.append(request_id)
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
         with self._conn() as c:
             rows = c.execute(
-                "SELECT ts, api_key_id, api_key_name, account_id, account_name, "
+                "SELECT ts, request_id, api_key_id, api_key_name, account_id, account_name, "
                 "provider, model, "
                 "prompt_tokens, completion_tokens, total_tokens, status, "
-                "latency_ms, first_token_ms, error_code "
+                "latency_ms, first_token_ms, error_code, "
+                "attempts, retry_reasons, model_effective, fallback_hops "
                 "FROM usage_log" + where + " ORDER BY id DESC LIMIT 100000",
                 tuple(args),
             ).fetchall()

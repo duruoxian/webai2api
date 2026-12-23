@@ -1,28 +1,33 @@
-# <img src="docs/screenshots/logo.png" width="34" valign="middle" alt=""> webai2api
+# <img src="plugin/assets/logo.png" width="34" valign="middle" alt=""> webai2api
 
 > 中文文档见 [README.md](README.md)
 
-Turn the web versions of DeepSeek, Zhipu (ChatGLM), Kimi and Qwen into a
-unified OpenAI-compatible API. **Two ways to run it** — pick one:
+The desktop build proxies DeepSeek, Zhipu (ChatGLM), Kimi and Qwen web accounts
+through one OpenAI-compatible API; the Magpie plugin also registers Tencent Yuanbao models.
+**Two ways to run it** — pick one:
 
-- **Standalone desktop** (v0.1.53, the last desktop build): double-click an exe, with its own window and admin panel. No Magpie needed.
-- **Magpie plugin** (current, plugin-v0.1.24): accounts, models, usage and sign-in live in Magpie's native UI; no separate panel.
+- **Magpie plugin 0.5.0 / core and sidecar 0.3.0**: accounts, models, usage and sign-in live in Magpie's native UI; no separate panel. The default branch provides this release line.
+- **Standalone desktop 0.2.0**: runs without Magpie on its own maintenance line, retaining its original provider scope. Do not mix its runtime with the plugin sidecar.
+
+Release targets are `plugin-v0.3.0` and `v0.2.0`; a version is published only when its actual Release assets are available. Binary delivery currently covers **Windows x64**; macOS / Linux builds are not claimed as validated.
 
 ## Two ways to run it
 
-### Option A · Standalone desktop (v0.1.53, the last desktop build)
+### Option A · Standalone desktop 0.2.0
 
 For people who want a self-contained app with its own window and admin panel.
 
-1. Open [Releases](https://github.com/duruoxian/webai2api/releases) and scroll down to **v0.1.53** (not the Latest at the top — that is the plugin sidecar). Download `webai2api-win64.zip`.
+1. Open [desktop v0.2.0](https://github.com/duruoxian/webai2api/releases/tag/v0.2.0) and download `webai2api-desktop-0.2.0-win64.zip` (also available with the identical-byte compatibility name `webai2api-win64.zip`). The plugin's Latest release is not the desktop bundle.
 2. Unzip it and double-click `webai2api.exe` (no Python install needed).
 3. On the first run, if SmartScreen appears: **More info → Run anyway**. If Windows says the file came from the Internet, right-click the exe → Properties → **Unblock**.
-4. A window opens on `http://127.0.0.1:8800/` (default password `admin`). Sign in to each platform from the home page; the address and key for ZCode / opencode are under "Connect my tools"; usage, proxy and model lists are under "Advanced".
+4. A local window opens on `http://127.0.0.1:8800/` using local access protection rather than a default admin password. Sign in to each platform from the home page; the address and key for ZCode / opencode are under "Connect my tools"; usage, proxy and model lists are under "Advanced".
 5. Close the window or choose Quit in the tray to stop. Data lives in `data/` beside the exe.
 
-> **v0.1.53 is the last standalone desktop build and is no longer updated.** New work goes into the Magpie plugin only.
+> Before upgrading, exit the old app and back up its `data/` directory. Extract the complete new runtime into a new location; do not replace only the exe or overwrite `_internal/`. Historical releases may behave differently from this maintenance line.
 
-### Option B · Magpie plugin (current, plugin-v0.1.24)
+### Option B · Magpie plugin 0.5.0
+
+> The [plugin Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) provides the plugin archive and matching complete sidecar. Default GitHub installation reads the default branch. For local checkout testing, see [plugin development](plugin/README.md#development).
 
 For people already using Magpie to route models and agents.
 
@@ -30,8 +35,8 @@ For people already using Magpie to route models and agents.
 2. Install the plugin (either way):
    - Command line: `magpie plugin add https://github.com/duruoxian/webai2api`
    - UI: Magpie → **Plugins** → **Discover** → **Have one in mind?** → `github:duruoxian/webai2api` → Install
-3. The first use downloads a ~39 MB local sidecar once; later starts reuse it.
-4. In Magpie → **Providers** → `webai2api` → **Sign in** → pick a site (DeepSeek / Zhipu / Kimi / Qwen). The login uses an embedded WebView2 window, not your daily browser.
+3. First use downloads the manifest-pinned complete Windows x64 sidecar, verifying its size, SHA-256 and full runtime file set before caching. Cache reuse is verified too.
+4. In Magpie → **Providers** → `webai2api` → **Sign in** → pick a site (DeepSeek / Zhipu / Kimi / Qwen / Tencent Yuanbao). The login uses an embedded WebView2 window, not your daily browser.
 5. In Magpie → **Agent**, pick `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
 
 No separate panel, tray icon or standalone proxy process: accounts, models and usage are all in Magpie's UI.
@@ -55,10 +60,10 @@ See [plugin/README.md](plugin/README.md) for the provider, sign-in and model det
 
 ## Features
 
-- **Multi-platform**: DeepSeek web, Zhipu chatglm.cn, Kimi (kimi.com), Qwen (chat.qwen.ai) — 9 models
+- **Multi-platform**: the Magpie plugin covers DeepSeek, Zhipu, Kimi, Qwen and Tencent Yuanbao. Yuanbao uses `ds` (DeepSeek V4.1 Flash, fast/thinking), `hy4-flash` (quick/deep) and `hy4` (expert), without a `yb-` prefix. Existing `yb-*` requests and model configurations remain migration-compatible. Names follow the current product requirement; upstream availability, limits and remote clean installation require version-specific validation.
 - **Multi-account**: independent credentials per account, pooled and rotated; does not touch your own browser sessions
 - **Multi-key**: issue separate API keys per client/use case; enable, disable or delete at any time
-- **Tool calling**: supported on all four platforms — opencode, Claude Code and ZCode agents can read/write files and run commands
+- **Tool calling**: supported on the four desktop platforms — opencode, Claude Code and ZCode agents can read/write files and run commands
 - **Image input**: DeepSeek and GLM accept images in messages (uploaded to the platform automatically)
 - **Usage stats**: input/output tokens per model, account and key
 - **Admin panel** (Chinese): manage accounts, keys and usage at `/admin` in the desktop build; the plugin uses Magpie's own Providers / Agents pages
@@ -136,9 +141,16 @@ copy(JSON.stringify({
 
 > Desktop: use the panel's key and `http://127.0.0.1:8800/v1`. Magpie plugin: pick `webai2api/<model>` in Magpie's Agent page.
 
-Available models: `deepseek-chat` / `deepseek-reasoner` / `GLM-5.3` /
+Model catalogue: `deepseek-chat` / `deepseek-reasoner` / `GLM-5.4` /
 `GLM-5.3-Flash` / `kimi-k3` / `kimi-k2.8` / `kimi-k2.6` / `qwen3.7-plus` /
 `qwen3.8-max` / `qwen3.8-omni-flash`.
+
+> GLM's catalogue default is `GLM-5.4`, alongside `GLM-5.3-Flash`; the built-in `GLM-5.3`
+> entry is retired. Website version selectors for these two models remain unverified, and this
+> update has no live GLM account/generation acceptance. Catalogue IDs or echoed response model
+> names do not prove the upstream version. Explicit per-model website `selected_model`
+> configuration is supported, but no unverified selectors are prepopulated; see the
+> [model configuration guide](docs/models-config-template.md#智谱网页选模).
 
 > `qwen3.8-max` is experimental: unstable under web proxying (occasional
 > incoherent output, a model-side issue). Prefer `qwen3.7-plus` when quality

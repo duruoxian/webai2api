@@ -61,6 +61,7 @@ from .translator import (
     convert_deepseek_to_openai_chunk,
     extract_images_from_messages,
 )
+from ...base import ATTEMPT_BUDGET_TOTAL, AttemptBudgetExhausted
 from ...tool_bridge import (
     SEAM_WINDOW,
     SeamTrimmer as _SeamTrimmer,
@@ -495,6 +496,8 @@ def _make_finish_chunk(finish_reason: str, model: str, completion_id: str) -> st
 
 class DeepSeekWebClient:
     """DeepSeek Web API 客户端。"""
+
+    uses_shared_attempt_budget = True
 
     def __init__(self, config: AppConfig, logger: Logger) -> None:
         self.config = config
@@ -976,6 +979,7 @@ class DeepSeekWebClient:
                 "model": model,
                 "turn_count": cached.turn_count,
                 "msg_count": msg_count,
+                "request_payload": payload,
             }
 
         ds_payload = convert_openai_to_deepseek(payload, self.config)
@@ -1003,6 +1007,7 @@ class DeepSeekWebClient:
             "model": model,
             "turn_count": 0,
             "msg_count": msg_count,
+            "request_payload": payload,
         }
 
     def _store_after_response(
@@ -1271,6 +1276,9 @@ class DeepSeekWebClient:
         # （max_concurrency=1 时会连锁 QueueTimeout，2026-11-01 审计）
         self._anti_rate_limit_pause(context="pre-acquire:chat")
         lease = self.request_queue.acquire(slot_name)
+        # 本轮重试原因（不含首发）：每次重试打开上游前写入，供共享预算
+        # 记入 retry_reasons；首发由 take() 的「第一次不记」语义丢弃。
+        retry_reason = str(payload.get("_wapi_attempt_reason") or "")
         try:
             while True:
                 response = None
@@ -1287,7 +1295,9 @@ class DeepSeekWebClient:
                         response = pending_response
                         pending_response = None
                     else:
-                        response, session_id = self._open_chat_stream(resolved)
+                        response, session_id = self._open_chat_stream_for_attempt(
+                            resolved, retry_reason
+                        )
 
                     full_text = ""
                     # nudge 重试轮接续上一轮的思考草稿（草稿+重试轮思考
@@ -1371,7 +1381,9 @@ class DeepSeekWebClient:
                             cont_resolved = self._continuation_resolved(
                                 resolved, session_id, last_response_message_id
                             )
-                            response, session_id = self._open_chat_stream(cont_resolved)
+                            response, session_id = self._open_chat_stream_for_attempt(
+                                cont_resolved, "upstream_continuation"
+                            )
                         except Exception as exc:  # noqa: BLE001
                             # 续写失败按截断收场
                             self.logger.warning("自动续写失败（按截断返回）: %s", exc)
@@ -1459,8 +1471,8 @@ class DeepSeekWebClient:
                             resolved, session_id, last_response_message_id
                         )
                         try:
-                            preopened, _nudge_session = self._open_chat_stream(
-                                nudge_resolved
+                            preopened, _nudge_session = self._open_chat_stream_for_attempt(
+                                nudge_resolved, "think_only_retry"
                             )
                         except (
                             ContextLengthExceededError,
@@ -1519,6 +1531,7 @@ class DeepSeekWebClient:
                         )
                         self._invalidate_and_delete_session(resolved)
                         resolved = self._resolve_conversation(payload)
+                        retry_reason = "empty_response"
                         continue
 
                     if not saw_upstream_finish:
@@ -1563,6 +1576,7 @@ class DeepSeekWebClient:
 
                 except ContextLengthExceededError:
                     context_retries += 1
+                    retry_reason = "context_length_exceeded"
                     self.logger.warning(
                         "上下文超限 (attempt=%d/%d)，从缓存移除并删除会话，使用完整历史重开新对话",
                         context_retries,
@@ -1576,6 +1590,7 @@ class DeepSeekWebClient:
 
                 except FileParseError as exc:
                     file_retries += 1
+                    retry_reason = "file_parse_error"
                     self.logger.warning(
                         "上游文件解析失败 (attempt=%d/%d): %s",
                         file_retries,
@@ -1598,6 +1613,7 @@ class DeepSeekWebClient:
 
                 except RateLimitError as exc:
                     rate_limit_retries += 1
+                    retry_reason = "rate_limited"
                     self._bump("rate_limit")
                     if rate_limit_retries >= MAX_RATE_LIMIT_RETRIES:
                         self.logger.error(
@@ -1753,6 +1769,8 @@ class DeepSeekWebClient:
             visible_all = ""
             # 仅在续写轮激活；None = 直通
             seam = None
+            # 本轮重试原因（不含首发），写入共享预算的 retry_reasons。
+            retry_reason = str(payload.get("_wapi_attempt_reason") or "")
 
             try:
                 while True:
@@ -1760,8 +1778,8 @@ class DeepSeekWebClient:
                     full_text = ""
                     full_reasoning = ""
                     try:
-                        response, current_session_id = self._open_chat_stream(
-                            current_resolved
+                        response, current_session_id = self._open_chat_stream_for_attempt(
+                            current_resolved, retry_reason
                         )
 
                         stripper = (
@@ -1946,11 +1964,26 @@ class DeepSeekWebClient:
                                 r = delta.get("reasoning_content", "") or ""
 
                                 if r:
-                                    # reasoning 原样透传，不参与检测
+                                    # reasoning 原样透传，不参与检测。若同一 delta
+                                    # 同时带正文（多 fragment 合并事件），只把
+                                    # reasoning 单独发，正文走下方检测器/可见链，
+                                    # 不能整块裸发也不能跳过累计。
                                     full_reasoning += r
-                                    yield _sse(openai_chunk)
+                                    if c:
+                                        rchunk = dict(openai_chunk)
+                                        rchoices = list(rchunk.get("choices") or [])
+                                        if rchoices and isinstance(rchoices[0], dict):
+                                            rcho = dict(rchoices[0])
+                                            rdelta = dict(rcho.get("delta") or {})
+                                            rdelta.pop("content", None)
+                                            rcho["delta"] = rdelta
+                                            rchoices[0] = rcho
+                                        rchunk["choices"] = rchoices
+                                        yield _sse(rchunk)
+                                    else:
+                                        yield _sse(openai_chunk)
                                     anything_yielded = True
-                                elif c:
+                                if c:
                                     # ★ 内容统一喂给检测器
                                     full_text += c
                                     for action in detector.feed(c):
@@ -1971,7 +2004,7 @@ class DeepSeekWebClient:
                                             yield from _emit_tool_calls(
                                                 action.tool_calls
                                             )
-                                elif finish_reason is None:
+                                elif not r and finish_reason is None:
                                     # 纯 role chunk / 空 delta chunk：原样透传
                                     # （续写轮客户端已收到过 role，跳过重复的）
                                     if skip_role and _is_role_only(openai_chunk):
@@ -2039,8 +2072,8 @@ class DeepSeekWebClient:
                                     current_session_id,
                                     last_response_message_id,
                                 )
-                                cont_resp, cont_session = self._open_chat_stream(
-                                    cont_resolved
+                                cont_resp, cont_session = self._open_chat_stream_for_attempt(
+                                    cont_resolved, "upstream_continuation"
                                 )
                                 if cont_session:
                                     current_session_id = cont_session
@@ -2123,8 +2156,8 @@ class DeepSeekWebClient:
                                 last_response_message_id,
                             )
                             try:
-                                nudge_resp, nudge_session = self._open_chat_stream(
-                                    nudge_resolved
+                                nudge_resp, nudge_session = self._open_chat_stream_for_attempt(
+                                    nudge_resolved, "think_only_retry"
                                 )
                                 if nudge_session:
                                     current_session_id = nudge_session
@@ -2204,8 +2237,8 @@ class DeepSeekWebClient:
                             # "stop" 判成正常收尾（2026-11-02 复审）
                             upstream_finish_reason = None
                             try:
-                                retry_resp, retry_session = self._open_chat_stream(
-                                    current_resolved
+                                retry_resp, retry_session = self._open_chat_stream_for_attempt(
+                                    current_resolved, "empty_response"
                                 )
                                 if retry_session:
                                     current_session_id = retry_session
@@ -2325,6 +2358,7 @@ class DeepSeekWebClient:
 
                     except ContextLengthExceededError:
                         context_retries += 1
+                        retry_reason = "context_length_exceeded"
                         self.logger.warning(
                             "流式上下文超限 (attempt=%d/%d, yielded=%s)",
                             context_retries,
@@ -2342,6 +2376,7 @@ class DeepSeekWebClient:
 
                     except FileParseError as exc:
                         file_retries += 1
+                        retry_reason = "file_parse_error"
                         self.logger.warning(
                             "上游文件解析失败 (attempt=%d/%d, yielded=%s): %s",
                             file_retries,
@@ -2369,6 +2404,7 @@ class DeepSeekWebClient:
 
                     except RateLimitError as exc:
                         rate_limit_retries += 1
+                        retry_reason = "rate_limited"
                         if anything_yielded:
                             self.logger.error(
                                 "流式已 yield %d 字节内容，无法重试限流: %s",
@@ -2574,6 +2610,7 @@ class DeepSeekWebClient:
             "mode": "cached",
             "ds_payload": ds_payload,
             "session_id": session_id,
+            "request_payload": current_resolved.get("request_payload") or {},
             "cache_key": f"__continue__{uuid.uuid4().hex}",
             "full_prefix": list(current_resolved.get("full_prefix") or []),
             "last_message": None,
@@ -2609,6 +2646,7 @@ class DeepSeekWebClient:
             "mode": "cached",
             "ds_payload": ds_payload,
             "session_id": session_id,
+            "request_payload": current_resolved.get("request_payload") or {},
             "cache_key": f"__think_only_nudge__{uuid.uuid4().hex}",
             "full_prefix": list(current_resolved.get("full_prefix") or []),
             "last_message": current_resolved.get("last_message"),
@@ -2619,7 +2657,41 @@ class DeepSeekWebClient:
             "__nudge_store_resolved__": current_resolved,
         }
 
-    def _open_chat_stream(self, resolved: dict):
+    def _take_shared_attempt(self, payload: dict[str, object],
+                             reason: str = "") -> bool:
+        budget = payload.get("_wapi_attempt_budget")
+        take = getattr(budget, "take", None)
+        if not callable(take):
+            return True
+        # retry_reasons 记录「为什么重试」：网关换号/重试的原因由
+        # _wapi_attempt_reason 带入；适配器内部重试（限流/续写/自愈/空响应）
+        # 必须传自己的真实原因，不能复用首轮写下的网关原因。
+        reason = str(reason or payload.get("_wapi_attempt_reason") or "")
+        if not take(reason):
+            raise AttemptBudgetExhausted("request attempt budget exhausted")
+        return True
+
+    def _open_chat_stream_for_attempt(self, resolved: dict, reason: str = ""):
+        """Open one upstream attempt while tolerating legacy test doubles.
+
+        The real opener accepts the retry reason so the shared budget can record
+        internal retries.  Older injected openers only accept ``resolved``;
+        bind the signature before calling so those doubles keep exercising the
+        same response state machine without hiding errors from the real opener.
+        """
+        opener = self._open_chat_stream
+        try:
+            import inspect
+
+            inspect.signature(opener).bind(resolved, reason)
+        except (TypeError, ValueError):
+            return opener(resolved)
+        return opener(resolved, reason)
+
+    def _open_chat_stream(self, resolved: dict, reason: str = ""):
+        # 每次真正打开 DeepSeek completion 上游前消耗同一请求预算，
+        # 包括上下文续写、限流、空响应和工具自愈轮。
+        self._take_shared_attempt(resolved.get("request_payload") or {}, reason)
         # 子轮（断流续写/nudge/空响应重试）不经过 acquire 停顿点：这里兜底
         # 硬性最小间隔，杜绝主请求→子轮背靠背连打上游（2026-11-01 复审）。
         # 长尾随机停顿仍只在 acquire 前（不占槽睡觉）。

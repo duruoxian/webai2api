@@ -375,7 +375,10 @@ def test_relay_rejects_missing_token(relay_server):
     url = f"http://127.0.0.1:{server.server_port}/shutdown"
     with pytest.raises(urllib.error.HTTPError) as ei:
         urllib.request.urlopen(urllib.request.Request(url, data=b"", method="POST"), timeout=5)
-    assert ei.value.code == 403
+    # §7.13：全端点统一 401（此前 403 的语义保留：未鉴权必须被拒）
+    assert ei.value.code == 401
+    assert json.loads(ei.value.read()) == {"error": "unauthorized"}
+    assert not _rt.stop.is_set(), "未鉴权请求不得触发停止"
 
 
 def test_relay_accepts_valid_token(relay_server):
@@ -389,7 +392,8 @@ def test_relay_accepts_valid_token(relay_server):
     ) as r:
         assert r.status == 200
         assert json.loads(r.read()) == {"ok": True}
-    assert rt.stop.wait(timeout=1)
+    # ACK 先于 handler 设置事件；等待事件而非假设跨线程调度顺序。
+    assert rt.stop.wait(timeout=1), "有效停止请求 ACK 后必须设置停止事件"
 
 
 def test_relay_body_size_limit(relay_server):
@@ -408,12 +412,30 @@ def test_relay_body_size_limit(relay_server):
     conn.close()
 
 
-def test_relay_health_stays_open(relay_server):
-    server, _rt = relay_server
+def test_relay_health_requires_token_and_returns_whitelist(relay_server):
+    # §7.13：/health 不再是公开端点，无/错 token 一律 401；正确 token 只回 3 键
+    server, rt = relay_server
+    url = f"http://127.0.0.1:{server.server_port}/health"
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        urllib.request.urlopen(url, timeout=5)
+    assert ei.value.code == 401
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        urllib.request.urlopen(
+            urllib.request.Request(url, headers={"X-Relay-Token": "wrong-token"}),
+            timeout=5,
+        )
+    assert ei.value.code == 401
+    rt.ready = True
+    rt.logged_in = True
+    rt.url = "https://chat.qwen.ai/?secret=1"
     with urllib.request.urlopen(
-        f"http://127.0.0.1:{server.server_port}/health", timeout=5
+        urllib.request.Request(url, headers={"X-Relay-Token": "tok123456"}),
+        timeout=5,
     ) as r:
         assert r.status == 200
+        body = json.loads(r.read())
+    assert set(body) == {"ok", "logged_in", "active"}
+    assert "account_id" not in body and "url" not in body
 
 
 # ── P3 批次 ────────────────────────────────────────────────

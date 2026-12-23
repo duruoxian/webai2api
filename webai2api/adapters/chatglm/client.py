@@ -20,6 +20,7 @@ import uuid
 from logging import Logger
 
 from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
+from ... import models_config
 from ...tools import prompts as tool_prompts
 from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import GlmConfig
@@ -486,6 +487,10 @@ class _GlmParts:
         # 不能只丢：模型在会话历史里看到自己「调用过」却没有结果，下一轮
         # 只会道歉重试。调用方据此在下一轮回一条纠正提示。
         self.dropped_names: list[str] = []
+        # 平台内置 finish 完成信号：不是模型误调工具（实测 Agent 工具轮几乎
+        # 每轮都会收到），不能触发清单外纠正重试（否则白烧一次上游、还会把
+        # 「上一轮不需要工具调用」这类元解释拼进正文）。
+        self.platform_finish = False
         self.text = ""  # 全量正文
         self.reasoning = ""  # 全量思考
 
@@ -517,11 +522,16 @@ class _GlmParts:
         # 混进 tool_calls 会让客户端收到无法执行的调用。名字按归一形
         # 匹配变体、命中时下发声明名（与 tool_bridge.resolve_tool_name
         # 同语义；2026-11-01 审计 D-4 拉平）
+        raw = str(data.get("name") or "").strip()
+        if raw.lower() == "finish":
+            # 智谱平台每轮收尾的完成信号（不是客户端工具，也不是误调）：
+            # 静默吸收并标记，供「正文空而答案在思考里」的兜底换位使用。
+            self.platform_finish = True
+            return
         if not self._allowed_tools:
             return
         name = tool_bridge.resolve_tool_name(name, self._allowed_tools)
         if not name:
-            raw = str(data.get("name") or "").strip()
             if raw and raw not in self.dropped_names:
                 self.dropped_names.append(raw)
             return
@@ -881,6 +891,18 @@ class ChatGlmWebClient:
         return self.config.assistant_id
 
     @staticmethod
+    def _selected_model(model: str) -> str:
+        record = models_config.model_entry(model)
+        if record.get("provider") != "chatglm":
+            return ""
+        selected = record.get("internal", {}).get("selected_model")
+        if selected is None or selected == "":
+            return ""
+        if not isinstance(selected, str) or not selected.strip():
+            raise GlmError("智谱 internal.selected_model 必须为非空字符串", 400)
+        return selected
+
+    @staticmethod
     def _resolve_mode(model: str, effort: str) -> tuple[str, str]:
         """把客户端的 reasoning_effort 收敛成智谱官网的三档。
 
@@ -925,6 +947,10 @@ class ChatGlmWebClient:
         }
         if effort:
             meta["reasoning_effort"] = effort
+        # 网页 selector 独立于显示名和 assistant_id，只使用该模型的显式配置。
+        selected_model = self._selected_model(model)
+        if selected_model:
+            meta["selected_model"] = selected_model
         # 图片 part：字段名逐字对齐网页端（file_id/image_url/file_size/order），
         # 抓帧实测缺字段或用错字段名上游会静默丢图
         parts: list[dict] = [{"type": "text", "text": content}]
@@ -1189,7 +1215,7 @@ class ChatGlmWebClient:
 
         def _drain(resp) -> bool:
             """消费一个上游 SSE 流直到 finish/断流，返回是否见到 finish 帧。"""
-            nonlocal conv_id, saw_any_event
+            nonlocal conv_id, saw_any_event, platform_finish
             for event in self._iter_events(resp):
                 saw_any_event = True
                 if not isinstance(event, dict):
@@ -1198,6 +1224,7 @@ class ChatGlmWebClient:
                     conv_id = event["conversation_id"]
                 if isinstance(event.get("parts"), list):
                     acc.consume(event["parts"])
+                    platform_finish = platform_finish or acc.platform_finish
                     for nm in acc.dropped_names:
                         if nm not in dropped_names:
                             dropped_names.append(nm)
@@ -1212,10 +1239,12 @@ class ChatGlmWebClient:
                     "tool_calls": all_calls + acc.tool_calls,
                     "dropped": list(dropped_names),
                     "finish_seen": saw_finish,
+                    "platform_finish": platform_finish,
                 }
             return False
 
         saw_any_event = False
+        platform_finish = False
         try:
             try:
                 try:
@@ -1386,6 +1415,7 @@ class ChatGlmWebClient:
             "tool_calls": all_calls,
             "dropped": list(dropped_names),
             "finish_seen": saw_finish,
+            "platform_finish": platform_finish,
         }
 
     def _delete_conversation(
@@ -1663,6 +1693,7 @@ class ChatGlmWebClient:
         native: list = []
         dropped: list[str] = []
         finish_seen = True
+        platform_finish = False
         # P0 空响应重试（对齐 deepseek/kimi/qwen，2026-11-01 审计 G-3 补课）：
         # 上游正常结束但正文/思考/调用全空 → 弃会话重跑一次
         for attempt in range(2):
@@ -1670,6 +1701,7 @@ class ChatGlmWebClient:
             native = []
             dropped = []
             finish_seen = True
+            platform_finish = False
             conv_id = ""
             for ev in self._stream_events(payload):
                 if isinstance(ev, str):
@@ -1678,6 +1710,7 @@ class ChatGlmWebClient:
                 text, reasoning = ev["text"], ev["reasoning"]
                 native = ev.get("tool_calls") or native
                 dropped = ev.get("dropped") or dropped
+                platform_finish = bool(ev.get("platform_finish")) or platform_finish
                 if ev.get("__done__"):
                     finish_seen = bool(ev.get("finish_seen", True))
                     conv_id = str(ev.get("conv_id") or "")
@@ -1712,7 +1745,8 @@ class ChatGlmWebClient:
                 fixed = self._invalid_tool_retry(payload, tools, dropped, text)
             if not fixed:
                 fixed = self._stray_retry(payload, tools, text)
-            if not fixed and not text.strip() and reasoning.strip():
+            if (not fixed and not text.strip() and reasoning.strip()
+                    and not platform_finish):
                 fixed = self._empty_turn_retry(payload, tools)
             if fixed:
                 text, reasoning, calls = fixed
@@ -1770,7 +1804,9 @@ class ChatGlmWebClient:
             _strip_tool_block(_dedup_repeated(text)),
             reasoning,
             legacy=self.config.legacy_reasoning_in_content,
-            allow_promote=not tools,
+            # 平台已发 finish（模型认为本轮完成）时，思考里就是最终答案：
+            # 与无工具轮同口径补成正文，避免答案只藏在思考通道里。
+            allow_promote=(not tools) or platform_finish,
         )
         if tools and not content.strip() and not calls:
             content = EMPTY_TURN_NOTICE
@@ -1912,6 +1948,7 @@ class ChatGlmWebClient:
         native: list = []
         dropped: list[str] = []
         finish_seen = True
+        platform_finish = False
         for attempt in range(2):
             buf = (
                 tool_bridge.DeltaToolBuffer(
@@ -1931,6 +1968,7 @@ class ChatGlmWebClient:
             native = []
             dropped = []
             finish_seen = True
+            platform_finish = False
             conv_id = ""
             emitted_any = False
             content_sent = False
@@ -1943,6 +1981,7 @@ class ChatGlmWebClient:
                         continue
                     native = ev.get("tool_calls") or native
                     dropped = ev.get("dropped") or dropped
+                    platform_finish = bool(ev.get("platform_finish")) or platform_finish
                     if ev.get("__done__"):
                         finish_seen = bool(ev.get("finish_seen", True))
                         conv_id = str(ev.get("conv_id") or "")
@@ -1985,7 +2024,8 @@ class ChatGlmWebClient:
                         fixed = self._stray_retry(
                             payload, payload.get("tools") or [], buf.text
                         )
-                    if not fixed and not sent_text.strip() and sent_reasoning.strip():
+                    if (not fixed and not sent_text.strip()
+                            and sent_reasoning.strip() and not platform_finish):
                         # 只想了没产出：催一次真实调用/回答，绝不把思考当正文
                         fixed = self._empty_turn_retry(
                             payload, payload.get("tools") or []
@@ -2066,6 +2106,10 @@ class ChatGlmWebClient:
                     emitted_any = True
                     content_sent = True
                     yield chunk({"content": out_c})
+            if (has_tools and platform_finish and not sent_text.strip()
+                    and sent_reasoning.strip()):
+                # 平台已声明完成、正文为空、答案全在思考：收尾补发为正文
+                rs.enable_promote_empty()
             out_r, out_c = rs.finish()
             if out_r:
                 emitted_any = True

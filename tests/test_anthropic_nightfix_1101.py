@@ -2,7 +2,7 @@
 
 - A1：并行 tool_use 流（GW-1 残余）——_switch 同类短路使第二条调用的
   content_block_start 不发、参数拼进第一条。Claude Code agent 循环高频触发。
-- D8：args 被思考/正文打断后重开无名块 → 用记住的 meta 重开。
+- D8：args 被思考/正文打断 → 保留同一工具块，延迟交错内容直到参数收完。
 - A2：纯图片 user 消息整条蒸发 → 降级占位文本保住轮次。
 - B6：tool_choice 官方对象形态（{"type":"any"}）此前静默丢失。
 - B2：tool_result 乱序回传时结果互换 → id 精确配对。
@@ -71,7 +71,7 @@ def test_parallel_tool_use_two_blocks():
     assert json.loads(args[1]) == {"y": 2}
 
 
-def test_args_interrupted_by_text_reopens_named():
+def test_args_interrupted_by_thinking_keep_one_named_block():
     tr = AnthropicStreamTranslator("m")
     events: list[str] = []
     events += tr.feed(_chunk({"tool_calls": [
@@ -87,10 +87,15 @@ def test_args_interrupted_by_text_reopens_named():
     ev = _parse(events)
     starts = [d for t, d in ev if t == "content_block_start"]
     tool_blocks = [s for s in starts if s["content_block"]["type"] == "tool_use"]
-    assert len(tool_blocks) == 2, "打断后必须重开一个 tool_use 块"
-    reopened = tool_blocks[1]["content_block"]
-    assert reopened["name"] == "shell", f"重开块必须带 name: {reopened}"
-    assert reopened["id"] == "call_A", "重开块必须带原 id"
+    assert len(tool_blocks) == 1, "同一次调用不得拆成两个参数残缺的 tool_use 块"
+    block = tool_blocks[0]["content_block"]
+    assert block["name"] == "shell"
+    assert block["id"] == "call_A"
+    args = "".join(d["delta"]["partial_json"] for t, d in ev
+                   if t == "content_block_delta" and d["delta"]["type"] == "input_json_delta")
+    assert json.loads(args) == {"command": "ls -la"}
+    assert any(t == "content_block_delta" and d["delta"].get("thinking") == "想一想"
+               for t, d in ev), "交错的思考不能丢失"
 
 
 def test_image_only_message_becomes_placeholder():

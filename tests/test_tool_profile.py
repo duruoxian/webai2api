@@ -7,9 +7,10 @@ from webai2api.tools import registry
 def test_builtin_profiles_cover_four_providers():
     from webai2api.tools.profile import BUILTIN_PROFILES
 
-    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen"}
+    assert set(BUILTIN_PROFILES) == {"deepseek", "chatglm", "kimi", "qwen", "yuanbao"}
     assert BUILTIN_PROFILES["deepseek"].mode == "native"
     assert BUILTIN_PROFILES["qwen"].format == "tag"
+    assert BUILTIN_PROFILES["yuanbao"].format == "tag"
     assert all(p.max_calls >= 1 for p in BUILTIN_PROFILES.values())
 
 

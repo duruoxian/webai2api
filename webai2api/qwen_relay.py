@@ -14,6 +14,8 @@ import hmac
 import json
 import os
 import queue
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -63,7 +65,7 @@ def relay_token(acc_id: str) -> str:
     中继虽只绑 127.0.0.1，但本机任意进程都能连：/chat 可烧账号额度、
     /delete 能删云端会话、/shutdown 能杀中继——因此 /delete /chat
     /shutdown 都要求 X-Relay-Token（token 写进 relay_state，只有合法
-    读状态文件的调用方拿得到）。/health 保持开放（不泄敏感信息）。
+    读状态文件的调用方拿得到）；/health 同样要求鉴权（§7.13）。
     """
     return str(read_state(acc_id).get("token") or "")
 
@@ -175,7 +177,18 @@ _RELAY_JS = r"""
     };
   }
 
+  const activeRequests = new Map();
+  window.__qwenRelayStop = function(reqId){
+    const controller = activeRequests.get(reqId);
+    if(!controller) return false;
+    controller.abort();
+    return true;
+  };
   window.__qwenRelayStart = async function(reqId, req){
+    if(activeRequests.has(reqId)) return false;
+    const controller = new AbortController();
+    activeRequests.set(reqId, controller);
+    let reader = null;
     const push = async function(kind, data){
       try{
         await window.pywebview.api.relay_push(reqId, kind, JSON.stringify(data || {}));
@@ -207,6 +220,7 @@ _RELAY_JS = r"""
 
       async function createChat(){
         const r = await fetch(base + '/api/v2/chats/new', {
+          signal: controller.signal,
           method: 'POST',
           credentials: 'include',
           headers: httpHeaders({'Accept': 'application/json, text/plain, */*'}),
@@ -243,10 +257,12 @@ _RELAY_JS = r"""
         if(req.debug) await push('debug', {body: body, url: url, chat_id: chatId});
         try{
           resp = await fetch(url, {
+            signal: controller.signal,
             method: 'POST', credentials: 'include',
             headers: httpHeaders(), body: JSON.stringify(body),
           });
         }catch(e){
+          if(controller.signal.aborted) throw e;
           await push('error', {message: '页面 fetch 失败: ' + String(e)});
           return;
         }
@@ -279,7 +295,9 @@ _RELAY_JS = r"""
       let responseId = '';
       let primaryResponseId = '';
       let answerChars = 0;
+      let reasoningChars = 0;
       let sawFinish = false;
+      let finishReason = 'stop';
       const seenReasoning = {};
       // ── 多路候选回答过滤（移植自 Rfym21/Qwen2API）─────────────
       // 上游偶尔对同一次请求开多路候选回答：多个 response.created
@@ -314,7 +332,7 @@ _RELAY_JS = r"""
       if(!resp.body || !resp.body.getReader){
         await push('error', {message: '当前浏览器不支持流式读取'}); return;
       }
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
       let finished = false;
@@ -327,7 +345,8 @@ _RELAY_JS = r"""
           line = line.replace(/\r$/, '').trim();
           if(!line.startsWith('data:')) continue;
           const raw = line.slice(5).trim();
-          if(!raw || raw === '[DONE]') continue;
+          if(!raw) continue;
+          if(raw === '[DONE]'){ sawFinish = true; finished = true; continue; }
           let ev;
           try{ ev = JSON.parse(raw); }catch(e){ continue; }
           // 多路候选过滤：非主回答流的帧整条丢弃（错误帧不带 response_id，不受影响）
@@ -371,6 +390,7 @@ _RELAY_JS = r"""
                 const s = String(t);
                 if(seenReasoning[s]) continue;
                 seenReasoning[s] = true;
+                reasoningChars += s.length;
                 await push('reasoning', {content: s});
               }
             }else if(phase === 'answer' || phase === '' || !phase){
@@ -384,27 +404,37 @@ _RELAY_JS = r"""
               }
             }
             if(typeof d.reasoning_content === 'string' && d.reasoning_content){
+              reasoningChars += d.reasoning_content.length;
               await push('reasoning', {content: d.reasoning_content});
             }
             if(ch.finish_reason){
               sawFinish = true;
-              // 只有确实拿到过正文才提前收尾；否则继续读后续 response
-              if(answerChars > 0) finished = true;
+              finishReason = ch.finish_reason;
+              // 任一输出通道有内容且已有终态即可收尾，无须等连接 EOF。
+              if(answerChars > 0 || reasoningChars > 0) finished = true;
             }
           }
         }
         if(chunk.done) finished = true;
       }
-      if(answerChars === 0){
-        await push('error', {
-          message: sawFinish ? '模型返回了空内容，请换个档位或重试' : '模型未返回任何内容，请重试',
-          empty: true,
-        });
+      if(answerChars === 0 && reasoningChars === 0 && sawFinish){
+        await push('error', {message: '模型返回了空内容，请换个档位或重试', empty: true});
         return;
       }
-      await push('done', {chat_id: chatId, response_id: responseId});
+      await push('done', {chat_id: chatId, response_id: responseId,
+                          finish_seen: sawFinish, finish: sawFinish ? finishReason : 'length'});
     }catch(e){
-      await push('error', {message: String(e)});
+      if(controller.signal.aborted){
+        await push('done', {finish: 'cancelled', finish_seen: false});
+      }else{
+        await push('error', {message: String(e)});
+      }
+    }finally{
+      if(reader){
+        try{ await reader.cancel(); }catch(e){}
+        try{ reader.releaseLock(); }catch(e){}
+      }
+      activeRequests.delete(reqId);
     }
   };
   window.__qwenRelayDelete = async function(reqId, chatId){
@@ -453,6 +483,9 @@ class _Runtime:
         self.acc_id = acc_id
         self.window = None
         self.queues: dict[str, queue.Queue] = {}
+        self.chat_requests: set[str] = set()
+        self.stopping_requests: set[str] = set()
+        self.completed_requests: dict[str, float] = {}
         self.lock = threading.Lock()
         self.js_lock = threading.Lock()
         self.ready = False
@@ -467,12 +500,13 @@ class _Runtime:
 
     def push(self, req_id: str, kind: str, data: str) -> bool:
         with self.lock:
-            q = self.queues.get(req_id)
-        if q is not None:
-            try:
-                q.put((kind, data), timeout=5)
-            except Exception:
-                pass
+            q = self.queues.get(req_id) if req_id not in self.stopping_requests else None
+        if q is None:
+            return False
+        try:
+            q.put((kind, data), timeout=5)
+        except queue.Full:
+            return False
         if kind == "error":
             try:
                 obj = json.loads(data or "{}")
@@ -501,6 +535,48 @@ class _Runtime:
                 + json.dumps(req, ensure_ascii=False)
                 + ")")
 
+    def stop_request(self, req_id: str, *, timeout_s: float = 2.0) -> dict:
+        def answer(status):
+            return {"ok": status in ("stopped", "already_done"), "status": status,
+                    "request_id": req_id, "mechanism": "page_abort"}
+
+        with self.lock:
+            if req_id in self.completed_requests or req_id in self.stopping_requests:
+                return answer("already_done")
+            if req_id not in self.chat_requests:
+                return answer("unknown_request")
+        if timeout_s <= 0 or not self.js_lock.acquire(timeout=timeout_s):
+            return answer("timeout")
+        try:
+            with self.lock:
+                if req_id not in self.chat_requests or req_id in self.stopping_requests:
+                    return answer("already_done")
+            if self.window is None:
+                return answer("unsupported")
+            stopped = self.window.evaluate_js(
+                "window.__qwenRelayStop ? window.__qwenRelayStop("
+                + json.dumps(req_id) + ") : null")
+            if stopped is None:
+                return answer("unsupported")
+            if not stopped:
+                return answer("already_done")
+            # Wake a blocked reader even if the page callback is delayed.
+            with self.lock:
+                q = self.queues.get(req_id)
+                if q is not None and req_id in self.chat_requests:
+                    self.stopping_requests.add(req_id)
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                    q.put_nowait(("done", '{"finish":"cancelled","finish_seen":false}'))
+            return answer("stopped")
+        except Exception:
+            return answer("error")
+        finally:
+            self.js_lock.release()
+
     def delete_chat(self, req_id: str, chat_id: str) -> None:
         if not self.ready or self.window is None:
             raise RuntimeError("中继浏览器尚未就绪")
@@ -528,18 +604,39 @@ class _RelayApi:
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    server_version = "wapi-relay"
+    sys_version = ""
     runtime: _Runtime
+
+    def version_string(self) -> str:  # §7.13：Server 头固定 wapi-relay
+        return "wapi-relay"
 
     def log_message(self, *a):
         pass
 
     def _authorized(self) -> bool:
+        """fail-closed：token 为空一律拒绝；缺失/不符一律 401。"""
         want = str(getattr(self.server, "relay_token", "") or "")
         if not want:
-            # 旧版中继进程/测试桩没有 token：放行保持兼容
-            return True
-        got = self.headers.get("x-relay-token") or ""
-        return hmac.compare_digest(str(got), want)
+            return False
+        got = str(self.headers.get("x-relay-token") or "")
+        try:
+            return hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _drain_body(self) -> None:
+        """401/不读体就关连接会让客户端看到 RST 而非响应；先读掉请求体。"""
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            return
+        if length <= 0:
+            return
+        try:
+            self.rfile.read(min(length, 2_000_000))
+        except Exception:
+            pass
 
     def _read_body(self, limit: int = 2_000_000):
         """读 JSON 请求体，带体积上限（防本机进程无限制打爆内存）。"""
@@ -562,13 +659,44 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         try:
             self.wfile.write(raw)
         except Exception:
             pass
 
+    def send_error(self, code, message=None, explain=None):
+        """stdlib 解析/未实现方法错误同样走 JSON + 三头（§7.13）。"""
+        try:
+            short = self.responses.get(code, ("error", ""))[0]
+        except Exception:  # noqa: BLE001
+            short = "error"
+        reason = str(message or short or "error")
+        raw = json.dumps({"error": reason}, ensure_ascii=False).encode("utf-8")
+        try:
+            self.log_error("code %d, message %s", code, reason)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.send_response(code, reason)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
+
     def do_GET(self):
+        if not self._authorized():
+            self._send_json({"error": "unauthorized"}, 401)
+            return
         if self.path.startswith("/health"):
             self._send_json(_health_payload(self.runtime))
         else:
@@ -576,11 +704,27 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._authorized():
-            self._send_json({"error": "unauthorized"}, 403)
+            self._drain_body()
+            self._send_json({"error": "unauthorized"}, 401)
             return
         if self.path.startswith("/shutdown"):
+            self._drain_body()
             self._send_json({"ok": True})
             self.runtime.stop.set()
+            return
+        if self.path == "/stop":
+            req = self._read_body()
+            if req is None:
+                return
+            req_id = req.get("req_id")
+            if not isinstance(req_id, str) or not req_id.strip():
+                self._send_json({"error": "req_id required"}, 400)
+                return
+            timeout_s = req.get("timeout_s", 2.0)
+            if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool):
+                timeout_s = 2.0
+            self._send_json(self.runtime.stop_request(
+                req_id, timeout_s=max(0.0, min(2.0, timeout_s))))
             return
         if self.path.startswith("/delete"):
             req = self._read_body()
@@ -628,31 +772,53 @@ class _Handler(BaseHTTPRequestHandler):
         req = self._read_body()
         if req is None:
             return
-        req_id = uuid.uuid4().hex
+        req_id = req.get("req_id") or uuid.uuid4().hex
+        if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 200:
+            self._send_json({"error": "invalid req_id"}, 400)
+            return
         q: queue.Queue = queue.Queue(maxsize=2000)
         with self.runtime.lock:
+            now = time.monotonic()
+            self.runtime.completed_requests = {
+                key: expiry for key, expiry in self.runtime.completed_requests.items()
+                if expiry > now
+            }
+            if req_id in self.runtime.queues or req_id in self.runtime.completed_requests:
+                self._send_json({"error": "duplicate req_id"}, 409)
+                return
             self.runtime.queues[req_id] = q
+            self.runtime.chat_requests.add(req_id)
         try:
             self.runtime.start_request(req_id, req)
         except Exception as exc:
+            self.runtime.stop_request(req_id)
             with self.runtime.lock:
                 self.runtime.queues.pop(req_id, None)
+                self.runtime.chat_requests.discard(req_id)
+                self.runtime.stopping_requests.discard(req_id)
             self._send_json({"error": str(exc)}, 503)
             return
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        self.close_connection = True
         deadline = time.time() + _RELAY_STREAM_TIMEOUT
         ended = False
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
             while time.time() < deadline:
                 try:
                     kind, data = q.get(timeout=1.0)
                 except queue.Empty:
                     if self.runtime.stop.is_set():
+                        break
+                    # A silent/disconnected consumer may never trigger a write.
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
                         break
                     continue
                 try:
@@ -685,19 +851,33 @@ class _Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
+            if not ended:
+                self.runtime.stop_request(req_id)
             with self.runtime.lock:
                 self.runtime.queues.pop(req_id, None)
+                self.runtime.chat_requests.discard(req_id)
+                self.runtime.stopping_requests.discard(req_id)
+                self.runtime.completed_requests[req_id] = time.monotonic() + 30.0
 
 
 def _run_webview(acc_id: str, quiet: bool = False) -> None:
+    store = Store(user_data_dir() / "webai2api.db")
+    try:
+        _run_webview_with_store(acc_id, store, quiet=quiet)
+    finally:
+        try:
+            store.checkpoint()
+        finally:
+            store.close()
+
+
+def _run_webview_with_store(acc_id: str, store, quiet: bool = False) -> None:
     global _RUNTIME
     import webview
 
     data_dir = user_data_dir()
-    store = Store(data_dir / "webai2api.db")
     acc = store.get_account(acc_id)
     if not acc or acc.get("provider") != "qwen":
-        clear_state(acc_id)
         return
 
     storage = data_dir / "browser_profiles" / acc_id
@@ -724,21 +904,16 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
     token = uuid.uuid4().hex + uuid.uuid4().hex
     server.relay_token = token
     port = server.server_port
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    write_state(acc_id, {
-        "pid": os.getpid(),
-        "port": port,
-        "provider": "qwen",
-        "started_at": time.time(),
-        "token": token,
-    })
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
 
     def _wait_ready(timeout: float) -> bool:
         """等页面重新加载完、pywebview 桥接与注入脚本都就位。"""
         runtime.ready = False
         deadline = time.time() + timeout
-        while time.time() < deadline and not runtime.stop.is_set():
-            time.sleep(0.5)
+        while time.time() < deadline:
+            if runtime.stop.wait(0.5):
+                return False
             try:
                 url = window.get_current_url() or ""
             except Exception:
@@ -766,8 +941,7 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
             last_check = 0.0
             last_sync = 0.0
             last_token = ""
-            while not runtime.stop.is_set():
-                time.sleep(1.0)
+            while not runtime.stop.wait(1.0):
                 # 请求侧发现过期会置位；这里统一整页重载换票
                 if runtime.reload_needed.is_set():
                     runtime.reload_needed.clear()
@@ -825,58 +999,69 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
                     except Exception:
                         pass
         finally:
+            runtime.stop.set()
             try:
-                server.shutdown()
+                window.destroy()
             except Exception:
                 pass
-            clear_state(acc_id)
 
-    webview.start(worker, storage_path=str(storage), private_mode=False)
+    worker_done = threading.Event()
+    worker_started = threading.Event()
+
+    def managed_worker():
+        worker_started.set()
+        try:
+            worker()
+        finally:
+            worker_done.set()
+
+    try:
+        write_state(acc_id, {
+            "pid": os.getpid(), "port": port, "provider": "qwen",
+            "started_at": time.time(), "token": token,
+        })
+        webview.start(managed_worker, storage_path=str(storage), private_mode=False)
+    finally:
+        runtime.stop.set()
+        # pywebview's worker can still be syncing credentials; join its work
+        # before the caller checkpoints/closes this relay's original Store.
+        if worker_started.is_set():
+            worker_done.wait()
+        server.shutdown()
+        server.server_close()
+        server_thread.join()
+        _RUNTIME = None
+        # Parent/next bootstrap clears state only after confirming this process
+        # exited. Removing it here would hide a still-live helper from callers.
 
 
 def run_qwen_relay(acc_id: str, quiet: bool = False) -> None:
-    _run_webview(acc_id, quiet=quiet)
+    from .profile_lock import ProfileLock, valid_account_id
+
+    if not valid_account_id(acc_id):
+        raise ValueError("invalid account_id")
+    lock = ProfileLock(acc_id, "relay")
+    if not lock.acquire(reclaim_dead=True):
+        raise RuntimeError("profile_locked")
+    try:
+        _run_webview(acc_id, quiet=quiet)
+    finally:
+        lock.release()
 
 
 # ── 主程序侧：启动 / 复用 ──────────────────────────────────
 
-def stop_relay(acc_id: str, timeout: float = 5.0) -> None:
-    """停止指定账号的中继（登录前/退出时用）。"""
-    st = read_state(acc_id)
-    port = int(st.get("port") or 0)
-    pid = int(st.get("pid") or 0)
-    if port:
-        try:
-            import urllib.request
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    f"http://127.0.0.1:{port}/shutdown",
-                    data=b"{}",
-                    method="POST",
-                    headers={"X-Relay-Token": str(st.get("token") or "")}),
-                timeout=2)
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if pid:
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                               capture_output=True, timeout=timeout,
-                               creationflags=0x08000000)
-            else:
-                os.kill(pid, 15)
-        except Exception:
-            pass
-    clear_state(acc_id)
+def stop_relay(acc_id: str, timeout: float = 5.0) -> bool:
+    """兼容入口：统一走身份/退出确认门，不能凭状态文件 PID 强杀。"""
+    from .relay_control import stop_relay as confirmed_stop
+
+    return confirmed_stop("qwen", acc_id, timeout=timeout, wait_exit=True)
 
 
-def stop_all_relays() -> None:
-    try:
-        for p in _state_dir().glob("*.json"):
-            stop_relay(p.stem)
-    except Exception:
-        pass
+def stop_all_relays() -> dict[str, bool]:
+    from .relay_control import stop_all
+
+    return stop_all()
 
 
 _ENSURE_LOCKS: dict[str, threading.Lock] = {}
@@ -908,35 +1093,55 @@ class RelayManager:
         return cmd
 
     @staticmethod
-    def _health(port: int, timeout: float = 2.0) -> dict:
+    def _health(port: int, token: str = "", timeout: float = 2.0) -> dict:
         import urllib.request
+        if not port:
+            return {}
         try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/health", timeout=timeout) as r:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"X-Relay-Token": str(token or "")})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             return {}
 
-    def ensure(self, timeout: float = 45.0, quiet: bool = False) -> int:
+    def ensure(self, timeout: float = 45.0, quiet: bool = False, *,
+               stop_event: threading.Event | None = None) -> int:
+        from .profile_lock import valid_account_id
+        from .relay_control import owned_child, register_child
+
+        if not valid_account_id(self.acc_id):
+            raise ValueError("invalid account_id")
+        stop = stop_event if stop_event is not None else threading.Event()
         with self._lock:
+            if stop.is_set():
+                raise RuntimeError("relay startup cancelled")
             st = read_state(self.acc_id)
-            port = int(st.get("port") or 0)
-            pid = int(st.get("pid") or 0)
+            try:
+                port = int(st.get("port") or 0)
+                pid = int(st.get("pid") or 0)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise RuntimeError("invalid relay state") from exc
+            if (pid < 0 or not 0 <= port <= 65535 or (st and not pid)
+                    or st.get("provider") not in (None, "", "qwen")):
+                raise RuntimeError("unverifiable relay state")
             started = False
-            if port and pid and self._alive(pid):
+            if owned_child(self.acc_id) is not None or (pid and self._alive(pid)):
                 # 已有中继进程：只等它就绪，绝不重复启动（会抢同一个 profile）
                 pass
             else:
-                if port:
-                    clear_state(self.acc_id)
+                if st and not stop_relay(self.acc_id, timeout=0):
+                    raise RuntimeError("relay exit not confirmed")
                 flags = 0x08000000 if os.name == "nt" else 0
                 try:
-                    subprocess.Popen(
+                    process = subprocess.Popen(
                         self._helper_cmd(self.acc_id, quiet=quiet),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         creationflags=flags,
                     )
+                    register_child(self.acc_id, process)
                 except Exception as exc:  # noqa: BLE001
                     raise RuntimeError(f"启动千问中继失败: {exc}") from exc
                 started = True
@@ -944,46 +1149,43 @@ class RelayManager:
             deadline = time.time() + timeout
             last_err = ""
             while time.time() < deadline:
-                time.sleep(0.8)
+                if stop.wait(0.2):
+                    if started:
+                        stop_relay(self.acc_id, timeout=1.0)
+                    raise RuntimeError("relay startup cancelled")
+                if started and process.poll() is not None:
+                    break
                 st = read_state(self.acc_id)
                 port = int(st.get("port") or 0)
                 if not port:
                     continue
-                health = self._health(port)
+                token = str(st.get("token") or "")
+                health = self._health(port, token)
                 if health.get("ok"):
                     return port
                 last_err = str(health.get("error") or "")
                 if started and not self._alive(int(st.get("pid") or 0)):
                     break
+            if started:
+                stop_relay(self.acc_id, timeout=1.0)
             raise RuntimeError(f"千问中继启动超时{('：' + last_err) if last_err else ''}")
 
     @staticmethod
     def _alive(pid: int) -> bool:
-        if pid <= 0:
-            return False
-        if os.name == "nt":
-            try:
-                out = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                    capture_output=True, text=True, timeout=5,
-                    creationflags=0x08000000,
-                ).stdout
-                return str(pid) in out
-            except Exception:
-                return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return False
+        from .profile_lock import pid_alive
+
+        return pid_alive(pid)
+
 
 def _health_payload(runtime: "_Runtime") -> dict:
-    """中继 /health 应答体；active=是否有进行中的请求（内存看护的空闲依据）。"""
+    """中继 /health 应答体（§7.12 白名单 3 键：ok/logged_in/active）。
+
+    active=是否有进行中的请求（内存看护的空闲依据）。绝不返回
+    account_id/url/port/pid（旧实现把 account_id/url 回给了任意调用方）。
+    """
     return {
         "ok": bool(runtime.ready),
         "logged_in": bool(runtime.logged_in),
-        "url": runtime.url,
-        "account_id": runtime.acc_id,
         "active": bool(runtime.has_active()),
     }
 
@@ -1090,30 +1292,25 @@ def relay_tree_rss_mb(pid: int) -> float:
 
 
 def _relay_alive(pid: int) -> bool:
-    try:
-        if os.name == "nt":
-            import ctypes
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # SYNCHRONIZE
-            if h:
-                ctypes.windll.kernel32.CloseHandle(h)
-                return True
-            return False
-        os.kill(pid, 0)
-        return True
-    except Exception:
-        return False
+    from .profile_lock import pid_alive
+
+    return pid_alive(pid)
 
 
 def _should_recycle(rss_mb: float, limit_mb: float, health: dict) -> bool:
-    """回收判定（纯函数，供测试）：超阈值 且 中继空闲。"""
+    """回收判定（纯函数，供测试）：超阈值 且 中继明确空闲（active is False）。"""
     return (limit_mb > 0 and rss_mb > limit_mb
-            and bool(health) and health.get("ok") and not health.get("active"))
+            and bool(health) and health.get("ok") is True
+            and health.get("active") is False)
 
 
 _GUARD_STARTED = threading.Event()
+_GUARD_THREAD: threading.Thread | None = None
+_GUARD_LOCK = threading.Lock()
 
 
-def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
+def start_memory_guard(store, logger=None, interval: float = 60.0, *,
+                       stop_event: threading.Event | None = None) -> threading.Thread | None:
     """启动中继内存看护（单例守护线程）。
 
     每轮扫描 relay_state/*.json：进程树内存超 qwen_relay_max_mb（默认
@@ -1121,18 +1318,24 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
     请求会自动冷启动（约 10~15 秒），登录态不受影响。测量失败/中继
     忙碌一律跳过，绝不打断进行中的流。
     """
-    if _GUARD_STARTED.is_set():
-        return
-    _GUARD_STARTED.set()
+    global _GUARD_THREAD
+    with _GUARD_LOCK:
+        if _GUARD_STARTED.is_set():
+            return None
+        _GUARD_STARTED.set()
+    stop = stop_event if stop_event is not None else threading.Event()
 
-    def _loop():
-        while True:
-            time.sleep(interval)
+    def _scan_loop():
+        while not stop.wait(interval):
             try:
                 limit = float(store.get_setting("qwen_relay_max_mb", "900") or 0)
                 for st_path in _state_dir().glob("*.json"):
                     try:
+                        if stop.is_set():
+                            return
                         st = read_state(st_path.stem)
+                        if st.get("provider") not in (None, "", "qwen"):
+                            continue
                         pid = int(st.get("pid") or 0)
                         port = int(st.get("port") or 0)
                         if not pid or not _relay_alive(pid):
@@ -1140,16 +1343,19 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
                         rss = relay_tree_rss_mb(pid)
                         if rss <= 0:
                             continue
-                        health = RelayManager._health(port) if port else {}
+                        token = str(st.get("token") or "")
+                        health = (RelayManager._health(port, token)
+                                  if port and token else {})
                         if _should_recycle(rss, limit, health):
                             # 回收前二次确认仍空闲：健康快照与 kill 之间可能
                             # 有新请求进入（2026-10-30 审计 QWEN-P3-7）；
                             # 复查失败/有活动则本轮不回收（保守）
                             try:
-                                recheck = RelayManager._health(port) if port else {}
+                                recheck = (RelayManager._health(port, token)
+                                           if port and token else {})
                             except Exception:
                                 recheck = {"active": True}
-                            if recheck.get("active"):
+                            if recheck.get("ok") is not True or recheck.get("active") is not False:
                                 if logger:
                                     logger.info("千问中继 %s 回收前发现新请求，跳过",
                                                 st_path.stem)
@@ -1159,7 +1365,8 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
                                     "千问中继内存 %.0fMB 超限 %.0fMB 且空闲，回收 %s"
                                     "（下次请求自动冷启动）",
                                     rss, limit, st_path.stem)
-                            stop_relay(st_path.stem)
+                            if not stop.is_set() and not stop_relay(st_path.stem) and logger:
+                                logger.warning("千问中继 %s 未确认退出，保留状态", st_path.stem)
                         elif rss > limit and logger:
                             logger.info("千问中继内存 %.0fMB 超限但有进行中请求，"
                                         "暂不回收 %s", rss, st_path.stem)
@@ -1168,5 +1375,21 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
             except Exception:
                 pass
 
-    threading.Thread(target=_loop, daemon=True,
-                     name="qwen-relay-memguard").start()
+    def _loop():
+        global _GUARD_THREAD
+        try:
+            _scan_loop()
+        finally:
+            with _GUARD_LOCK:
+                _GUARD_THREAD = None
+                _GUARD_STARTED.clear()
+
+    thread = threading.Thread(target=_loop, daemon=True, name="qwen-relay-memguard")
+    _GUARD_THREAD = thread
+    try:
+        thread.start()
+    except BaseException:
+        _GUARD_THREAD = None
+        _GUARD_STARTED.clear()
+        raise
+    return thread

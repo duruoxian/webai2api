@@ -1,0 +1,35 @@
+flowchart LR
+  MSG["同一份 messages<br/>gateway.py:536 / kimi/client.py:472"]
+
+  subgraph GW["网关粘性键 _conv_key · sha256 截 32 位"]
+    G1["key_id"] --> GH
+    G2["model"] --> GH
+    G3["首条 user 前 2000 字"] --> GH
+    G4["首条 assistant<br/>文本 500 字 / tool_calls 参数摘要"] --> GH
+    GS["跳过 system 与 tool 消息<br/>gateway.py:380"] -.-> GH
+    GH["sha256 取前 32 hex<br/>gateway.py:418-421"] --> ST["_STICKY 表<br/>TTL 6 小时 · 上限 2000 · LRU"]
+    ST --> PICK["选号 prefer<br/>gateway.py:539 / 551"]
+  end
+
+  subgraph AD["适配器会话键 conv_fingerprint · sha1 全长"]
+    A1["system 前 200 字"] --> AH
+    A2["首条 user 前 500 字"] --> AH
+    A3["assistant_fingerprint 前 200 字<br/>tool_calls 规范化 JSON / 文本剥标记折叠空白"] --> AH
+    A4["model + key_id + salt"] --> AH
+    AS["salt = 工具名集合 + PROMPT_VERSION<br/>仅智谱加成 · chatglm/client.py:716-725"] -.-> AH
+    AH["sha1 全长 hex<br/>tool_bridge.py:151-155"] --> CC["ConversationCache<br/>chat_id / conversation_id"]
+    CC --> SESS["上游会话复用<br/>外加 parentId 等游标"]
+  end
+
+  MSG --> G1
+  MSG --> A1
+  MSG --> A2
+  MSG --> A3
+
+  GT["失效：TTL 6 小时 / LRU 淘汰 / 显式 x-account-id<br/>gateway.py:335-336 / gateway.py:538"] -.-> ST
+  AT["失效：缓存 TTL / 满 40 轮 / token 阈值<br/>conv_cache.py:150-175"] -.-> CC
+  AF["失效：首轮强制新建<br/>is_first_turn · tool_bridge.py:184-195"] -.-> CC
+  ACH["失效：客户端回传的 assistant 变了<br/>指纹随之改变 · tool_bridge.py:85-117"] -.-> AH
+  AGT["失效：工具清单或提示词版本变了<br/>salt 变，换新会话重新注入"] -.-> AS
+
+  NOTE["两套键输入不同：网关不看 system，适配器把 system 算进去<br/>网关管「哪台账号」，适配器管「哪个上游会话」"] -.-> MSG

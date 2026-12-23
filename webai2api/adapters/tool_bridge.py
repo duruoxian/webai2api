@@ -1235,11 +1235,23 @@ def strip_tool_markup(
     if tag:
         # 连同行尾换行一起移除，避免剥完留下一串空行
         out = re.sub(rf"<{tag}>.*?</{tag}>\n?", "", out, flags=re.S)
-        # 漏写闭合标签的残块：从 opener 截断（与 dsml 分支同策略），
-        # 否则 opener + 半截 JSON 会漏给客户端
+        # 漏写闭合标签的残块：仅当 opener 后像调用载荷（JSON/代码块）时从
+        # opener 截断，避免半截 JSON 漏给客户端。正文里引用的标签示例
+        # （如「严格按照 `<tool_call>` 格式」）绝不能从 opener 起把后续
+        # 整段回答吞掉——此前无条件截断导致只显示到反引号就断。
         m = re.search(rf"<{tag}>", out)
         if m:
-            out = out[: m.start()]
+            before = out[: m.start()]
+            after_raw = out[m.end():]
+            after = after_raw.lstrip()
+            if before.endswith("`") and after_raw.startswith("`"):
+                # 行内代码引用的标签示例：原样保留（不当作调用残块）
+                pass
+            elif after.startswith(("{", '"', "```")):
+                out = out[: m.start()]
+            else:
+                # 普通正文提及：只移除标签本身，保留后面的回答
+                out = before + after_raw
     if marker:
         while True:
             idx = out.find(marker)

@@ -21,7 +21,9 @@ import time
 import uuid
 from pathlib import Path
 
+from . import credential_mode
 from .paths import user_data_dir
+from .platform_caps import effective_caps
 from .store import Store
 
 # 同一时刻只允许一个登录窗口（WebView2 代理参数是进程级环境变量）
@@ -31,6 +33,7 @@ DEEPSEEK_URL = "https://chat.deepseek.com/"
 CHATGLM_URL = "https://chatglm.cn/main/alltoolsdetail?lang=zh"
 KIMI_URL = "https://www.kimi.com/"
 QWEN_URL = "https://chat.qwen.ai/"
+YUANBAO_URL = "https://yuanbao.tencent.com/"
 
 # 每个平台接受哪些域的 cookie：document.cookie 只有非 HttpOnly 的，
 # WAF（aws-waf-token 等）和会话 cookie 往往是 HttpOnly，必须从 WebView2
@@ -41,6 +44,218 @@ COOKIE_HOSTS: dict[str, tuple[str, ...]] = {
     "kimi": ("kimi.com",),
     "qwen": ("qwen.ai", "aliyun.com"),
 }
+
+
+PROBE_DIR = "login_probe"
+
+# state-only 登录探针（§7.5「登录探针配置」）：每个锚点 ≥3 候选，改版只改
+# data/login_probe/<provider>.json，不改代码。默认值是**候选**，不是已验证
+# 的站点选择器（元宝的真实锚点由 P5-a spike 判定）。
+_DEFAULT_PROBE: dict[str, dict] = {
+    "selectors": {
+        "input": ["textarea", "[contenteditable='true']", "div[role='textbox']"],
+        "user": ["[data-testid='user-avatar']", "img[class*='avatar']",
+                 "[class*='user-info']", "[class*='yb-nav__user']",
+                 "[class*='avatar']", "[class*='userName']",
+                 "[class*='user-name']"],
+        "login_cta": ["button[class*='login']", "a[href*='login']",
+                      "[class*='login-btn']"],
+        "guest": ["[class*='guest']", "[data-guest='1']", "[class*='visitor']"],
+        "stop": ["button[class*='stop']", "[data-testid='stop']",
+                 "button[aria-label*='停止']"],
+    },
+    "identity": {
+        "attr": ["[data-nickname]", "[data-name]", "[aria-label][class*='avatar']",
+                 "[class*='yb-nav__user']", "[class*='nickname']"],
+        "text": ["[class*='nickname']", "[class*='user-name']",
+                 "[class*='yb-nav__user']", "[class*='userName']",
+                 "[class*='profile'] span"],
+    },
+}
+
+_CLEAR_SESSION_JS = (
+    "document.cookie.split(';').forEach(c=>{"
+    "const n=c.split('=')[0].trim();"
+    "document.cookie=n+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';});"
+    "try{localStorage.clear()}catch(e){}"
+    "try{sessionStorage.clear()}catch(e){}"
+    "setTimeout(()=>location.reload(),300);"
+)
+
+
+def login_probe_path(provider: str, *, data_dir: Path | None = None) -> Path:
+    root = Path(data_dir) if data_dir is not None else Path(user_data_dir())
+    return root / PROBE_DIR / f"{provider}.json"
+
+
+def load_login_probe_config(provider: str, *, data_dir: Path | None = None) -> dict:
+    """默认配置 + `data/login_probe/<provider>.json` 覆盖；坏配置按默认。"""
+    cfg = json.loads(json.dumps(_DEFAULT_PROBE))
+    try:
+        raw = json.loads(login_probe_path(provider, data_dir=data_dir)
+                         .read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    for group in ("selectors", "identity"):
+        block = raw.get(group)
+        if not isinstance(block, dict):
+            continue
+        for key, values in block.items():
+            if isinstance(values, list):
+                items = [str(v).strip() for v in values if str(v).strip()]
+                if items:
+                    cfg[group][key] = items
+    return cfg
+
+
+def validate_probe_config(cfg: dict, *, minimum: int = 3) -> list[str]:
+    """返回候选数不足的锚点（空列表 = 合法）。"""
+    problems: list[str] = []
+    selectors = (cfg or {}).get("selectors") or {}
+    identity = (cfg or {}).get("identity") or {}
+    for key in ("input", "user", "login_cta", "guest", "stop"):
+        items = selectors.get(key) or []
+        if len(items) < minimum:
+            problems.append(f"selectors.{key}")
+    for key in ("attr", "text"):
+        items = identity.get(key) or []
+        if len(items) < minimum:
+            problems.append(f"identity.{key}")
+    return problems
+
+
+def build_login_probe_js(cfg: dict) -> str:
+    """把探针配置编译成一段自包含 JS；返回 JSON 字符串。"""
+    payload = json.dumps(cfg or {}, ensure_ascii=False)
+    return r"""
+(function(){
+  const cfg = __CFG__;
+  function first(list, visibleOnly){
+    for (const sel of (list||[])) {
+      try {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        if (visibleOnly && !el.getClientRects().length) continue;
+        return el;
+      } catch(e){}
+    }
+    return null;
+  }
+  function ident(){
+    for (const sel of ((cfg.identity||{}).attr)||[]) {
+      try {
+        const el = document.querySelector(sel); if (!el) continue;
+        const v = el.getAttribute('data-nickname') || el.getAttribute('data-name')
+          || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+        if (String(v).trim()) return {raw: String(v).trim(), src: 'attr'};
+      } catch(e){}
+    }
+    for (const sel of ((cfg.identity||{}).text)||[]) {
+      try {
+        const el = document.querySelector(sel); if (!el) continue;
+        const v = el.textContent || '';
+        if (String(v).trim()) return {raw: String(v).trim(), src: 'text'};
+      } catch(e){}
+    }
+    return {raw: '', src: 'none'};
+  }
+  try {
+    const identv = ident();
+    const meta = document.querySelector('meta[name="build"], meta[name="version"]');
+    return JSON.stringify({
+      input: !!first((cfg.selectors||{}).input, true),
+      user: !!first((cfg.selectors||{}).user, true),
+      login_cta: !!first((cfg.selectors||{}).login_cta, true),
+      guest: !!first((cfg.selectors||{}).guest, false),
+      stop: !!first((cfg.selectors||{}).stop, true),
+      identity_raw: identv.raw,
+      src: identv.src,
+      page_build: (meta && (meta.getAttribute('content')||'')) || ''
+    });
+  } catch(e) {
+    return JSON.stringify({input:false,user:false,login_cta:true,guest:false,
+      stop:false,identity_raw:'',src:'none',page_build:''});
+  }
+})()
+""".replace("__CFG__", payload)
+
+
+def state_only_probe_ok(probe: dict) -> bool:
+    """成功判据（§7.5）：input && user && !login_cta && identity_raw && !guest。"""
+    if not isinstance(probe, dict):
+        return False
+    return bool(
+        probe.get("input")
+        and probe.get("user")
+        and not probe.get("login_cta")
+        and str(probe.get("identity_raw") or "").strip()
+        and not probe.get("guest")
+    )
+
+
+def handle_state_only_probe(store, acc_id: str, acc: dict, probe: dict) -> dict:
+    """state-only 探针 → 登录结论。
+
+    成功时只写 `profile.login/identity`（摘要，原值不落库），并清空四列
+    历史凭证；命中其它账号摘要按「旧会话」处理，不写 login.ok。
+    返回 `{"status": "waiting"|"success"|"conflict", "digest": str}`。
+    """
+    if not state_only_probe_ok(probe):
+        return {"status": "waiting", "digest": ""}
+    source = str(probe.get("src") or "none")
+    digest = credential_mode.identity_digest(
+        str(probe.get("identity_raw") or ""), src=source
+    )
+    conflict = credential_mode.identity_conflict(
+        store, acc, str(digest.get("digest") or "")
+    )
+    if conflict is not None:
+        # 旧会话残留：命中其它账号摘要。必须把旧 profile.login.ok 清成 false，
+        # 否则 profile 重建后 account_ready 仍为真（旧登录态被误判有效）。
+        credential_mode.clear_login(store, acc_id, source=source)
+        return {"status": "conflict", "digest": str(digest.get("digest") or ""),
+                "other": str(conflict.get("id") or "")}
+    credential_mode.record_login(
+        store, acc_id, ok=True, mode=credential_mode.MODE_PROFILE,
+        source=source, raw=str(probe.get("identity_raw") or ""),
+    )
+    return {"status": "success", "digest": str(digest.get("digest") or "")}
+
+
+def purge_profile_on_failure(acc: dict, *, status: str, env: dict | None = None) -> bool:
+    """失败是否删 profile（§7.5）：成功不删；`WAPI_LOGIN_PURGE_ON_FAILURE=0` 回滚。"""
+    if str(status or "") == "success":
+        return False
+    return credential_mode.purge_profile_on_failure(acc, env=env)
+
+
+def _clear_page_session(window) -> None:
+    try:
+        window.evaluate_js(_CLEAR_SESSION_JS)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _state_only_tick(store, acc_id: str, acc: dict, window, probe_js: str) -> bool:
+    """跑一次 state-only 探针；返回 True 表示登录完成（调用方关窗口）。"""
+    try:
+        raw = window.evaluate_js(probe_js)
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        probe = json.loads(raw or "{}")
+    except Exception:  # noqa: BLE001
+        return False
+    result = handle_state_only_probe(store, acc_id, acc, probe)
+    status = result.get("status")
+    if status == "success":
+        write_state(acc_id, "success", "登录成功（登录态已保存在本机）")
+        return True
+    if status == "conflict":
+        _clear_page_session(window)
+    return False
 
 
 def merged_cookie_header(window, provider: str, seed: str) -> str:
@@ -270,6 +485,17 @@ def write_state(acc_id: str, status: str, message: str = "") -> None:
     tmp.replace(p)
 
 
+def read_state(acc_id: str) -> dict:
+    safe = str(acc_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", safe):
+        return {"status": "idle", "message": ""}
+    try:
+        data = json.loads((_login_state_dir() / f"{safe}.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"status": "idle", "message": ""}
+    return data if isinstance(data, dict) else {"status": "idle", "message": ""}
+
+
 def _kill_webview_processes_for(storage: Path) -> None:
     r"""杀掉命令行里带本账号 storage 路径的 msedgewebview2 进程。
 
@@ -436,268 +662,319 @@ def run_webview_login(acc_id: str) -> None:
         pass
     _log(f"helper start acc={acc_id}")
     provider = acc.get("provider", "deepseek")
+    caps = effective_caps(provider)
+    state_only = caps.login_mode == "state_only"
+    probe_js = (build_login_probe_js(load_login_probe_config(provider))
+                if state_only else "")
     if provider == "chatglm":
         start_url, extract_js, title = CHATGLM_URL, CHATGLM_EXTRACT_JS, "登录 智谱清言"
     elif provider == "kimi":
         start_url, extract_js, title = KIMI_URL, KIMI_EXTRACT_JS, "登录 Kimi"
     elif provider == "qwen":
         start_url, extract_js, title = QWEN_URL, QWEN_EXTRACT_JS, "登录 通义千问"
+    elif provider == "yuanbao":
+        # state-only：不抽取任何凭证，extract_js 留空，由登录探针判定
+        start_url, extract_js, title = YUANBAO_URL, "", "登录 腾讯元宝"
     else:
         start_url, extract_js, title = DEEPSEEK_URL, DEEPSEEK_EXTRACT_JS, "登录 DeepSeek"
 
-    write_state(acc_id, "opening", "正在打开内置浏览器…")
+    # profile 互斥（§7.5）：与中继宿主共用同一目录时必须**先拿锁再做任何
+    # 破坏性操作**（杀 WebView2 进程 / 删 profile 目录）；拿不到就不碰磁盘，
+    # 写 error 状态并以退出码 3 退出（父进程据 error 状态提示用户）。
+    profile_lock = None
+    if caps.relay_profile_lock:
+        from .profile_lock import ProfileLock
+        profile_lock = ProfileLock(acc_id, "login")
+        if not profile_lock.acquire(timeout=0):
+            write_state(acc_id, "error", "该账号的浏览器配置正被占用，请稍后重试")
+            _log("profile lock busy")
+            raise SystemExit(3)
 
-    # 内置浏览器登录窗口的 profile 策略：
-    # - 其它平台：每次登录用一个**全新的一次性目录**，绝不复用。页面永远是
-    #   未登录状态，不会带出上一个账号的 cookie / 微信授权信息。
-    #   （pywebview 关窗时可能直接结束进程、跳过清理，所以历史残留在
-    #   每次登录开头统一清扫。）
-    # - 千问例外：它的聊天请求靠一个常驻的隐藏中继窗口在页面里发 fetch，
-    #   登录态必须留在 browser_profiles/<acc_id> 里给中继用，所以固定用该
-    #   目录；干净度靠"打开前彻底删除重建 + 精准兜底清理"保证。
-    base = data_dir / "browser_profiles"
-    session_root = base / "_session"
-    if session_root.exists():
-        for stale in session_root.glob(f"{acc_id}-*"):
-            _kill_webview_processes_for(stale)
-            shutil.rmtree(stale, ignore_errors=True)
-    if provider == "qwen":
-        storage = base / acc_id
-    else:
-        storage = session_root / f"{acc_id}-{uuid.uuid4().hex[:12]}"
-    if storage.exists():
-        _kill_webview_processes_for(storage)
-        cleared = False
-        for _ in range(10):
-            shutil.rmtree(storage, ignore_errors=True)
-            if not storage.exists():
-                cleared = True
-                break
-            time.sleep(0.3)
-        if not cleared:
-            # 极端情况删不掉：精准清登录态文件（含 WebView2 真实 cookie 路径），
-            # 绝不允许旧 cookie/localStorage 残留导致登录页带出旧账号。
-            _purge_login_state(storage)
-    storage.mkdir(parents=True, exist_ok=True)
-    from .egress import normalize_egress
-    egress_mode = normalize_egress(str(acc.get("egress") or "system"))
-
-    window = webview.create_window(
-        f"{title} · {acc.get('name', '')}",
-        start_url,
-        width=1000,
-        height=760,
-        text_select=True,
-    )
-
-    done = {"v": False}
-
-    def _on_closed() -> None:
-        _log(f"window closed (done={done['v']})")
-        if not done["v"]:
-            write_state(acc_id, "error", "登录窗口被关闭，请重新点登录")
-
+    window = None
     try:
-        window.events.closed += _on_closed
-    except Exception:
-        pass
-    # 同平台其它账号已用的凭证，抓到就说明是旧会话残留
-    #（「全新账号清残留」分支已删：条件恒假——fresh 蕴含 auth_token 为空，
-    # 而比较对象 token 恒非空；残留由一次性 profile 兜底，2026-11-02 复审）
-    other_tokens = {
-        (a.get("auth_token") or "").strip()
-        for a in store.list_accounts(provider)
-        if a.get("id") != acc_id and (a.get("auth_token") or "").strip()
-    }
+        write_state(acc_id, "opening", "正在打开内置浏览器…")
 
-    def worker() -> None:
-        deadline = time.time() + 1800
-        announced = False
-        guest_noted = False
-        badge_injected = 0.0
-        while time.time() < deadline and not done["v"]:
-            time.sleep(1.5)
-            # 右下角只读角标：只在需要时注入（页面导航后重新补），
-            # 不再每秒反复操作 DOM——Kimi 这类重页面会被持续重排拖到卡死。
-            now = time.time()
-            if now - badge_injected > 5.0:
-                badge_injected = now
-                try:
-                    window.evaluate_js(_egress_badge_js(egress_mode))
-                except Exception:
-                    pass
-            try:
-                val = window.evaluate_js(extract_js)
-            except Exception:
-                # 页面正在加载/重绘时 evaluate_js 会抛错；不要紧贴着重试
-                time.sleep(0.5)
-                continue
-            if not announced:
-                announced = True
-                write_state(acc_id, "waiting", f"请在内置浏览器里完成 {provider} 登录…")
-            if not val:
-                continue
-            try:
-                creds = json.loads(val)
-            except Exception:
-                continue
-            token = (creds.get("auth_token") or "").strip()
-            if not token:
-                continue
-            # 智谱未登录时会下发游客 token，不能当作登录成功
-            if creds.get("guest"):
-                if not guest_noted:
-                    guest_noted = True
-                    write_state(acc_id, "waiting", "当前是游客会话，请在页面里扫码 / 手机号登录新账号…")
-                continue
-            # 抓到的凭证如果已经属于别的账号，说明是旧会话残留，清掉重来
-            if token in other_tokens:
-                try:
-                    window.evaluate_js(
-                        "document.cookie.split(';').forEach(c=>{"
-                        "const n=c.split('=')[0].trim();"
-                        "document.cookie=n+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';});"
-                        "try{localStorage.clear()}catch(e){}"
-                        "try{sessionStorage.clear()}catch(e){}"
-                        "setTimeout(()=>location.reload(),300);"
-                    )
-                except Exception:
-                    pass
-                if not guest_noted:
-                    guest_noted = True
-                    write_state(acc_id, "waiting", "检测到旧账号会话，已清除，请登录新账号…")
-                time.sleep(1.5)
-                continue
-            # 登录后站点可能立刻轮换一次 token（页面初始化/刷新会话时），
-            # 多读几次取稳定后的最新值，避免存到马上失效的旧 token。
-            stable = token
-            for _ in range(4):
-                time.sleep(1.5)
-                try:
-                    _again = json.loads(window.evaluate_js(extract_js) or "{}")
-                except Exception:
-                    break
-                _cand = (_again.get("auth_token") or "").strip()
-                if _cand and _cand != stable:
-                    stable = _cand
-            token = stable
-            # 给 WebView2 一点时间把 cookie 落盘
-            time.sleep(1.2)
-            fields: dict = {
-                "auth_token": token,
-                "device_id": creds.get("device_id", ""),
-                "settings_token": creds.get("settings_token", ""),
-                # document.cookie + WebView2 CookieManager（补 HttpOnly 的
-                # WAF/session cookie，DeepSeek 空响应/40003 的修复项之一）
-                "cookie": merged_cookie_header(
-                    window, provider, creds.get("cookie", "")
-                ),
-            }
-            # 记录登录时真实浏览器画像（WebView2/Edge 的 UA 与 platform），
-            # 供后续 API 请求复用，避免同一 token 出现两套 UA。
-            # 三段提取 JS 返回的键名是 "u"（非 "ua"）——此前恒取空串，
-            # profile.ua 从不落库、API 请求回退默认 UA（2026-11-02 复审）
-            ua = (creds.get("u") or "").strip()
-            platform = (creds.get("p") or "").strip()
-            if ua or platform:
-                try:
-                    cur = store.get_account(acc_id) or {}
-                    try:
-                        profile = json.loads(cur.get("profile") or "{}")
-                    except (TypeError, ValueError):
-                        profile = {}
-                    if not isinstance(profile, dict):
-                        profile = {}
-                    if ua:
-                        profile["ua"] = ua
-                    if platform:
-                        profile["platform"] = platform
-                    # 账号级固定设备指纹：首次登录生成一次，之后永不改变
-                    if not profile.get("device_id"):
-                        import hashlib
-                        _pfx = {"chatglm": "glm", "kimi": "kimi",
-                                "qwen": "qwen"}.get(provider, provider)
-                        seed = f"{acc_id}:{ua or platform or token[:16]}"
-                        profile["device_id"] = hashlib.sha256(
-                            f"{_pfx}-device:{seed}".encode()).hexdigest()[:32]
-                    fields["profile"] = json.dumps(profile, ensure_ascii=False)
-                except Exception:
-                    pass
-            store.update_account(acc_id, **fields)
-            _log(f"credentials saved for {provider}")
-            done["v"] = True
-            write_state(acc_id, "success", "登录成功，凭证已保存")
-            # 千问要把整个 profile 搬给常驻中继，必须先让 WebView2 把
-            # localStorage/cookie 刷盘（IndexedDB/LevelDB 有延迟写），
-            # 否则搬过去的是空壳，中继会一直认为未登录。
-            if provider == "qwen":
-                try:
-                    # 主动触发一次存储落盘，再多等几秒
-                    window.evaluate_js(
-                        "try{localStorage.setItem('__flush__',Date.now());"
-                        "localStorage.removeItem('__flush__');}catch(e){}"
-                    )
-                except Exception:
-                    pass
-                time.sleep(4.0)
-            else:
-                time.sleep(0.6)
-            try:
-                window.destroy()
-            except Exception:
-                pass
-            return
-        if not done["v"]:
-            _log("deadline reached")
-            write_state(acc_id, "error", "等待登录超时，请重试")
-            try:
-                window.destroy()
-            except Exception:
-                pass
-
-    threading.Thread(target=worker, daemon=True).start()
-    # 内置浏览器（WebView2）的出口要与账号设置一致：
-    #   direct → 强制忽略系统代理；custom → 用账号代理；system → 跟随系统
-    # WebView2 通过 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 接受额外命令行参数。
-    with _WEBVIEW_PROXY_LOCK:
-        prev_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
-        extra = _webview_proxy_args(acc)
-        try:
-            if extra:
-                os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                    (prev_args + " " + extra).strip())
-            try:
-                # private_mode=False：站点把 cookie/localStorage 正常写进这个
-                # 一次性目录（InPrivate 下部分站点会拒绝登录），目录本身每次
-                # 都是新建的，用完即删，所以同样保证绝对干净。
-                _log("webview.start begin")
-                webview.start(private_mode=False, storage_path=str(storage))
-                _log("webview.start returned")
-            except Exception as exc:  # noqa: BLE001
-                write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
-            # webview.start 返回后 WebView2 可能仍有残留子进程拖着窗口不放，
-            # 导致本进程永不退出、profile 也没机会落盘。这里主动收尾。
-            if done["v"]:
-                _kill_webview_processes_for(storage)
-                time.sleep(1.5)
-        finally:
-            if extra:
-                if prev_args:
-                    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = prev_args
-                else:
-                    os.environ.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
-            # 先确保 WebView2 把 localStorage / cookie 落盘，再释放文件锁
+        # 内置浏览器登录窗口的 profile 策略：
+        # - 其它平台：每次登录用一个**全新的一次性目录**，绝不复用。页面永远是
+        #   未登录状态，不会带出上一个账号的 cookie / 微信授权信息。
+        #   （pywebview 关窗时可能直接结束进程、跳过清理，所以历史残留在
+        #   每次登录开头统一清扫。）
+        # - 千问例外：它的聊天请求靠一个常驻的隐藏中继窗口在页面里发 fetch，
+        #   登录态必须留在 browser_profiles/<acc_id> 里给中继用，所以固定用该
+        #   目录；干净度靠"打开前彻底删除重建 + 精准兜底清理"保证。
+        base = data_dir / "browser_profiles"
+        session_root = base / "_session"
+        if session_root.exists():
+            for stale in session_root.glob(f"{acc_id}-*"):
+                _kill_webview_processes_for(stale)
+                shutil.rmtree(stale, ignore_errors=True)
+        if caps.persist_profile:
+            storage = base / acc_id
+        else:
+            storage = session_root / f"{acc_id}-{uuid.uuid4().hex[:12]}"
+        if storage.exists():
             _kill_webview_processes_for(storage)
-            time.sleep(1.0)
-            # 一次性 profile（非千问）：窗口关闭后整目录丢弃，不留在磁盘上；
-            # 千问的 profile 是常驻中继要复用的，必须保留，绝不能删。
-            if provider != "qwen":
-                for _ in range(10):
-                    if not storage.exists():
+            cleared = False
+            for _ in range(10):
+                shutil.rmtree(storage, ignore_errors=True)
+                if not storage.exists():
+                    cleared = True
+                    break
+                time.sleep(0.3)
+            if not cleared:
+                # 极端情况删不掉：精准清登录态文件（含 WebView2 真实 cookie 路径），
+                # 绝不允许旧 cookie/localStorage 残留导致登录页带出旧账号。
+                _purge_login_state(storage)
+        storage.mkdir(parents=True, exist_ok=True)
+        from .egress import normalize_egress
+        egress_mode = normalize_egress(str(acc.get("egress") or "system"))
+
+        # webview 创建/运行全程在 try 内：create_window 抛异常也必须走
+        # finally 释放 profile 锁（此前在锁外创建，异常路径永远不释放）。
+        try:
+            window = webview.create_window(
+                f"{title} · {acc.get('name', '')}",
+                start_url,
+                width=1000,
+                height=760,
+                text_select=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
+            raise
+
+        done = {"v": False}
+
+        def _on_closed() -> None:
+            _log(f"window closed (done={done['v']})")
+            if not done["v"]:
+                write_state(acc_id, "error", "登录窗口被关闭，请重新点登录")
+
+        try:
+            window.events.closed += _on_closed
+        except Exception:
+            pass
+        # 同平台其它账号已用的凭证，抓到就说明是旧会话残留
+        #（「全新账号清残留」分支已删：条件恒假——fresh 蕴含 auth_token 为空，
+        # 而比较对象 token 恒非空；残留由一次性 profile 兜底，2026-11-02 复审）
+        other_tokens = {
+            (a.get("auth_token") or "").strip()
+            for a in store.list_accounts(provider)
+            if a.get("id") != acc_id and (a.get("auth_token") or "").strip()
+        }
+
+        def worker() -> None:
+            deadline = time.time() + 1800
+            announced = False
+            guest_noted = False
+            badge_injected = 0.0
+            while time.time() < deadline and not done["v"]:
+                time.sleep(1.5)
+                # 右下角只读角标：只在需要时注入（页面导航后重新补），
+                # 不再每秒反复操作 DOM——Kimi 这类重页面会被持续重排拖到卡死。
+                now = time.time()
+                if now - badge_injected > 5.0:
+                    badge_injected = now
+                    try:
+                        window.evaluate_js(_egress_badge_js(egress_mode))
+                    except Exception:
+                        pass
+                if state_only:
+                    if not announced:
+                        announced = True
+                        write_state(acc_id, "waiting",
+                                    f"请在内置浏览器里完成 {provider} 登录…")
+                    if _state_only_tick(store, acc_id, acc, window, probe_js):
+                        done["v"] = True
+                        time.sleep(0.6)
+                        try:
+                            window.destroy()
+                        except Exception:
+                            pass
+                        return
+                    time.sleep(0.4)
+                    continue
+                try:
+                    val = window.evaluate_js(extract_js)
+                except Exception:
+                    # 页面正在加载/重绘时 evaluate_js 会抛错；不要紧贴着重试
+                    time.sleep(0.5)
+                    continue
+                if not announced:
+                    announced = True
+                    write_state(acc_id, "waiting", f"请在内置浏览器里完成 {provider} 登录…")
+                if not val:
+                    continue
+                try:
+                    creds = json.loads(val)
+                except Exception:
+                    continue
+                token = (creds.get("auth_token") or "").strip()
+                if not token:
+                    continue
+                # 智谱未登录时会下发游客 token，不能当作登录成功
+                if creds.get("guest"):
+                    if not guest_noted:
+                        guest_noted = True
+                        write_state(acc_id, "waiting", "当前是游客会话，请在页面里扫码 / 手机号登录新账号…")
+                    continue
+                # 抓到的凭证如果已经属于别的账号，说明是旧会话残留，清掉重来
+                if token in other_tokens:
+                    try:
+                        window.evaluate_js(
+                            "document.cookie.split(';').forEach(c=>{"
+                            "const n=c.split('=')[0].trim();"
+                            "document.cookie=n+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';});"
+                            "try{localStorage.clear()}catch(e){}"
+                            "try{sessionStorage.clear()}catch(e){}"
+                            "setTimeout(()=>location.reload(),300);"
+                        )
+                    except Exception:
+                        pass
+                    if not guest_noted:
+                        guest_noted = True
+                        write_state(acc_id, "waiting", "检测到旧账号会话，已清除，请登录新账号…")
+                    time.sleep(1.5)
+                    continue
+                # 登录后站点可能立刻轮换一次 token（页面初始化/刷新会话时），
+                # 多读几次取稳定后的最新值，避免存到马上失效的旧 token。
+                stable = token
+                for _ in range(4):
+                    time.sleep(1.5)
+                    try:
+                        _again = json.loads(window.evaluate_js(extract_js) or "{}")
+                    except Exception:
                         break
-                    shutil.rmtree(storage, ignore_errors=True)
-                    if storage.exists():
-                        time.sleep(0.3)
+                    _cand = (_again.get("auth_token") or "").strip()
+                    if _cand and _cand != stable:
+                        stable = _cand
+                token = stable
+                # 给 WebView2 一点时间把 cookie 落盘
+                time.sleep(1.2)
+                fields: dict = {
+                    "auth_token": token,
+                    "device_id": creds.get("device_id", ""),
+                    "settings_token": creds.get("settings_token", ""),
+                    # document.cookie + WebView2 CookieManager（补 HttpOnly 的
+                    # WAF/session cookie，DeepSeek 空响应/40003 的修复项之一）
+                    "cookie": merged_cookie_header(
+                        window, provider, creds.get("cookie", "")
+                    ),
+                }
+                # 记录登录时真实浏览器画像（WebView2/Edge 的 UA 与 platform），
+                # 供后续 API 请求复用，避免同一 token 出现两套 UA。
+                # 三段提取 JS 返回的键名是 "u"（非 "ua"）——此前恒取空串，
+                # profile.ua 从不落库、API 请求回退默认 UA（2026-11-02 复审）
+                ua = (creds.get("u") or "").strip()
+                platform = (creds.get("p") or "").strip()
+                if ua or platform:
+                    try:
+                        cur = store.get_account(acc_id) or {}
+                        try:
+                            profile = json.loads(cur.get("profile") or "{}")
+                        except (TypeError, ValueError):
+                            profile = {}
+                        if not isinstance(profile, dict):
+                            profile = {}
+                        if ua:
+                            profile["ua"] = ua
+                        if platform:
+                            profile["platform"] = platform
+                        # 账号级固定设备指纹：首次登录生成一次，之后永不改变
+                        if not profile.get("device_id"):
+                            import hashlib
+                            _pfx = {"chatglm": "glm", "kimi": "kimi",
+                                    "qwen": "qwen"}.get(provider, provider)
+                            seed = f"{acc_id}:{ua or platform or token[:16]}"
+                            profile["device_id"] = hashlib.sha256(
+                                f"{_pfx}-device:{seed}".encode()).hexdigest()[:32]
+                        fields["profile"] = json.dumps(profile, ensure_ascii=False)
+                    except Exception:
+                        pass
+                store.update_account(acc_id, **fields)
+                _log(f"credentials saved for {provider}")
+                done["v"] = True
+                write_state(acc_id, "success", "登录成功，凭证已保存")
+                # 千问要把整个 profile 搬给常驻中继，必须先让 WebView2 把
+                # localStorage/cookie 刷盘（IndexedDB/LevelDB 有延迟写），
+                # 否则搬过去的是空壳，中继会一直认为未登录。
+                if caps.persist_profile:
+                    try:
+                        # 主动触发一次存储落盘，再多等几秒
+                        window.evaluate_js(
+                            "try{localStorage.setItem('__flush__',Date.now());"
+                            "localStorage.removeItem('__flush__');}catch(e){}"
+                        )
+                    except Exception:
+                        pass
+                    time.sleep(4.0)
+                else:
+                    time.sleep(0.6)
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+                return
+            if not done["v"]:
+                _log("deadline reached")
+                write_state(acc_id, "error", "等待登录超时，请重试")
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+        # 内置浏览器（WebView2）的出口要与账号设置一致：
+        #   direct → 强制忽略系统代理；custom → 用账号代理；system → 跟随系统
+        # WebView2 通过 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 接受额外命令行参数。
+        with _WEBVIEW_PROXY_LOCK:
+            prev_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
+            extra = _webview_proxy_args(acc)
+            try:
+                if extra:
+                    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                        (prev_args + " " + extra).strip())
+                try:
+                    # private_mode=False：站点把 cookie/localStorage 正常写进这个
+                    # 一次性目录（InPrivate 下部分站点会拒绝登录），目录本身每次
+                    # 都是新建的，用完即删，所以同样保证绝对干净。
+                    _log("webview.start begin")
+                    webview.start(private_mode=False, storage_path=str(storage))
+                    _log("webview.start returned")
+                except Exception as exc:  # noqa: BLE001
+                    write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
+                # webview.start 返回后 WebView2 可能仍有残留子进程拖着窗口不放，
+                # 导致本进程永不退出、profile 也没机会落盘。这里主动收尾。
+                if done["v"]:
+                    _kill_webview_processes_for(storage)
+                    time.sleep(1.5)
+            finally:
+                if extra:
+                    if prev_args:
+                        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = prev_args
+                    else:
+                        os.environ.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
+                # 先确保 WebView2 把 localStorage / cookie 落盘，再释放文件锁
+                _kill_webview_processes_for(storage)
+                time.sleep(1.0)
+                final_status = str(read_state(acc_id).get("status") or "")
+                if caps.persist_profile:
+                    # 平台要求保留 profile（中继复用）：成功保留，失败一律删掉
+                    # 重建（§7.5）。回滚开关 WAPI_LOGIN_PURGE_ON_FAILURE=0 恢复
+                    # 「失败也留着」的旧行为一版。
+                    if purge_profile_on_failure(acc, status=final_status):
+                        credential_mode.purge_profile(acc_id)
+                else:
+                    # 一次性 profile：窗口关闭后整目录丢弃，不留在磁盘上。
+                    for _ in range(10):
+                        if not storage.exists():
+                            break
+                        shutil.rmtree(storage, ignore_errors=True)
+                        if storage.exists():
+                            time.sleep(0.3)
+    finally:
+        if profile_lock is not None:
+            profile_lock.release()
 
 
 def _webview_proxy_args(acc: dict) -> str:

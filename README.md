@@ -1,28 +1,32 @@
-# <img src="docs/screenshots/logo.png" width="34" valign="middle" alt=""> webai2api
+# <img src="plugin/assets/logo.png" width="34" valign="middle" alt=""> webai2api
 
 > English documentation: [README_EN.md](README_EN.md)
 
-把 DeepSeek、智谱清言、Kimi、通义千问四家 AI 的**网页版**反向代理成统一的
-OpenAI 兼容 API。提供**两种用法**，按需要选一个：
+桌面版把 DeepSeek、智谱清言、Kimi、通义千问四家 AI 的**网页版**反向代理成统一的
+OpenAI 兼容 API；Magpie 插件还登记腾讯元宝模型。提供**两种用法**，按需要选一个：
 
-- **独立桌面版**（v0.1.53，最后一个桌面版）：双击 exe，自带窗口和管理面板，不依赖 Magpie。
-- **Magpie 插件版**（当前主推，plugin-v0.1.24）：账号、模型、用量、登录全在 Magpie 原生界面里，没有独立面板。
+- **Magpie 插件版 0.5.0 / core 与 sidecar 0.3.0**：账号、模型、用量、登录全在 Magpie 原生界面里，没有独立面板。默认分支提供这条版本线。
+- **独立桌面版 0.2.0**：双击 exe，不依赖 Magpie；使用独立桌面维护线，保留其原有供应商范围，不与插件版混装。
+
+本轮发布目标为 `plugin-v0.3.0` 与 `v0.2.0`；仅以对应 Release 实际可下载的资产为已发布版本。当前二进制交付为 **Windows x64**，不宣称 macOS / Linux 包已构建验收。
 
 ## 两种用法，按需要选
 
-### 方式 A · 独立桌面版（v0.1.53，最后一个桌面版）
+### 方式 A · 独立桌面版 0.2.0
 
 适合：想双击即用、要一个独立窗口和管理面板，不装 Magpie。
 
-1. 打开 [Releases](https://github.com/duruoxian/webai2api/releases)，往下找到 **v0.1.53**（不要点最上面的 Latest，那是插件 sidecar），下载 `webai2api-win64.zip`。
+1. 打开 [桌面版 v0.2.0](https://github.com/duruoxian/webai2api/releases/tag/v0.2.0)，下载 `webai2api-desktop-0.2.0-win64.zip`（同字节兼容名 `webai2api-win64.zip`）。插件的 Latest 不是独立桌面包。
 2. 解压，双击 `webai2api.exe`（无需安装 Python）。
 3. 首次运行如弹出 SmartScreen：点「更多信息」→「仍要运行」。如提示「已从 Internet 下载」，右键 exe → 属性 → 勾选「解除锁定」。
-4. 自动弹出窗口面板 `http://127.0.0.1:8800/`（默认密码 `admin`）：首页点平台卡片登录；给 ZCode / opencode 的地址和 Key 在「接入我的工具」；用量、代理、模型清单在右上角「高级管理」。
+4. 自动弹出本机窗口面板 `http://127.0.0.1:8800/`，使用本机访问保护，不依赖默认管理密码。首页点平台卡片登录；给 ZCode / opencode 的地址和 Key 在「接入我的工具」；用量、代理、模型清单在右上角「高级管理」。
 5. 关闭窗口或托盘菜单「退出」即停止服务；数据在 exe 同级的 `data/` 目录。
 
-> **v0.1.53 是最后一个独立桌面版，之后不再更新**；新功能和修复只进 Magpie 插件版。
+> 升级前退出旧版并备份原 `data/`，将完整新运行目录解压到新位置；不要只替换 exe 或覆盖 `_internal/`。历史发布包的行为与本轮维护线可能不同。
 
-### 方式 B · Magpie 插件版（当前主推，plugin-v0.1.24）
+### 方式 B · Magpie 插件版 0.5.0
+
+> [插件 Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) 提供插件归档与匹配的完整 sidecar。GitHub 默认安装入口读取默认分支；本地开发方式见 [插件开发步骤](plugin/README.md#development)。
 
 适合：已经用 Magpie 管模型 / 多个 agent，不需要独立面板。
 
@@ -30,8 +34,8 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 2. 安装插件（二选一）：
    - 命令行：`magpie plugin add https://github.com/duruoxian/webai2api`
    - 界面：Magpie →「插件」→「发现」→ 底部「已有想装的？」→ 填 `github:duruoxian/webai2api` → 安装
-3. 首次使用会自动下载约 39 MB 的本地 sidecar，之后复用，不用再下。
-4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问）。登录用内嵌 WebView2 窗口，不碰你日常浏览器。
+3. 首次使用会下载清单固定的完整 Windows x64 sidecar，校验大小、SHA-256 和全部运行文件后缓存；缓存复用也会校验。
+4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问 / 腾讯元宝）。登录用内嵌 WebView2 窗口，不碰你日常浏览器。
 5. 在「Agent」页给 ZCode / Claude Code / opencode 选 `webai2api/<模型>`，例如 `webai2api/deepseek-v4.1-flash`。
 
 没有独立面板、托盘或单独的反代进程；账号、模型、用量都在 Magpie 原生界面里。
@@ -55,10 +59,10 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 
 ## 功能
 
-- **多平台**：DeepSeek 网页版、智谱清言（chatglm.cn）、Kimi（kimi.com）、通义千问（chat.qwen.ai），共九个模型
+- **多平台**：Magpie 插件覆盖 DeepSeek、智谱清言、Kimi、通义千问和腾讯元宝。元宝使用 `ds`（DeepSeek V4.1 Flash，快速会话/思考）、`hy4-flash`（快速回答/深度思考）和 `hy4`（专家模式），不再展示 `yb-` 前缀；旧 `yb-*` 请求与模型配置兼容迁移。模型名称以当前需求为准，实际可用性、额度和远端全新安装仍须对应版本验收
 - **多账号**：每个账号一套独立登录凭证，轮询调度，互不冲突，也不影响你自己浏览器的登录
 - **多 API Key**：给不同客户端/用途发不同的 Key，可随时启用、停用、删除
-- **工具调用**：全平台支持——opencode、Claude Code、ZCode 等编码代理接进来能读写文件、跑命令
+- **工具调用**：桌面版四家平台支持；opencode、Claude Code、ZCode 等编码代理接入后可读写文件、跑命令
 - **图片输入**：DeepSeek 与 GLM 支持在消息里附带图片（自动上传到对应平台）
 - **用量统计**：按模型、账号、Key 统计输入/输出 token
 - **中文面板**：桌面版在 `/admin` 可视化管理账号、Key、用量；插件版直接用 Magpie 的供应商 / Agent 页面
@@ -137,9 +141,14 @@ copy(JSON.stringify({
 
 > 桌面版用面板生成的 Key 和 `http://127.0.0.1:8800/v1`；Magpie 插件版直接在 Agent 页选 `webai2api/<模型>`，不用自己填地址。
 
-可用模型：`deepseek-chat` / `deepseek-reasoner` / `GLM-5.3` / `GLM-5.3-Flash` /
+模型目录：`deepseek-chat` / `deepseek-reasoner` / `GLM-5.4` / `GLM-5.3-Flash` /
 `kimi-k3` / `kimi-k2.8` / `kimi-k2.6` / `qwen3.7-plus` / `qwen3.8-max` /
 `qwen3.8-omni-flash`。
+
+> 智谱目录默认 `GLM-5.4`，另保留 `GLM-5.3-Flash`，不再展示内置 `GLM-5.3`。
+> 这两个型号的网页版本选择参数尚未核实，本次也未做智谱真实账号生成验收；
+> 目录注册或响应回显的型号名不代表已证实上游使用对应版本。
+> 已支持按模型显式配置网页 `selected_model`，但没有预填未经核实的值，见[模型配置说明](docs/models-config-template.md#智谱网页选模)。
 
 > `qwen3.8-max` 目前为实验性：网页反代下稳定性差（偶发语序混乱，属模型自身
 > 问题，适配层无法修复）。对输出质量有要求时建议用 `qwen3.7-plus`。

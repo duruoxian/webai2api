@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from logging import Logger
 from urllib.parse import quote
 
@@ -331,10 +332,27 @@ class UpstreamResponseFilter:
         return True
 
 
+class _QwenCancelled(BaseException):
+    """Internal cancellation control flow; never turn it into an upstream error."""
+
+
 class QwenWebClient:
-    def __init__(self, config: QwenConfig, logger: Logger) -> None:
+    def __init__(
+        self,
+        config: QwenConfig,
+        logger: Logger,
+        *,
+        store=None,
+        account_id: str = "",
+        on_token_refresh=None,
+    ) -> None:
         self.config = config
         self.logger = logger
+        # 续期落库（A8）：显式注入优先；未注入时按需从已绑定的 Store 解析，
+        # 不改变既有 QwenWebClient(config, logger) 构造签名默认行为。
+        self._store = store
+        self._account_id = str(account_id or getattr(config, "account_id", "") or "")
+        self._on_token_refresh = on_token_refresh
         # access_token 只有 15 分钟：用登录 cookie 调 /auths/refresh 自动续期
         self._token_lock = threading.Lock()
         self._access_token = str(getattr(config, "auth_token", "") or "")
@@ -342,6 +360,9 @@ class QwenWebClient:
         self._token_ttl = 300.0
         self._relay_port: int = 0
         self._relay_lock = threading.Lock()
+        self._requests_lock = threading.Lock()
+        self._requests: dict[str, dict] = {}
+        self._completed_requests: dict[str, float] = {}
         self._last_call_at: float = 0.0
         self._last_call_lock = threading.Lock()
         # 会话缓存：conv_key -> (chat_id, last_used, turns, response_id)
@@ -466,6 +487,62 @@ class QwenWebClient:
             )
         return conn, resp
 
+    # ── 续期落库（A8）───────────────────────────────────
+    def _persist_target(self):
+        """解析落库目标 ``(store, account_id)``；未注入时取进程内绑定 Store。"""
+        store = self._store
+        if store is None:
+            try:
+                from ... import model_discovery
+
+                store = model_discovery._store()
+            except Exception:  # noqa: BLE001
+                store = None
+        if store is None:
+            try:
+                from ... import bootstrap
+
+                cand = getattr(bootstrap, "_ready_store", None)
+                if cand is not None and hasattr(cand, "update_account"):
+                    store = cand
+            except Exception:  # noqa: BLE001
+                store = None
+        aid = self._account_id or str(getattr(self.config, "account_id", "") or "")
+        if store is not None and not aid:
+            # QwenConfig.account_id 由 build_config 填好；独立构造时按 cookie
+            # 反查（同一账号的 cookie 是稳定标识）。
+            try:
+                accounts = store.list_accounts("qwen")
+            except Exception:  # noqa: BLE001
+                accounts = []
+            cookie = self.config.cookie or ""
+            for acc in accounts:
+                if cookie and (acc.get("cookie") or "") == cookie:
+                    aid = str(acc.get("id") or "")
+                    break
+        return store, aid
+
+    def _persist_token(self, old_token: str) -> None:
+        """把续期后的新 access_token 写回账号库，重启不回退旧 token。"""
+        tok = self._access_token
+        if not tok or tok == old_token:
+            return
+        cb = self._on_token_refresh or getattr(self.config, "on_token_refresh", None)
+        if callable(cb):
+            try:
+                cb(tok)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("Qwen token 续期回调失败: %s", exc)
+        store, aid = self._persist_target()
+        if store is None or not aid:
+            return
+        try:
+            store.update_account(aid, auth_token=tok)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "Qwen token 续期落库失败（重启可能回退旧 token）: %s", exc
+            )
+
     # ── access_token 自动续期 ───────────────────────────
     def _valid_token(self, force: bool = False) -> str:
         """返回可用的 access_token；过期时用登录 cookie 换新的。
@@ -509,9 +586,11 @@ class QwenWebClient:
                 data = json.loads(raw.decode("utf-8"))
                 inner = data.get("data") if isinstance(data.get("data"), dict) else {}
                 acc = str(inner.get("access_token") or "")
+                old_token = self._access_token
                 if acc:
                     self._access_token = acc
                     self.config.auth_token = acc
+                    self._persist_token(old_token)
                     self.logger.info("Qwen access_token 已自动续期")
                 self._token_checked_at = now
                 return self._access_token
@@ -724,7 +803,117 @@ class QwenWebClient:
             self._relay_port = manager.ensure()
             return self._relay_port
 
+    @contextmanager
+    def _request_scope(self, payload: dict):
+        # Some offline encoder tests intentionally bypass __init__.
+        if not hasattr(self, "_requests_lock"):
+            self._requests_lock = threading.Lock()
+            self._requests = {}
+            self._completed_requests = {}
+        request_id = str(payload.get("_wapi_request_id") or uuid.uuid4().hex)
+        state = {"cancelled": threading.Event(), "target": None,
+                 "stop_lock": threading.Lock(), "stop_results": {}}
+        with self._requests_lock:
+            now = time.monotonic()
+            self._completed_requests = {
+                key: expiry for key, expiry in self._completed_requests.items() if expiry > now
+            }
+            if request_id in self._requests:
+                raise QwenError("duplicate in-flight request_id", 409)
+            self._requests[request_id] = state
+        body = dict(payload, _wapi_qwen_state=state)
+        try:
+            yield body
+        finally:
+            with self._requests_lock:
+                target = state["target"]
+                state["target"] = None
+                self._requests.pop(request_id, None)
+                self._completed_requests[request_id] = time.monotonic() + 30.0
+            # /chat may already be registered even if opening its response failed.
+            if target:
+                self._stop_state_request(state, target)
+
+    def _stop_state_request(self, state, target, *, timeout_s: float = 2.0) -> dict:
+        """Coalesce explicit abort and generator cleanup for the same relay round."""
+        if not target:
+            return {"status": "stopped", "mechanism": "local_cancel"}
+        started = time.monotonic()
+        if timeout_s <= 0 or not state["stop_lock"].acquire(timeout=timeout_s):
+            return {"status": "timeout"}
+        try:
+            previous = state["stop_results"].get(target)
+            if previous is not None:
+                return previous
+            remaining = max(0.0, timeout_s - (time.monotonic() - started))
+            result = self._stop_relay_request(target, timeout_s=remaining)
+            if result.get("status") in ("stopped", "already_done"):
+                state["stop_results"][target] = result
+            return result
+        finally:
+            state["stop_lock"].release()
+
+    def _stop_relay_request(self, target, *, timeout_s: float = 2.0) -> dict:
+        if not target:
+            return {"status": "stopped", "mechanism": "local_cancel"}
+        if timeout_s <= 0:
+            return {"status": "timeout"}
+        port, req_id = target
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/stop",
+            data=json.dumps({"req_id": req_id, "timeout_s": timeout_s}).encode(),
+            headers={"Content-Type": "application/json", "X-Relay-Token": self._relay_token()},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            return result if isinstance(result, dict) else {"status": "error"}
+        except TimeoutError:
+            return {"status": "timeout"}
+        except urllib.error.URLError as exc:
+            return {"status": "timeout" if isinstance(exc.reason, TimeoutError) else "error"}
+        except Exception:
+            return {"status": "error"}
+
+    def abort(self, request_id: str, *, timeout_s: float = 2.0) -> dict:
+        if not (getattr(self.config, "relay_enabled", False) and self.config.account_id):
+            return {"status": "unsupported", "request_id": request_id}
+        with self._requests_lock:
+            state = self._requests.get(request_id)
+            if state is None:
+                status = "already_done" if self._completed_requests.get(request_id, 0) > time.monotonic() else "unknown_request"
+                return {"status": status, "request_id": request_id}
+            state["cancelled"].set()
+            target = state["target"]
+        result = self._stop_state_request(state, target, timeout_s=timeout_s)
+        return {**result, "request_id": request_id}
+
+    def _open_relay_request(self, port: int, body: dict, state: dict):
+        target = (port, uuid.uuid4().hex)
+        with self._requests_lock:
+            if state["cancelled"].is_set():
+                raise _QwenCancelled()
+            state["target"] = target
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/chat",
+            data=json.dumps(dict(body, req_id=target[1]), ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                     "X-Relay-Token": self._relay_token()},
+            method="POST",
+        )
+        response = urllib.request.urlopen(req, timeout=self.config.request_timeout)
+        # Abort may have raced /chat registration while urlopen was waiting.
+        if state["cancelled"].is_set():
+            self._stop_state_request(state, target)
+            response.close()
+            raise _QwenCancelled()
+        return response
+
     def _stream_via_relay(self, payload: dict):
+        state = payload["_wapi_qwen_state"]
+        if state["cancelled"].is_set():
+            raise _QwenCancelled()
         conv_key = self._conv_key(payload)
         # 首轮绝不复用：新客户端会话的首轮指纹常与旧会话相同（同样的
         # system + 开场白），复用会让模型接着旧上下文聊
@@ -775,7 +964,12 @@ class QwenWebClient:
         }
         _wait = self._throttle_wait()
         if _wait > 0:
-            yield from tool_bridge.keepalive_sleep(_wait)
+            for heartbeat in tool_bridge.keepalive_sleep(_wait):
+                if state["cancelled"].is_set():
+                    raise _QwenCancelled()
+                yield heartbeat
+        if state["cancelled"].is_set():
+            raise _QwenCancelled()
         self._bump("upstream")
         try:
             port = self._ensure_relay()
@@ -783,26 +977,16 @@ class QwenWebClient:
             self._relay_port = 0
             raise QwenError(f"通义千问中继启动失败: {exc}") from exc
 
-        url = f"http://127.0.0.1:{port}/chat"
-        raw = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=raw,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "X-Relay-Token": self._relay_token(),
-            },
-        )
         try:
-            resp = urllib.request.urlopen(req, timeout=self.config.request_timeout)
+            resp = self._open_relay_request(port, req_body, state)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
                 detail = exc.read().decode("utf-8", "replace")[:300]
             except Exception:
                 pass
+            finally:
+                exc.close()
             self._relay_port = 0
             raise QwenError(f"通义千问中继不可用: HTTP {exc.code} {detail}") from exc
         except Exception as exc:  # noqa: BLE001
@@ -814,6 +998,7 @@ class QwenWebClient:
         base_text = ""
         base_reasoning = ""
         saw_done = False
+        finish_reason = "stop"
         _cont_rounds = 0  # 已发起的续写轮数（不含主轮）
         cont_failed = False
         anchor_seen = False  # 本轮是否拿到过 assistant 锚点（response_id）
@@ -841,8 +1026,11 @@ class QwenWebClient:
                 round_shown = ""  # 本轮已示文本（续写轮=剪除后）
                 anchor_base = response_id
                 anchor_seen = False
+                relay_ended = False
                 try:
                     for line in resp:
+                        if state["cancelled"].is_set():
+                            raise _QwenCancelled()
                         try:
                             line = line.decode("utf-8", "replace").strip()
                         except Exception:
@@ -902,6 +1090,7 @@ class QwenWebClient:
                                 "finish_seen": saw_done,
                             }
                         elif typ == "done":
+                            relay_ended = True
                             cid = event.get("chat_id")
                             if isinstance(cid, str) and cid:
                                 chat_id = cid
@@ -909,9 +1098,15 @@ class QwenWebClient:
                             if isinstance(rid, str) and rid:
                                 response_id = rid
                                 anchor_seen = True
-                            saw_done = True
+                            if event.get("finish") == "cancelled":
+                                state["cancelled"].set()
+                                raise _QwenCancelled()
+                            # Old relays omit these fields: retain their done contract.
+                            saw_done = event.get("finish_seen", True) is True
+                            finish_reason = str(event.get("finish") or "stop")
                             break
                         elif typ == "error":
+                            relay_ended = True
                             # 中继 JS 把零内容上游转成 error(empty:true)——
                             # 这正是「空响应」的形态之一，转成正常流结束交给
                             # 消费端的弃会话重试，而不是直接 502（单账号部署
@@ -943,6 +1138,12 @@ class QwenWebClient:
                     else:
                         raise
                 finally:
+                    # Stop before close: otherwise the relay's disconnect cleanup
+                    # can beat explicit abort and erase its successful stop result.
+                    if not relay_ended:
+                        with self._requests_lock:
+                            target = state["target"]
+                        self._stop_state_request(state, target)
                     try:
                         resp.close()
                     except Exception:
@@ -975,24 +1176,8 @@ class QwenWebClient:
                     chat_id=chat_id,
                     parent_id=response_id,
                 )
-                raw = json.dumps(cont_body, ensure_ascii=False).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=raw,
-                    method="POST",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream",
-                        # 中继现在强制鉴权：续写请求漏带头会 403、被下方
-                        # except 吞成「按截断返回」——续写功能整体失效且
-                        # 无任何 surfaced 报错（2026-11-02 复审 P1）
-                        "X-Relay-Token": self._relay_token(),
-                    },
-                )
                 try:
-                    resp = urllib.request.urlopen(
-                        req, timeout=self.config.request_timeout
-                    )
+                    resp = self._open_relay_request(port, cont_body, state)
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning("自动续写失败（按截断返回）: %s", exc)
                     break
@@ -1001,7 +1186,14 @@ class QwenWebClient:
                 resp.close()
             except Exception:
                 pass
+            with self._requests_lock:
+                target = state["target"]
+                state["target"] = None
+            if not saw_done:
+                self._stop_state_request(state, target)
 
+        if state["cancelled"].is_set():
+            raise _QwenCancelled()
         text = base_text + round_shown
         reasoning = base_reasoning + round_reason_shown
         if chat_id and self.config.session_cache_enabled:
@@ -1046,6 +1238,7 @@ class QwenWebClient:
             "reasoning": reasoning,
             "chat_id": chat_id or response_id,
             "finish_seen": saw_done,
+            "finish": finish_reason if saw_done else "length",
         }
 
     def _stream_events(self, payload: dict):
@@ -1177,12 +1370,20 @@ class QwenWebClient:
         return text, reasoning, calls
 
     def chat_completion(self, payload: dict) -> dict:
+        try:
+            with self._request_scope(payload) as scoped:
+                return self._chat_completion(scoped)
+        except _QwenCancelled:
+            raise QwenError("请求已取消", status_code=499) from None
+
+    def _chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         tools = _active_tools(payload)
         text = reasoning = ""
         calls: list = []
         finish_seen = True
+        finish_reason = "stop"
         chat_id = ""
         # P0 空响应重试：上游正常结束但客户端可见输出全空（标记被剥光也
         # 算空）→ 作废上游会话重跑一次，再空按原样返回
@@ -1190,6 +1391,7 @@ class QwenWebClient:
             text = reasoning = ""
             calls = []
             finish_seen = True
+            finish_reason = "stop"
             chat_id = ""
             for ev in self._stream_events(payload):
                 if isinstance(ev, str):
@@ -1199,6 +1401,7 @@ class QwenWebClient:
                 chat_id = str(ev.get("chat_id") or chat_id)
                 if ev.get("__done__"):
                     finish_seen = bool(ev.get("finish_seen", True))
+                    finish_reason = str(ev.get("finish") or ("stop" if finish_seen else "length"))
 
             calls = (
                 _parse_tool_calls(text, tools)
@@ -1275,8 +1478,13 @@ class QwenWebClient:
             if tools
             else text
         )
+        # 工具轮禁止把思考顶成正文（W-SPI-2，对齐 chatglm:1773）：模型只想
+        # 没调工具时把英文思考当正文下发会让客户端以为本轮结束，agent 停摆。
         content, reasoning = reasoning_bridge.finalize_reasoning(
-            content, reasoning, legacy=self.config.legacy_reasoning_in_content
+            content,
+            reasoning,
+            legacy=self.config.legacy_reasoning_in_content,
+            allow_promote=not tools,
         )
         if not finish_seen:
             self.logger.warning(
@@ -1297,13 +1505,20 @@ class QwenWebClient:
                         "content": content,
                         "reasoning_content": reasoning or None,
                     },
-                    "finish_reason": "stop" if finish_seen else "length",
+                    "finish_reason": finish_reason if finish_seen else "length",
                 }
             ],
             "usage": _usage(payload, content, reasoning),
         }
 
     def stream_chat_completion(self, payload: dict):
+        try:
+            with self._request_scope(payload) as scoped:
+                yield from self._stream_chat_completion(scoped)
+        except _QwenCancelled:
+            return  # Cancellation has no successful finish or [DONE].
+
+    def _stream_chat_completion(self, payload: dict):
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -1410,6 +1625,7 @@ class QwenWebClient:
         sent_text = ""
         sent_reasoning = ""
         finish_seen = True
+        finish_reason = "stop"
         chat_id = ""
         for attempt in range(2):
             buf = (
@@ -1422,13 +1638,15 @@ class QwenWebClient:
                 else None
             )
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=self.config.legacy_reasoning_in_content,
+                promote_empty=not tools,
             )
             emitted_tail = ""
             visible_all = ""
             sent_text = ""
             sent_reasoning = ""
             finish_seen = True
+            finish_reason = "stop"
             chat_id = ""
             try:
                 for ev in self._stream_events(payload):
@@ -1438,6 +1656,7 @@ class QwenWebClient:
                         continue
                     if ev.get("__done__"):
                         finish_seen = bool(ev.get("finish_seen", True))
+                        finish_reason = str(ev.get("finish") or ("stop" if finish_seen else "length"))
                     chat_id = str(ev.get("chat_id") or chat_id)
                     d_reason = ev["reasoning"][len(sent_reasoning) :]
                     if d_reason:
@@ -1579,5 +1798,5 @@ class QwenWebClient:
             self.logger.warning(
                 "上游流提前中断（续写未救回），按截断返回 finish=length"
             )
-        yield chunk({}, finish="stop" if finish_seen else "length")
+        yield chunk({}, finish=finish_reason if finish_seen else "length")
         yield "data: [DONE]\n\n"

@@ -279,6 +279,72 @@ def test_looks_like_preamble_examples() -> None:
     assert not _looks_like_preamble("嗯" + "很长的说明" * 60)
 
 
+def _sse_think_with_platform_finish(text: str = "完整答案在思考里") -> bytes:
+    """GLM-5.3-Flash 实网：答案只在 think，同时平台下发内置 finish 完成信号。"""
+    return _sse([
+        {"conversation_id": "conv-think-finish",
+         "parts": [{"logic_id": "t", "status": "finish",
+                    "content": [{"type": "think", "think": text}]}]},
+        {"status": "finish",
+         "parts": [{"logic_id": "f", "status": "finish",
+                    "content": [{"type": "tool_calls", "tool_calls": {
+                        "id": "finish_1", "name": "finish", "arguments": {}}}]}]},
+    ])
+
+
+def test_platform_finish_is_benign_not_dropped() -> None:
+    from webai2api.adapters.chatglm.client import _GlmParts
+
+    acc = _GlmParts(allowed_tools={"Bash"})
+    acc.consume([{"logic_id": "f", "status": "finish", "content": [
+        {"type": "tool_calls", "tool_calls": {
+            "id": "finish_1", "name": "finish", "arguments": {}}}
+    ]}])
+    assert acc.tool_calls == []
+    assert acc.dropped_names == []
+    assert acc.platform_finish is True
+
+
+def test_platform_finish_with_think_only_answer_promotes_without_extra_retry(server) -> None:
+    """原生 finish 不算错误工具：不重试；正文空、答案在思考时换位成 content。"""
+    _Handler.replies = [_sse_think_with_platform_finish("42 与 43")]
+    out = _client(server).chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "只回答两个连续整数"}],
+    })
+    assert len(_Handler.captured) == 1, "平台 finish 不应触发清单外工具重试"
+    choice = out["choices"][0]
+    assert choice["finish_reason"] == "stop"
+    assert choice["message"]["content"] == "42 与 43"
+    assert not choice["message"].get("reasoning_content")
+
+
+def test_platform_finish_with_think_only_answer_streams_promoted_content(server) -> None:
+    _Handler.replies = [_sse_think_with_platform_finish("流式完整答案")]
+    chunks = list(_client(server).stream_chat_completion({
+        "model": "GLM-5.3-Flash", "tools": TOOLS,
+        "messages": [{"role": "user", "content": "给个答案"}],
+    }))
+    assert len(_Handler.captured) == 1, "平台 finish 不应触发清单外工具重试"
+    reason = ""
+    content = ""
+    finishes = []
+    for raw in chunks:
+        if not raw.startswith("data: {"):
+            continue
+        obj = json.loads(raw[6:].strip())
+        delta = obj["choices"][0]["delta"]
+        if delta.get("reasoning_content"):
+            reason += delta["reasoning_content"]
+        if delta.get("content"):
+            content += delta["content"]
+        if obj["choices"][0].get("finish_reason"):
+            finishes.append(obj["choices"][0]["finish_reason"])
+    assert reason == "流式完整答案"
+    assert content == "流式完整答案"
+    assert finishes[-1] == "stop"
+
+
 def test_glm_prompt_uses_dsml_not_json_marker() -> None:
     """主协议是 DSML（CDATA 免转义），不再让模型手写 JSON。"""
     from webai2api.tools.pipeline import inject_text

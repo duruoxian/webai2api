@@ -45,6 +45,57 @@ def test_append_fragments_multi_types_merged():
     assert st.last_fragment_type == "RESPONSE", "last_fragment_type 取最后一个"
 
 
+def _run_events(events):
+    st = StreamState()
+    reasoning = ""
+    content = ""
+    for ev in events:
+        ch = convert_deepseek_to_openai_chunk(ev, "deepseek-chat", st, "cmpl-x")
+        if ch:
+            d = _delta(ch)
+            reasoning += d.get("reasoning_content", "") or ""
+            content += d.get("content", "") or ""
+    return reasoning, content
+def test_think_to_response_via_type_patch_routes_content_correctly():
+    """V4.1 Flash 回归：片段类型可通过补丁事件切换（/type SET RESPONSE）。"""
+    events = [
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"id": "f1", "type": "THINK", "content": ""}]},
+        {"v": "English plan. "},
+        {"p": "response/fragments/-1/type", "o": "SET", "v": "RESPONSE"},
+        {"v": "中文最终回答"},
+        {"data": {"p": "response/status", "v": "FINISHED"}},
+    ]
+    reasoning, content = _run_events(events)
+    assert reasoning == "English plan. "
+    assert content == "中文最终回答", "RESPONSE 内容不得混进 reasoning"
+
+
+def test_think_to_response_via_content_patch_path():
+    events = [
+        {"p": "response/fragments", "o": "APPEND",
+         "v": {"id": "f1", "type": "THINK", "content": ""}},
+        {"p": "response/fragments/f1/content", "o": "APPEND", "v": "想一想"},
+        {"p": "response/fragments/f2/type", "o": "SET", "v": "RESPONSE"},
+        {"p": "response/fragments/f2/content", "o": "APPEND", "v": "正式回答"},
+    ]
+    reasoning, content = _run_events(events)
+    assert reasoning == "想一想"
+    assert content == "正式回答"
+
+
+def test_fragment_declaration_accepts_single_dict():
+    events = [
+        {"p": "response/fragments", "o": "APPEND",
+         "v": {"id": "f1", "type": "THINK", "content": "先想"}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": {"id": "f2", "type": "RESPONSE", "content": "答案"}},
+    ]
+    reasoning, content = _run_events(events)
+    assert reasoning == "先想"
+    assert content == "答案"
+
+
 def test_append_fragments_single_unchanged():
     st = StreamState()
     chunk = convert_deepseek_to_openai_chunk(

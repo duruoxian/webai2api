@@ -183,10 +183,8 @@ def apply_system_proxy(conn, host: str) -> bool:
     px = parse_proxy(url)
     if px is None:
         return False
-    # 目标端口按连接类型推断（http→80、https→443），与 netutil 同口径
-    import http.client as _hc
-
-    target_port = 443 if isinstance(conn, _hc.HTTPSConnection) else 80
+    # 连接构造时已经解析 URL 的显式端口；套代理改写 conn.port 前保留它。
+    target_port = conn.port
     px.apply(conn, host, target_port)
     return True
 

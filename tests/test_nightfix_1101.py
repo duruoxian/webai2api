@@ -209,8 +209,10 @@ def test_qwen_forced_stream_usage_chunk_ok():
 
 
 def test_kimi_nonstream_usage_counts_promoted_reasoning():
+    # 纯聊天（无工具）才顶正文：工具轮已禁止 promote（W-SPI-2），
+    # 本用例验证 K-3 的 usage 口径，用无工具请求保持「顶上来」路径。
     c = _kimi([[_done("", "这是藏在思考里的完整答案内容")]])
-    out = c.chat_completion(_payload(tools=TOOLS))
+    out = c.chat_completion(_payload())
     msg = out["choices"][0]["message"]
     assert "完整答案" in (msg.get("content") or "")
     assert out["usage"]["completion_tokens"] >= 5, "顶上来的思考必须计入 usage"
@@ -218,7 +220,7 @@ def test_kimi_nonstream_usage_counts_promoted_reasoning():
 
 def test_qwen_nonstream_usage_counts_promoted_reasoning():
     c = _qwen([[_done("", "这是藏在思考里的完整答案内容")]])
-    out = c.chat_completion(_payload(tools=TOOLS))
+    out = c.chat_completion(_payload())
     msg = out["choices"][0]["message"]
     assert "完整答案" in (msg.get("content") or "")
     assert out["usage"]["completion_tokens"] >= 5
@@ -528,7 +530,8 @@ def test_stream_all_accounts_fail_returns_502_not_500(tmp_path):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert r.status_code == 502, f"应 502 而非内部错误: {r.status_code} {r.text[:200]}"
+    # §5.5.6 / 冻结偏差 D5：auth 文本统一为 401，仍然只尝试一次。
+    assert r.status_code == 401, f"应 401 而非内部错误: {r.status_code} {r.text[:200]}"
     assert boom.calls == 1
 
 

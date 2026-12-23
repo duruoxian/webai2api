@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import codecs
 import json
 import time
 import uuid
@@ -37,6 +38,38 @@ class OpenAICompatError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.kind = kind
+
+
+def _sse_payloads(response):
+    """Only complete SSE events count, including multiline data and CRLF."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buffer = ""
+    data: list[str] = []
+    for raw in response:
+        buffer += decoder.decode(raw) if isinstance(raw, bytes) else raw
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.removesuffix("\r")
+            if not line:
+                if data:
+                    yield "\n".join(data)
+                    data.clear()
+            elif line.startswith("data:"):
+                data.append(line[5:].removeprefix(" "))
+    # An unterminated tail is not an SSE event or proof of completion.
+
+
+def _close_response(response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
+
+
+def _check_error(data: dict) -> None:
+    error = data.get("error")
+    if error:
+        message = error.get("message") if isinstance(error, dict) else error
+        raise OpenAICompatError(f"上游错误: {str(message or error)[:500]}")
 
 
 class OpenAICompatClient:
@@ -283,6 +316,26 @@ class OpenAICompatClient:
         ct = max(1, len(text or "") // 3)
         return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
 
+    def _completion(self, model, chat_id, created, payload, content, calls, data):
+        choice = (data.get("choices") or [{}])[0]
+        upstream = choice.get("message") or {}
+        message = {"role": "assistant", "content": None if calls else (content or "（无内容）")}
+        if calls:
+            message["tool_calls"] = calls
+        if "reasoning_content" in upstream:
+            message["reasoning_content"] = upstream["reasoning_content"]
+            if not calls and not content:
+                message["content"] = upstream.get("content")
+        reason = choice.get("finish_reason") or "stop"
+        if reason in ("stop", "tool_calls"):
+            reason = "tool_calls" if calls else "stop"
+        return {
+            "id": chat_id, "object": "chat.completion", "created": created,
+            "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+            "usage": self._usage(data, payload, (content or "") + str(upstream.get("reasoning_content") or "")),
+        }
+
     # ── 非流式 ──
     def chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
@@ -293,7 +346,11 @@ class OpenAICompatClient:
 
         def one(msgs: list) -> tuple[str, list, dict]:
             resp = self._open(self.config.chat_url, self._body(payload, msgs, stream=False))
-            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            try:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            finally:
+                _close_response(resp)
+            _check_error(data)
             msg = (data.get("choices") or [{}])[0].get("message") or {}
             return str(msg.get("content") or ""), list(msg.get("tool_calls") or []), data
 
@@ -319,26 +376,7 @@ class OpenAICompatClient:
             res = pipe.finish(text, native_calls=native)
             calls = res.calls
         content = res.content if res else text
-        usage = self._usage(data, payload, content)
-
-        if calls:
-            return {
-                "id": chat_id, "object": "chat.completion", "created": created,
-                "model": model,
-                "choices": [{"index": 0,
-                             "message": {"role": "assistant", "content": None,
-                                         "tool_calls": calls},
-                             "finish_reason": "tool_calls"}],
-                "usage": usage,
-            }
-        return {
-            "id": chat_id, "object": "chat.completion", "created": created,
-            "model": model,
-            "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": content or "（无内容）"},
-                         "finish_reason": "stop"}],
-            "usage": usage,
-        }
+        return self._completion(model, chat_id, created, payload, content, calls, data)
 
     def _chat_pseudo(self, payload: dict, pipe: ToolPipeline, one, model, chat_id, created) -> dict:
         """pseudo 协议的非流式：塑形 → 纯文本问一轮 → 解析标准 tool_calls。
@@ -378,25 +416,7 @@ class OpenAICompatClient:
                 text, res, data, calls = t3, r3, d3, r3.calls
 
         content = res.content if res else text
-        usage = self._usage(data, payload, content)
-        if calls:
-            return {
-                "id": chat_id, "object": "chat.completion", "created": created,
-                "model": model,
-                "choices": [{"index": 0,
-                             "message": {"role": "assistant", "content": None,
-                                         "tool_calls": calls},
-                             "finish_reason": "tool_calls"}],
-                "usage": usage,
-            }
-        return {
-            "id": chat_id, "object": "chat.completion", "created": created,
-            "model": model,
-            "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": content or "（无内容）"},
-                         "finish_reason": "stop"}],
-            "usage": usage,
-        }
+        return self._completion(model, chat_id, created, payload, content, calls, data)
 
     # ── 流式 ──
     def stream_chat_completion(self, payload: dict):
@@ -432,40 +452,50 @@ class OpenAICompatClient:
         emitted = ""
         native_streamed = False
         usage = None
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", "ignore") if isinstance(raw_line, bytes) else raw_line
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue
-            s = line[5:].strip()
-            if s == "[DONE]":
-                break
-            try:
-                ev = json.loads(s)
-            except Exception:
-                continue
-            if ev.get("usage"):
-                usage = ev["usage"]
-            ch = (ev.get("choices") or [{}])[0]
-            delta = ch.get("delta") or {}
-            if delta.get("tool_calls"):
-                native_streamed = True
-                for tc in delta["tool_calls"]:
-                    yield chunk({"tool_calls": [tc]})
-            piece = delta.get("content") or ""
-            if piece:
-                text += piece
-                safe = pipe.feed(piece) if pipe.active else piece
-                if safe:
-                    emitted += safe
-                    yield chunk({"content": safe})
-            if ch.get("finish_reason") == "tool_calls":
-                native_streamed = True
+        finish_reason = None
+        done_seen = False
+        try:
+            for s in _sse_payloads(resp):
+                if s.strip() == "[DONE]":
+                    done_seen = True
+                    break
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                _check_error(ev)
+                if ev.get("usage") is not None:
+                    usage = ev["usage"]
+                ch = (ev.get("choices") or [{}])[0]
+                delta = ch.get("delta") or {}
+                if delta.get("tool_calls"):
+                    native_streamed = True
+                    for tc in delta["tool_calls"]:
+                        yield chunk({"tool_calls": [tc]})
+                if "reasoning_content" in delta:
+                    yield chunk({"reasoning_content": delta["reasoning_content"]})
+                piece = delta.get("content") or ""
+                if piece:
+                    text += piece
+                    safe = pipe.feed(piece) if pipe.active else piece
+                    if safe:
+                        emitted += safe
+                        yield chunk({"content": safe})
+                if ch.get("finish_reason"):
+                    finish_reason = ch["finish_reason"]
+        finally:
+            _close_response(resp)
+        if not done_seen and finish_reason is None:
+            raise OpenAICompatError(
+                "上游流在完成事件前结束", 502, "upstream_incomplete"
+            )
 
         res = pipe.finish(text) if pipe.active else None
         if native_streamed:
             # 上游已按 OpenAI 形状流式下发，原生优先
-            yield chunk({}, finish="tool_calls", usage=usage)
+            yield chunk({}, finish=(finish_reason if finish_reason not in (None, "stop") else "tool_calls"), usage=usage)
             yield "data: [DONE]\n\n"
             return
         if res and res.calls:
@@ -473,7 +503,7 @@ class OpenAICompatClient:
                 yield chunk({"tool_calls": [{"index": i, "id": c["id"],
                                              "type": "function",
                                              "function": c["function"]}]})
-            yield chunk({}, finish="tool_calls", usage=usage)
+            yield chunk({}, finish=(finish_reason if finish_reason not in (None, "stop") else "tool_calls"), usage=usage)
             yield "data: [DONE]\n\n"
             return
 
@@ -488,5 +518,5 @@ class OpenAICompatClient:
             rest = ""
         if rest:
             yield chunk({"content": rest})
-        yield chunk({}, finish="stop", usage=usage)
+        yield chunk({}, finish=finish_reason or "stop", usage=usage)
         yield "data: [DONE]\n\n"

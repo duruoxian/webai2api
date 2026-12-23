@@ -14,7 +14,7 @@ import os
 import uuid
 from pathlib import Path
 
-from .paths import user_data_dir
+from .platform.paths import internal_token_path, write_private_text
 
 _log = logging.getLogger("webai2api.internal_token")
 
@@ -24,12 +24,16 @@ def _warn(logger, msg: str, *args) -> None:
 
 
 def resolve(logger=None) -> str:
-    """返回可用的内部令牌；环境变量缺省时自愈，绝不返回空串。"""
+    """返回可用的内部令牌；环境变量缺省时自愈，绝不返回空串。
+
+    路径固定 ``<WAPI_DATA_DIR>/internal-token``（§5.9 单一 canon），
+    写盘 0600/ACL；同一数据目录下插件 spawn 与手工 headless 拿到同一 token。
+    """
     env = os.environ.get("WAPI_INTERNAL_TOKEN", "").strip()
     if env:
         return env
 
-    path: Path = user_data_dir() / "internal-token"
+    path: Path = internal_token_path()
     try:
         if path.exists():
             existing = path.read_text(encoding="utf-8").strip()
@@ -41,8 +45,7 @@ def resolve(logger=None) -> str:
 
     token = uuid.uuid4().hex
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(token, encoding="utf-8")
+        write_private_text(path, token, mode=0o600)
         _warn(logger, "未收到 WAPI_INTERNAL_TOKEN，已生成并写入 %s", path)
     except Exception as exc:  # noqa: BLE001
         _warn(logger, "写入 internal-token 失败（本次用内存令牌）: %s", exc)

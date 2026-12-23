@@ -193,12 +193,22 @@ def test_qwen_tool_call_hidden_in_reasoning_extracted():
 
 
 def test_kimi_reasoning_without_complete_block_still_promoted():
-    """思考里没有完整调用块 → 维持空正文兜底（思考顶成正文）。"""
+    """思考里没有完整调用块 → 纯聊天仍走空正文兜底；工具轮禁止顶成正文
+    （W-SPI-2：allow_promote=not tools，思考留在 reasoning_content）。"""
+    # 纯聊天（无工具）：思考就是答案时照常顶上正文
     c = _kimi([[_done("", "答案就在思考里")]])
-    out = c.chat_completion(_payload(tools=KIMI_TOOLS))
+    out = c.chat_completion(_payload())
     msg = out["choices"][0]["message"]
     assert msg["content"] == "答案就在思考里"
     assert not msg.get("tool_calls")
+
+    # 工具轮：只想没调 → 思考不顶正文，仍走 reasoning_content
+    c2 = _kimi([[_done("", "答案就在思考里")]])
+    out2 = c2.chat_completion(_payload(tools=KIMI_TOOLS))
+    msg2 = out2["choices"][0]["message"]
+    assert (msg2.get("content") or "") == ""
+    assert msg2.get("reasoning_content") == "答案就在思考里"
+    assert not msg2.get("tool_calls")
 
 
 # ── P0 空响应重试 ────────────────────────────────────────────────
@@ -235,6 +245,30 @@ def test_kimi_empty_both_rounds_returns_empty():
     out = c.chat_completion(_payload())
     assert out["choices"][0]["message"]["content"] == ""
     assert c._conv_cache.deleted == ["c1"]  # 只重试一次
+
+
+def test_qwen_prose_mention_of_tool_call_tag_keeps_full_answer_stream():
+    """截图回归：模型正文里写 `<tool_call>` 示例时，流式回答不再从该处截断。"""
+    answer = (
+        "重要说明：\n1. 我运行在您的本地 Windows 电脑上，所有文件操作都会直接"
+        "作用于真实本地路径。\n2. 当需要执行操作时，我会严格按照 `<tool_call>` "
+        "的格式调用清单中的工具，并在任务完成后给出完整结论。"
+    )
+    c = _qwen([[{"text": answer, "reasoning": "", "chat_id": "q-prose"}, _done(answer, chat_id="q-prose")]])
+    chunks = _parse_stream(list(c.stream_chat_completion(_payload(tools=QWEN_TOOLS))))
+    content = "".join(
+        x["choices"][0]["delta"].get("content", "") for x in chunks if x.get("choices")
+    )
+    assert "格式调用清单中的工具" in content
+    assert "任务完成后给出完整结论" in content
+
+
+def test_qwen_prose_mention_of_tool_call_tag_keeps_full_answer_nonstream():
+    answer = "严格按照 `<tool_call>` 的格式调用工具，然后输出完整结果。"
+    c = _qwen([[_done(answer, chat_id="q-prose2")]])
+    out = c.chat_completion(_payload(tools=QWEN_TOOLS))
+    content = out["choices"][0]["message"]["content"] or ""
+    assert "然后输出完整结果" in content
 
 
 def test_qwen_empty_response_retried_with_fresh_session():

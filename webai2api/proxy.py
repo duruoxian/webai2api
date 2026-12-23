@@ -155,7 +155,7 @@ class Proxy:
         if len(parts) < 2 or not parts[1].startswith("2"):
             sock.close()
             raise ProxyConfigError(f"https 代理 CONNECT 被拒: {status_line[:120]}")
-        if target_port == 443:
+        if isinstance(conn, http.client.HTTPSConnection):
             conn.sock = _ssl.create_default_context().wrap_socket(
                 sock, server_hostname=target_host)
         else:

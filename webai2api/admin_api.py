@@ -237,16 +237,59 @@ def create_admin_router(
         limit = max(1, min(int(limit or 50), 500))
         offset = max(0, int(offset or 0))
         catalog = await run_in_threadpool(registry.model_catalog)
+        from . import models_config
+
+        model_config = await run_in_threadpool(models_config.load)
+        model_records = {
+            str(mid): {
+                **entry,
+                "quality": models_config.quality(str(mid)),
+                "meta": models_config.model_meta(str(mid)),
+            }
+            for mid, entry in (model_config.get("models", {}) or {}).items()
+            if isinstance(entry, dict)
+        }
+        state_settings = await run_in_threadpool(store.get_many, STATE_SETTING_DEFAULTS)
+        model_defaults = {
+            str(provider): str((platform or {}).get("default_model") or "")
+            for provider, platform in (model_config.get("platforms", {}) or {}).items()
+            if isinstance(platform, dict)
+        }
+        for provider in model_defaults:
+            if not model_defaults[provider]:
+                model_defaults[provider] = await run_in_threadpool(
+                    models_config.default_model, provider
+                )
+        qwen_registry_default = await run_in_threadpool(
+            models_config.default_model, "qwen"
+        )
+        model_defaults["qwen"] = qwen_registry_default or "qwen3.8-max"
+        persisted_qwen_default = str(
+            state_settings.get("qwen_default_model") or ""
+        ).strip()
+        if not persisted_qwen_default:
+            # Display-only sync: never persist the resolved registry default.
+            state_settings["qwen_default_model"] = model_defaults["qwen"]
+        elif persisted_qwen_default != model_defaults["qwen"]:
+            logger.warning(
+                "保留已保存的 Qwen 默认模型 %s；注册表默认值为 %s",
+                persisted_qwen_default, model_defaults["qwen"],
+            )
         return {
             "ok": True,
             "range": range,
+            "catalog_empty": bool(model_config.get("catalog_empty")),
             "version": __version__,
             "accounts": _safe_accounts(accounts),
             "providers": await run_in_threadpool(_provider_cards, store, accounts),
             "login": {a["id"]: login_mgr.state(a["id"]) for a in accounts},
-            "keys": await run_in_threadpool(store.list_keys),
+            # Key 明文只走 /keys/{id}/reveal（回环 + no-store）；列表恒掩码
+            "keys": [_safe_key(k) for k in await run_in_threadpool(store.list_keys)],
             "models": [m["id"] for m in catalog],
             "model_providers": {m["id"]: infer_provider(m["id"]) for m in catalog},
+            # 面板编辑与 OpenCode 片段使用完整 v2 目录，不改变 models 的既有筛选语义。
+            "model_records": model_records,
+            "model_defaults": model_defaults,
             "usage": await run_in_threadpool(store.usage_summary, since_ts, until_ts),
             "today": await run_in_threadpool(store.today_summary),
             "account_recent_errors": await run_in_threadpool(
@@ -264,8 +307,8 @@ def create_admin_router(
             "recent_limit": limit,
             "recent_offset": offset,
             "settings": {
-                # 37 个设置键一次批量读取（原先逐个 await = 37 次线程池往返）
-                **await run_in_threadpool(store.get_many, STATE_SETTING_DEFAULTS),
+                # 设置键一次批量读取；Qwen 空设置显示注册表默认值但不写回用户设置。
+                **state_settings,
                 "admin_password": "******",
             },
         }
@@ -617,7 +660,7 @@ def create_admin_router(
             )
             if k in b
         }
-        acc0 = await run_in_threadpool(store.get_account, account_id)
+        acc0 = await run_in_threadpool(store.get_account_metadata, account_id)
         if "egress" in fields:
             from .egress import normalize_egress
 
@@ -630,7 +673,13 @@ def create_admin_router(
             fields["checked_at"] = 0.0
         if "enabled" in fields:
             fields["enabled"] = 1 if _to_bool(fields["enabled"]) else 0
-        await run_in_threadpool(store.update_account, account_id, **fields)
+        await run_in_threadpool(
+            store.update_account, account_id,
+            recover_credentials=any(k in fields for k in (
+                "auth_token", "device_id", "settings_token", "cookie"
+            )),
+            **fields,
+        )
         await run_in_threadpool(
             registry.refresh, acc0.get("provider") if acc0 else None
         )
@@ -650,11 +699,15 @@ def create_admin_router(
             status, profile, new_token, new_refresh = await run_in_threadpool(
                 _check, acc
             )
+            if profile:
+                await run_in_threadpool(
+                    store.merge_account_profile, account_id, profile
+                )
             await run_in_threadpool(
                 store.set_account_health,
                 account_id,
                 status,
-                profile,
+                None,
                 new_token or None,
                 new_refresh or None,
             )
@@ -686,21 +739,12 @@ def create_admin_router(
         g = _guard(request)
         if g:
             return g
-        acc_del = await run_in_threadpool(store.get_account, account_id)
-        # qwen 账号删除前停掉它的隐藏中继：否则孤儿 WebView2 常驻、relay
-        # worker 继续对已删 id 空转（2026-11-01 审计）
-        if acc_del and acc_del.get("provider") == "qwen":
-            try:
-                from .qwen_relay import stop_relay
+        from .login import valid_account_id
 
-                await run_in_threadpool(stop_relay, account_id)
-            except Exception:  # noqa: BLE001
-                pass
-        await run_in_threadpool(store.delete_account, account_id)
-        await run_in_threadpool(
-            registry.refresh, acc_del.get("provider") if acc_del else None
-        )
-        return {"ok": True}
+        if not valid_account_id(account_id):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid account id"})
+        result = await run_in_threadpool(login_mgr.delete_account, account_id)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     # ── 风险指标 ──
     @router.post("/proxy/test")
@@ -768,7 +812,7 @@ def create_admin_router(
         g = _guard(request)
         if g:
             return g
-        return login_mgr.start(account_id)
+        return await run_in_threadpool(login_mgr.start, account_id)
 
     @router.get("/accounts/{account_id}/login")
     async def login_state(account_id: str, request: Request):
@@ -999,6 +1043,42 @@ def create_admin_router(
         day0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         rows = await run_in_threadpool(store.key_daily_by_account, key_id, day0)
         return {"ok": True, "rows": rows}
+
+    @router.post("/keys/{key_id}/reveal")
+    async def key_reveal(key_id: str, request: Request):
+        """短时揭示 Key 明文：仅回环 + no-store，每次调用都记审计事件。
+
+        /state 列表恒掩码；面板复制/生成片段时按需调用本端点，明文不落缓存。
+        """
+        g = _guard(request)
+        if g:
+            return g
+        import ipaddress
+
+        client = request.client.host if request.client else ""
+        try:
+            local = ipaddress.ip_address(client).is_loopback
+        except ValueError:
+            local = client in ("localhost", "")
+        if not local:
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "error": "仅允许本机揭示 Key"},
+                headers={"Cache-Control": "no-store"},
+            )
+        raw = await run_in_threadpool(store.find_key_by_id, key_id)
+        if not raw:
+            return JSONResponse(
+                status_code=404, content={"ok": False, "error": "Key 不存在"}
+            )
+        logger.info(
+            "key_reveal key_id=%s client=%s request_id=%s",
+            key_id, client, getattr(request.state, "request_id", ""),
+        )
+        return JSONResponse(
+            {"ok": True, "key": raw.get("key", "")},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.get("/usage/export")
     async def export_usage(
@@ -1275,6 +1355,9 @@ def create_admin_router(
             return {"ok": False, "error": "config 必须是对象"}
         try:
             saved = await run_in_threadpool(models_config.save, new_cfg)
+        except models_config.RegistryValidationError as exc:
+            logger.warning("保存模型配置校验失败: %s", exc)
+            return {"ok": False, "errors": exc.errors}
         except Exception as exc:  # noqa: BLE001
             logger.warning("保存模型配置失败: %s", exc)
             return {"ok": False, "error": f"保存失败：{exc}"}
@@ -1309,7 +1392,7 @@ STATE_SETTING_DEFAULTS = {
     "deepseek_anti_min": "1.5",
     "deepseek_anti_max": "3.0",
     "glm_base_url": "https://chatglm.cn",
-    "glm_default_model": "GLM-5.3",
+    "glm_default_model": "GLM-5.4",
     "glm_default_effort": "high",
     "glm_anti_min": "1.5",
     "glm_anti_max": "3.0",
@@ -1330,7 +1413,7 @@ STATE_SETTING_DEFAULTS = {
     "kimi_context_limit": "262144",
     "kimi_output_limit": "32768",
     "qwen_base_url": "https://chat.qwen.ai",
-    "qwen_default_model": "qwen3.8-max",
+    "qwen_default_model": "",
     "qwen_default_effort": "",
     "qwen_anti_min": "1.5",
     "qwen_anti_max": "3.0",
@@ -1515,6 +1598,46 @@ def _network_status() -> dict:
     }
 
 
+def _mask_key(value: str) -> str:
+    """Key 掩码：短值只回长度，长值留首 8/末 4。"""
+    v = str(value or "")
+    if not v:
+        return ""
+    if len(v) <= 12:
+        return f"(len={len(v)})"
+    return f"{v[:8]}…{v[-4:]}"
+
+
+def _safe_key(row: dict) -> dict:
+    """列表/state 用：key 只回掩码；内部流程仍用 store.list_keys() 的明文。"""
+    out = dict(row)
+    out["key"] = _mask_key(row.get("key", ""))
+    out["key_masked"] = True
+    return out
+
+
+_PII_PROFILE_KEYS = {
+    "email", "phone", "mobile", "mobile_number", "nickname", "name",
+    "avatar", "uin", "identity_raw", "realname",
+}
+
+
+def _sanitize_profile(profile: dict) -> dict:
+    """profile 出面板前剥离 PII 原值与身份摘要（§5.10.2）。"""
+    out = dict(profile or {})
+    for key in list(out):
+        if str(key).lower() in _PII_PROFILE_KEYS:
+            out.pop(key, None)
+    ident = out.get("identity")
+    if isinstance(ident, dict):
+        ident = dict(ident)
+        ident.pop("digest", None)
+        out["identity"] = ident
+        out["identity_bound"] = True
+        out["identity_src"] = ident.get("src", "")
+    return out
+
+
 def _safe_account(a: dict) -> dict:
     """返回账号（凭证脱敏）。"""
     import json as _json
@@ -1523,6 +1646,9 @@ def _safe_account(a: dict) -> dict:
         profile = _json.loads(a.get("profile") or "{}")
     except Exception:
         profile = {}
+    profile = _sanitize_profile(profile if isinstance(profile, dict) else {})
+    proxy = str(a.get("proxy") or "")
+    proxy_masked = "@" in proxy
     return {
         "id": a["id"],
         "provider": a["provider"],
@@ -1536,7 +1662,9 @@ def _safe_account(a: dict) -> dict:
         "health": a.get("health", ""),
         "checked_at": a.get("checked_at", 0),
         "profile": profile,
-        "proxy": a.get("proxy", ""),
+        "proxy": "" if proxy_masked else proxy,
+        "has_proxy": bool(proxy),
+        "proxy_masked": proxy_masked,
         "egress": a.get("egress", "system"),
         "created_at": a["created_at"],
         "updated_at": a["updated_at"],
@@ -1661,7 +1789,7 @@ def _provider_cards(store, accounts: list[dict]) -> list[dict]:
     from . import models_config as _mc
 
     try:
-        catalog = dict(_mc.load(False).get("models") or {})
+        catalog = _mc.all_models()
     except Exception:  # noqa: BLE001
         catalog = {}
     disabled = provider_disabled_set(store)

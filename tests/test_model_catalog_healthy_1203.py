@@ -37,13 +37,12 @@ def test_expired_account_hides_platform_models(tmp_path):
     glm = store.add_account("chatglm", "glm", {"auth_token": "t"})
     registry.refresh()
     assert "deepseek-v4.1-flash" in _ids(registry)
-
     # 凭证过期：DeepSeek 模型不再对外展示，智谱不受影响
     store.set_account_health(store.list_accounts("deepseek")[0]["id"], "expired")
     registry.refresh()
     ids = _ids(registry)
     assert "deepseek-v4.1-flash" not in ids
-    assert "GLM-5.3" in ids
+    assert "GLM-5.4" in ids
     assert glm["id"], "账号仍在库里，只是不参与展示/选号"
 
 
@@ -56,7 +55,7 @@ def test_disabled_account_hides_platform_models(tmp_path):
     registry.refresh()
     ids = _ids(registry)
     assert "deepseek-v4.1-flash" not in ids
-    assert "GLM-5.3" in ids
+    assert "GLM-5.4" in ids
 
 
 def test_recovered_account_returns_to_catalog(tmp_path):

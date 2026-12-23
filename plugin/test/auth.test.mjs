@@ -276,3 +276,35 @@ for (const status of [404, 409]) {
     assert.equal(claims, 1);
   });
 }
+
+for (const cause of [undefined, { code: "UND_ERR_SOCKET" }]) {
+  test(`登录启动遇到模糊断线不重复开窗（${cause?.code || "unknown"}）`, async () => {
+    let calls = 0;
+    const failure = new TypeError("fetch failed", { cause });
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async () => {
+        if (++calls === 1) throw failure;
+        return new Response(JSON.stringify({ ok: true, session: "acc-duplicate" }));
+      },
+    }));
+    await assert.rejects(hooks.auth.methods[0].authorize({}), (err) => err === failure);
+    assert.equal(calls, 1);
+  });
+}
+
+test("登录启动取消后即使连接拒绝也不再重试", async () => {
+  let calls = 0;
+  const controller = new AbortController();
+  const failure = new Error("ECONNREFUSED");
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async () => {
+      if (++calls === 1) {
+        controller.abort();
+        throw failure;
+      }
+      return new Response(JSON.stringify({ ok: true, session: "acc-duplicate" }));
+    },
+  }));
+  await assert.rejects(hooks.auth.methods[0].authorize({}, { signal: controller.signal }), (err) => err === failure);
+  assert.equal(calls, 1);
+});

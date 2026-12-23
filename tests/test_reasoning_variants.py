@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from webai2api import models_config
 from webai2api.gateway import normalize_reasoning
 from webai2api.providers import ProviderRegistry
@@ -23,8 +25,10 @@ def test_noop_without_reasoning():
     assert "reasoning_effort" not in payload
 
 
-def test_model_meta_glm_variants():
-    assert models_config.model_meta("GLM-5.3")["variants"] == [
+@pytest.mark.parametrize("model", ["GLM-5.4", "GLM-5.3-Flash"])
+def test_model_meta_glm_variants(model, tmp_path, monkeypatch):
+    monkeypatch.setattr(models_config, "config_path", lambda: tmp_path / "models.json")
+    assert models_config.model_meta(model)["variants"] == [
         "low",
         "medium",
         "high",
@@ -35,6 +39,8 @@ def test_model_meta_unknown_empty():
     assert models_config.model_meta("no-such-model") == {}
 
 
-def test_model_entry_includes_variants():
-    entry = ProviderRegistry._model_entry("GLM-5.3", "chatglm")
+@pytest.mark.parametrize("model", ["GLM-5.4", "GLM-5.3-Flash"])
+def test_model_entry_includes_variants(model, tmp_path, monkeypatch):
+    monkeypatch.setattr(models_config, "config_path", lambda: tmp_path / "models.json")
+    entry = ProviderRegistry._model_entry(model, "chatglm")
     assert entry["variants"] == ["low", "medium", "high"]

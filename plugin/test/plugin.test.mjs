@@ -6,6 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebAI2API } from "../index.mjs";
 import * as mod from "../index.mjs";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 
 const directories = [];
 function tempDirectory(prefix) {
@@ -27,8 +29,13 @@ function fakeInput(extra = {}) {
 }
 
 const fixed = (extra = {}) => ({ baseUrl: "http://127.0.0.1:8800", token: "test-token", ...extra });
+const signedIn = (platform) => ({
+  type: "oauth",
+  access: "acc-fixture",
+  metadata: { account: "acc-fixture", platform },
+});
 
-test("config 声明唯一的 webai2api 供应商，模型覆盖四个平台", async () => {
+test("config 声明唯一的 webai2api 供应商，模型覆盖五个平台", async () => {
   const hooks = await WebAI2API(fakeInput(), fixed());
   const cfg = { provider: {} };
   await hooks.config(cfg);
@@ -36,9 +43,14 @@ test("config 声明唯一的 webai2api 供应商，模型覆盖四个平台", as
   const p = cfg.provider.webai2api;
   assert.equal(p.npm, "@ai-sdk/openai-compatible");
   assert.ok(p.models["deepseek-v4.1-flash"]);
-  assert.ok(p.models["GLM-5.3"]);
+  assert.ok(p.models["GLM-5.4"]);
   assert.ok(p.models["kimi-k3"]);
   assert.ok(p.models["qwen3.7-plus"]);
+  assert.ok(p.models["hy4-flash"]);
+  assert.ok(p.models["hy4"]);
+  assert.ok(p.models["ds"]);
+  assert.equal(p.models["yb-hunyuan"], undefined);
+  assert.equal(p.models["yb-deepseek-v3"], undefined);
 });
 
 test("入口只导出一个插件函数与 _internal 辅助对象", () => {
@@ -49,13 +61,13 @@ test("入口只导出一个插件函数与 _internal 辅助对象", () => {
   assert.equal(typeof mod._internal.makeHooks, "function");
 });
 
-test("登录方式：四个网页登录", async () => {
+test("登录方式：五个网页登录", async () => {
   const hooks = await WebAI2API(fakeInput(), fixed());
   const methods = hooks.auth.methods;
-  assert.equal(methods.length, 4);
+  assert.equal(methods.length, 5);
   assert.deepEqual(
     methods.map((m) => m.label),
-    ["登录 DeepSeek 网页版", "登录 智谱清言", "登录 Kimi", "登录 通义千问"]
+    ["登录 DeepSeek 网页版", "登录 智谱清言", "登录 Kimi", "登录 通义千问", "登录 腾讯元宝"]
   );
   assert.ok(methods.every((m) => m.type === "oauth"));
 });
@@ -78,7 +90,7 @@ test("loader 仅在同平台账号时固定 x-account-id", async () => {
   }));
   await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    body: JSON.stringify({ model: "deepseek-chat" }),
   });
   await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
@@ -105,7 +117,7 @@ test("poolMode 不固定账号，交给 sidecar 账号池", async () => {
   const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "acc-1" }));
   await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    body: JSON.stringify({ model: "deepseek-chat" }),
   });
   assert.equal(headers.get("x-account-id"), null);
 });
@@ -124,7 +136,7 @@ test("GLM/Qwen 模型暴露推理档位", async () => {
   const hooks = await WebAI2API(fakeInput(), fixed());
   const cfg = { provider: {} };
   await hooks.config(cfg);
-  const m = cfg.provider.webai2api.models["GLM-5.3"];
+  const m = cfg.provider.webai2api.models["GLM-5.4"];
   assert.equal(m.reasoning, true);
   assert.deepEqual(Object.keys(m.variants), ["low", "medium", "high"]);
 });
@@ -136,16 +148,79 @@ test("远端模型元数据映射成 Magpie 档位与标签", async () => {
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
-            data: [{ id: "GLM-5.4", variants: ["low", "medium", "high"], tag: "深度" }],
+            data: [{ id: "GLM-5.5", variants: ["low", "medium", "high"], tag: "深度" }],
           }),
           { status: 200 }
         ),
     })
   );
   const models = await hooks.provider.models({ models: {} }, { auth: { access: "a" } });
-  assert.deepEqual(Object.keys(models["GLM-5.4"].variants), ["low", "medium", "high"]);
+  assert.deepEqual(Object.keys(models["GLM-5.5"].variants), ["low", "medium", "high"]);
+  assert.equal(models["GLM-5.5"].reasoning, true);
+  assert.equal(models["GLM-5.5"].tag, "深度");
+});
+
+for (const [label, reasoning] of [
+  ["supported:false", { supported: false }],
+  ["boolean false", false],
+]) {
+  test(`远端 reasoning 禁用覆盖静态能力并忽略 variants（${label}）`, async () => {
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async () => new Response(JSON.stringify({ data: [
+        { id: "GLM-5.4", capabilities: { reasoning }, variants: ["low", "high"] },
+        { id: "GLM-5.5", capabilities: { reasoning }, variants: ["low", "high"] },
+      ] })),
+    }));
+    const models = await hooks.provider.models({ models: {} });
+    for (const id of ["GLM-5.4", "GLM-5.5"]) {
+      assert.equal(models[id].reasoning, false);
+      assert.equal(models[id].variants, undefined, "明确禁用思考时不得继承或重新创建档位");
+    }
+  });
+}
+
+for (const [label, reasoning] of [
+  ["supported:true", { supported: true }],
+  ["boolean true", true],
+]) {
+  test(`远端 reasoning 启用兼容新旧形状并保留真实 variants（${label}）`, async () => {
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async () => new Response(JSON.stringify({ data: [
+        { id: "GLM-5.5", capabilities: { reasoning }, variants: ["low", "high"] },
+      ] })),
+    }));
+    const models = await hooks.provider.models({ models: {} });
+    assert.equal(models["GLM-5.5"].reasoning, true);
+    assert.deepEqual(models["GLM-5.5"].variants, { low: {}, high: {} });
+  });
+}
+
+test("远端缺省 reasoning 保留静态档位，未知能力对象不凭空启用思考", async () => {
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async () => new Response(JSON.stringify({ data: [
+      { id: "GLM-5.4" },
+      { id: "GLM-5.5", capabilities: { reasoning: {} } },
+    ] })),
+  }));
+  const models = await hooks.provider.models({ models: {} });
   assert.equal(models["GLM-5.4"].reasoning, true);
-  assert.equal(models["GLM-5.4"].tag, "深度");
+  assert.deepEqual(models["GLM-5.4"].variants, { low: {}, medium: {}, high: {} });
+  assert.equal(models["GLM-5.5"].reasoning, undefined);
+  assert.equal(models["GLM-5.5"].variants, undefined);
+});
+
+test("元宝目录刷新缺省能力时保留低高档及 hy4 固定专家档", async () => {
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async () => new Response(JSON.stringify({ data: [
+      { id: "hy4-flash" }, { id: "hy4" }, { id: "ds" },
+    ] })),
+  }));
+  const models = await hooks.provider.models({ models: {} });
+  assert.deepEqual(Object.keys(models), ["hy4-flash", "hy4", "ds"]);
+  assert.deepEqual(models["hy4-flash"].variants, { low: {}, high: {} });
+  assert.deepEqual(models.ds.variants, { low: {}, high: {} });
+  assert.equal(models.hy4.reasoning, true);
+  assert.equal(models.hy4.variants, undefined);
 });
 
 test("Kimi 429 时自动降级到 k2.8", async () => {
@@ -153,7 +228,11 @@ test("Kimi 429 时自动降级到 k2.8", async () => {
   const hooks = await WebAI2API(
     fakeInput(),
     fixed({
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        // 旧 sidecar 没有 /internal/meta：404 时继续走兼容静态链。
+        if (String(url).endsWith("/internal/meta")) {
+          return new Response("not found", { status: 404 });
+        }
         calls.push(JSON.parse(init.body));
         if (calls.length === 1) {
           return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
@@ -164,7 +243,7 @@ test("Kimi 429 时自动降级到 k2.8", async () => {
       },
     })
   );
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "kimi-k3", messages: [{ role: "user", content: "hi" }] }),
@@ -175,15 +254,49 @@ test("Kimi 429 时自动降级到 k2.8", async () => {
   assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
 });
 
+test("gateway fallback 能力位存在时插件不自建降级链", async () => {
+  const calls = [];
+  let metaCalls = 0;
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async (url, init = {}) => {
+        const u = new URL(String(url));
+        if (u.pathname === "/internal/meta") {
+          metaCalls += 1;
+          return new Response(
+            JSON.stringify({ capabilities: { model_fallback: "gateway" } }),
+            { status: 200 },
+          );
+        }
+        calls.push(JSON.parse(init.body));
+        return new Response("gateway fallback", {
+          status: 429,
+          headers: { "x-webai2api-fallback": "kimi-k3->kimi-k2.8" },
+        });
+      },
+    }),
+  );
+  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
+  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "kimi-k3", messages: [] }),
+  });
+  assert.equal(res.status, 429);
+  assert.equal(calls.length, 1);
+  assert.equal(metaCalls, 1);
+  assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
+});
+
 test("DeepSeek 429 不降级", async () => {
   const hooks = await WebAI2API(
     fakeInput(),
     fixed({ fetchImpl: async () => new Response("{}", { status: 429 }) })
   );
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [] }),
+    body: JSON.stringify({ model: "deepseek-chat", messages: [] }),
   });
   assert.equal(res.status, 429);
   assert.equal(res.headers.get("x-webai2api-fallback"), null);
@@ -209,14 +322,14 @@ test("provider.models 合并远端目录，只收内置平台的模型", async (
     fixed({
       fetchImpl: async () =>
         new Response(
-          JSON.stringify({ data: [{ id: "kimi-k3" }, { id: "gpt-4o" }, { id: "GLM-5.4" }] }),
+          JSON.stringify({ data: [{ id: "kimi-k3" }, { id: "gpt-4o" }, { id: "GLM-5.5" }] }),
           { status: 200 }
         ),
     })
   );
   const models = await hooks.provider.models({ models: {} }, { auth: { access: "acc-1" } });
   assert.ok(models["kimi-k3"]);
-  assert.ok(models["GLM-5.4"]);
+  assert.ok(models["GLM-5.5"]);
   assert.equal(models["gpt-4o"], undefined);
 });
 
@@ -232,10 +345,10 @@ test("sidecar 掉线时重启并重试一次", async () => {
       },
     })
   );
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    body: JSON.stringify({ model: "deepseek-chat" }),
   });
   assert.equal(res.status, 200);
   assert.equal(calls, 2);
@@ -247,7 +360,7 @@ test("没登录也没开账号池时直接报错，不偷偷用旧账号", async
   await assert.rejects(
     loaded.fetch("http://placeholder/v1/chat/completions", {
       method: "POST",
-      body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+      body: JSON.stringify({ model: "deepseek-chat" }),
     }),
     /还没有登录账号/
   );
@@ -259,7 +372,10 @@ test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
     const hooks = await WebAI2API(
       fakeInput(),
       fixed({
-        fetchImpl: async (_url, init) => {
+        fetchImpl: async (url, init) => {
+          if (String(url).endsWith("/internal/meta")) {
+            return new Response("not found", { status: 404 });
+          }
           calls.push(JSON.parse(init.body));
           return calls.length === 1
             ? new Response("{}", { status: 429 })
@@ -267,7 +383,7 @@ test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
         },
       })
     );
-    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+    const loaded = await hooks.auth.loader(async () => signedIn(model.startsWith("GLM") ? "chatglm" : "qwen"));
     const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ model, messages: [] }),
@@ -275,9 +391,13 @@ test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
     return { res, calls };
   };
 
-  const glm = await run("GLM-5.3");
-  assert.equal(glm.res.status, 429);
-  assert.equal(glm.calls.length, 1);
+  for (const model of ["GLM-5.4", "GLM-5.3-Flash"]) {
+    const glm = await run(model);
+    assert.equal(glm.res.status, 429);
+    assert.equal(glm.calls.length, 1);
+    assert.equal(glm.calls[0].model, model);
+    assert.equal(glm.res.headers.get("x-webai2api-fallback"), null);
+  }
 
   const qwen = await run("qwen3.8-max");
   assert.equal(qwen.res.status, 200);
@@ -327,6 +447,118 @@ test("对账：Magpie 里已删除的 oauth 账号在 sidecar 一并删除", asy
   assert.deepEqual(deleted, ["acc-ghost"]);
 });
 
+test("对账：旧平台 key 的 metadata.account 保留 sidecar 账号", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { "webai-glm": { type: "oauth", metadata: { account: "acc-keep" } } },
+    accounts: [
+      { id: "acc-keep", provider: "chatglm", created_at: old },
+      { id: "acc-ghost", provider: "deepseek", created_at: old },
+    ],
+  });
+  assert.deepEqual(deleted, ["acc-ghost"]);
+});
+
+test("对账：旧 OAuth 仅有 access 时保留 sidecar 账号", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { "webai-kimi": { type: "oauth", access: "acc-keep" } },
+    accounts: [
+      { id: "acc-keep", provider: "kimi", created_at: old },
+      { id: "acc-ghost", provider: "deepseek", created_at: old },
+    ],
+  });
+  assert.deepEqual(deleted, ["acc-ghost"]);
+});
+
+test("对账：已识别但无法解析的旧记录阻止本轮 DELETE", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { "webai-deepseek": { type: "oauth", access: "opaque-token" } },
+    accounts: [{ id: "acc-ghost", provider: "deepseek", created_at: old }],
+  });
+  assert.deepEqual(deleted, []);
+});
+
+test("对账：合并 provider 仅有 access 时保留 sidecar 账号", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { webai2api: { type: "oauth", access: "acc-keep" } },
+    accounts: [
+      { id: "acc-keep", provider: "deepseek", created_at: old },
+      { id: "acc-ghost", provider: "deepseek", created_at: old },
+    ],
+  });
+  assert.deepEqual(deleted, ["acc-ghost"]);
+});
+
+test("对账：已知 provider 的 #suffix key 仍被识别", async () => {
+  for (const providerKey of ["webai2api#combined-1", "webai-deepseek#legacy-1"]) {
+    const deleted = await reconcileHarness({
+      authFile: {
+        [providerKey]: { type: "oauth", metadata: { account: "acc-keep" } },
+        openai: { type: "api", key: "sk-unrelated" },
+      },
+      accounts: [
+        { id: "acc-keep", provider: "deepseek", created_at: old },
+        { id: "acc-ghost", provider: "deepseek", created_at: old },
+      ],
+    });
+    assert.deepEqual(deleted, ["acc-ghost"], providerKey);
+  }
+});
+
+test("对账：非对象的合并 provider 记录阻止本轮 DELETE", async () => {
+  for (const entry of [null, "malformed", []]) {
+    const deleted = await reconcileHarness({
+      authFile: { webai2api: entry },
+      accounts: [{ id: "acc-ghost", provider: "deepseek", created_at: old }],
+    });
+    assert.deepEqual(deleted, [], `entry=${JSON.stringify(entry)}`);
+  }
+});
+
+test("对账：无效 metadata/account 值阻止本轮 DELETE", async () => {
+  const cases = [
+    { webai2api: { access: "acc-keep", metadata: "malformed" } },
+    { webai2api: { access: "acc-keep", metadata: { account: 42 } } },
+    { webai2api: { access: "acc-keep", metadata: { account: "" } } },
+    { webai2api: { access: "acc-!" } },
+    { "webai-deepseek#legacy-1": { metadata: { account: [] }, access: "acc-keep" } },
+  ];
+  for (const authFile of cases) {
+    const deleted = await reconcileHarness({
+      authFile,
+      accounts: [{ id: "acc-ghost", provider: "deepseek", created_at: old }],
+    });
+    assert.deepEqual(deleted, [], JSON.stringify(authFile));
+  }
+});
+
+test("对账：metadata.account 与 access 指向不同账号时跳过清理", async () => {
+  for (const providerKey of ["webai2api", "webai-deepseek#legacy-2"]) {
+    const deleted = await reconcileHarness({
+      authFile: {
+        [providerKey]: {
+          type: "oauth",
+          access: "acc-other",
+          metadata: { account: "acc-keep" },
+        },
+      },
+      accounts: [
+        { id: "acc-keep", provider: "deepseek", created_at: old },
+        { id: "acc-other", provider: "deepseek", created_at: old },
+        { id: "acc-ghost", provider: "deepseek", created_at: old },
+      ],
+    });
+    assert.deepEqual(deleted, [], providerKey);
+  }
+});
+
+test("对账：未知 webai-* key 阻止本轮 DELETE", async () => {
+  const deleted = await reconcileHarness({
+    authFile: { "webai-future#legacy-1": { type: "oauth", access: "acc-keep" } },
+    accounts: [{ id: "acc-ghost", provider: "deepseek", created_at: old }],
+  });
+  assert.deepEqual(deleted, []);
+});
+
 test("对账：刚创建的账号不会被误删（登录落盘窗口期）", async () => {
   const deleted = await reconcileHarness({
     authFile: { webai2api: { type: "oauth", access: "acc-keep", metadata: { account: "acc-keep" } } },
@@ -353,15 +585,15 @@ test("provider.models 只列 sidecar 返回的模型（没有账号的平台不�
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
-            data: [{ id: "GLM-5.3", limit: { context: 131072, output: 32768 } }],
+            data: [{ id: "GLM-5.4", limit: { context: 131072, output: 32768 } }],
           }),
           { status: 200 }
         ),
     })
   );
   const models = await hooks.provider.models({ models: {} }, { auth: { access: "acc-1" } });
-  assert.deepEqual(Object.keys(models), ["GLM-5.3"]);
-  assert.equal(models["GLM-5.3"].name, "GLM-5.3");
+  assert.deepEqual(Object.keys(models), ["GLM-5.4"]);
+  assert.equal(models["GLM-5.4"].name, "GLM-5.4");
   assert.equal(models["qwen3.7-plus"], undefined, "未登录平台不出现");
 });
 
@@ -396,7 +628,10 @@ test("降级耗尽时保留最终错误正文，只取消被替代的响应", as
   const cancelled = [];
   let calls = 0;
   const hooks = await WebAI2API(fakeInput(), fixed({
-    fetchImpl: async () => {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/internal/meta")) {
+        return new Response("not found", { status: 404 });
+      }
       const index = ++calls;
       const raw = JSON.stringify({ error: { message: `rate limited ${index}` } });
       return new Response(new ReadableStream({
@@ -405,7 +640,7 @@ test("降级耗尽时保留最终错误正文，只取消被替代的响应", as
       }), { status: 429 });
     },
   }));
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST", body: JSON.stringify({ model: "kimi-k3" }),
   });
@@ -428,7 +663,10 @@ for (const ending of ["complete", "cancel", "error"]) {
     let calls = 0;
     let cancellations = 0;
     const hooks = await WebAI2API(fakeInput(), fixed({
-      fetchImpl: async () => {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/internal/meta")) {
+          return new Response("not found", { status: 404 });
+        }
         if (++calls === 1) return new Response("rate limited", { status: 429 });
         return new Response(new ReadableStream({
           start(controller) {
@@ -439,7 +677,7 @@ for (const ending of ["complete", "cancel", "error"]) {
         }), { headers: { "content-type": "text/event-stream" } });
       },
     }));
-    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+    const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
     const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
       method: "POST", body: JSON.stringify({ model: "kimi-k3", stream: true }),
     });
@@ -476,9 +714,9 @@ for (const cause of [undefined, Object.assign(new Error("peer closed"), { code: 
         return new Response("{}", { status: 200 });
       },
     }));
-    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+    const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
     await assert.rejects(loaded.fetch("http://placeholder/v1/chat/completions", {
-      method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+      method: "POST", body: JSON.stringify({ model: "deepseek-chat" }),
     }), (err) => err === failure);
     assert.equal(starts, 1);
   });
@@ -492,9 +730,9 @@ test("明确的连接拒绝可从 fetch cause 中识别并恢复一次", async (
       return new Response("{}", { status: 200 });
     },
   }));
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    method: "POST", body: JSON.stringify({ model: "deepseek-chat" }),
   });
   assert.equal(res.status, 200);
   assert.equal(calls, 2);
@@ -511,36 +749,36 @@ test("取消后的连接错误不再重发", async () => {
       throw failure;
     },
   }));
-  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "a" }));
+  const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
   await assert.rejects(loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST", signal: controller.signal,
-    body: JSON.stringify({ model: "deepseek-v4.1-flash" }),
+    body: JSON.stringify({ model: "deepseek-chat" }),
   }), (err) => err === failure);
   assert.equal(calls, 1);
 });
 
-test("模型目录刷新保留已有 api，并为新模型补齐接口", async () => {
+test("模型目录刷新保留 id/npm/扩展但以当前 sidecar URL 为准，并为新模型补齐接口", async () => {
   const nativeApi = { id: "glm-upstream", npm: "custom-sdk", url: "http://custom/v1" };
   const hooks = await WebAI2API(fakeInput(), fixed({
     fetchImpl: async () => new Response(JSON.stringify({ data: [
-      { id: "GLM-5.3", limit: { context: 1048576, output: 131072 } },
-      { id: "GLM-5.4" },
+      { id: "GLM-5.4", limit: { context: 1048576, output: 131072 } },
+      { id: "GLM-5.5" },
     ] }), { status: 200 }),
   }));
   const models = await hooks.provider.models({
     npm: "@ai-sdk/openai-compatible",
-    models: { "GLM-5.3": { api: nativeApi } },
+    models: { "GLM-5.4": { api: nativeApi } },
   }, { auth: { access: "a" } });
-  assert.deepEqual(models["GLM-5.3"].api, nativeApi);
-  assert.deepEqual(models["GLM-5.4"].api, {
-    id: "GLM-5.4", npm: "@ai-sdk/openai-compatible", url: "http://127.0.0.1:8800/v1",
+  assert.deepEqual(models["GLM-5.4"].api, { ...nativeApi, url: "http://127.0.0.1:8800/v1" });
+  assert.deepEqual(models["GLM-5.5"].api, {
+    id: "GLM-5.5", npm: "@ai-sdk/openai-compatible", url: "http://127.0.0.1:8800/v1",
   });
-  assert.equal(models["GLM-5.3"].limit.context, 1048576);
+  assert.equal(models["GLM-5.4"].limit.context, 1048576);
 });
 
 test("模型目录 HTTP 失败时释放响应体并保留原目录", async () => {
   let cancelled = 0;
-  const original = { "GLM-5.3": { name: "GLM" } };
+  const original = { "GLM-5.4": { name: "GLM" } };
   const hooks = await WebAI2API(fakeInput(), fixed({
     fetchImpl: async () => new Response(new ReadableStream({
       cancel() { cancelled += 1; },
@@ -563,4 +801,188 @@ test("登录启动连不上 sidecar 时返回可读失败，不抛原始错误",
   const res = await method.authorize([], {});
   assert.equal(res.type, "failed");
   assert.doesNotMatch(res.error, /ECONNREFUSED/);
+});
+
+for (const failedStarts of [1, 2]) {
+  test(`首次 ensure 失败后同一 loader 可恢复并发送固定账号请求（失败 ${failedStarts} 次）`, async (t) => {
+    let starts = 0;
+    const requests = [];
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    t.mock.method(childProcess, "spawn", () => {
+      const failed = ++starts <= failedStarts;
+      return {
+        pid: 700000 + starts,
+        exitCode: failed ? 1 : null,
+        signalCode: null,
+        on() {},
+        unref() {},
+        kill() {},
+      };
+    });
+    syncBuiltinESMExports();
+    t.mock.method(globalThis, "fetch", async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      const ready = starts > failedStarts;
+      if (pathname === "/health") {
+        return new Response(JSON.stringify({ version: "loader-fixture", protocol_version: 1 }), { status: ready ? 200 : 503 });
+      }
+      assert.equal(pathname, "/internal/accounts", "启动探测不得请求外部地址");
+      return new Response(JSON.stringify({ ok: ready, accounts: [] }), { status: ready ? 200 : 503 });
+    });
+    const hooks = await WebAI2API(fakeInput(), {
+      command: ["fixture-sidecar"],
+      token: "loader-fixture-token",
+      fetchImpl: async (url, init) => {
+        requests.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ model: "GLM-5.4", choices: [] }));
+      },
+    });
+    const loaded = await hooks.auth.loader(async () => ({
+      type: "oauth",
+      access: "acc-recovered",
+      metadata: { account: "acc-recovered", platform: "chatglm" },
+    }));
+    assert.equal(starts, 1, "loader 确实经历首次启动失败");
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST", signal: cancelled.signal,
+      body: JSON.stringify({ model: "GLM-5.4" }),
+    }), { name: "AbortError" });
+    assert.equal(starts, 1, "已取消的请求不应触发恢复启动");
+    const request = () => loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.4", messages: [{ role: "user", content: "hello" }] }),
+    });
+    if (failedStarts > 1) {
+      await assert.rejects(request(), /本地服务正在启动/);
+      assert.equal(requests.length, 0, "再次启动失败时不得发送生成请求");
+    }
+    const response = await request();
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).model, "GLM-5.4");
+    assert.equal(starts, failedStarts + 1);
+    assert.equal(requests.length, 1, "恢复后只发送一次生成请求");
+    assert.equal(requests[0].url, "http://127.0.0.1:18321/v1/chat/completions");
+    assert.equal(requests[0].headers.get("authorization"), "Bearer loader-fixture-token");
+    assert.equal(requests[0].headers.get("x-account-id"), "acc-recovered");
+    assert.deepEqual(requests[0].body.messages, [{ role: "user", content: "hello" }]);
+  });
+}
+
+test("legacy 元宝账号按 internal 平台固定 ds/hy4，不混用 DeepSeek 账号", async () => {
+  const pins = [];
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async (url, init) => {
+      if (new URL(String(url)).pathname === "/internal/accounts") {
+        return new Response(JSON.stringify({ ok: true, accounts: [
+          { id: "acc-deepseek", provider: "deepseek" },
+          { id: "acc-yuanbao", provider: "yuanbao" },
+        ] }));
+      }
+      pins.push(new Headers(init.headers).get("x-account-id"));
+      return new Response("{}");
+    },
+  }));
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "acc-yuanbao" }));
+  for (const model of ["ds", "hy4", "hy4-flash"]) {
+    assert.equal((await loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model }),
+    })).status, 200);
+  }
+  assert.deepEqual(pins, ["acc-yuanbao", "acc-yuanbao", "acc-yuanbao"]);
+});
+
+for (const auth of [
+  { type: "oauth", access: "acc-legacy-glm" },
+  { type: "oauth", access: "acc-legacy-glm", metadata: { account: "acc-legacy-glm" } },
+]) {
+  test(`legacy 缺 platform 时从 internal 元数据补齐并固定原账号（${auth.metadata ? "metadata.account" : "access-only"}）`, async () => {
+    let lookups = 0;
+    const requests = [];
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async (url, init) => {
+        const pathname = new URL(String(url)).pathname;
+        if (pathname === "/internal/accounts") {
+          lookups += 1;
+          assert.equal(new Headers(init.headers).get("authorization"), "Bearer test-token");
+          return new Response(JSON.stringify({ ok: true, accounts: [
+            { id: "acc-other-glm", provider: "chatglm" },
+            { id: "acc-legacy-glm-extra", provider: "qwen" },
+            { id: "acc-legacy-glm", provider: "chatglm" },
+          ] }));
+        }
+        assert.equal(pathname, "/v1/chat/completions");
+        requests.push(new Headers(init.headers));
+        return new Response("{}");
+      },
+    }));
+    const loaded = await hooks.auth.loader(async () => auth);
+    for (const model of ["GLM-5.4", "GLM-5.3-Flash"]) {
+      assert.equal((await loaded.fetch("http://placeholder/v1/chat/completions", {
+        method: "POST", body: JSON.stringify({ model }),
+      })).status, 200);
+    }
+    assert.deepEqual(requests.map((h) => h.get("x-account-id")), ["acc-legacy-glm", "acc-legacy-glm"]);
+    assert.equal(lookups, 1, "已确认的平台在该 loader 中复用");
+  });
+}
+
+for (const [label, payload, status] of [
+  ["账号不存在", { ok: true, accounts: [{ id: "acc-other", provider: "chatglm" }] }, 200],
+  ["响应失败", { ok: false, accounts: [{ id: "acc-legacy-glm", provider: "chatglm" }] }, 200],
+  ["HTTP 失败", { ok: true, accounts: [{ id: "acc-legacy-glm", provider: "chatglm" }] }, 503],
+  ["缺少列表", { ok: true }, 200],
+  ["平台未知", { ok: true, accounts: [{ id: "acc-legacy-glm", provider: "unknown" }] }, 200],
+  ["账号冲突", { ok: true, accounts: [
+    { id: "acc-legacy-glm", provider: "chatglm" },
+    { id: "acc-legacy-glm", provider: "qwen" },
+  ] }, 200],
+]) {
+  test(`legacy 无法确认平台时阻断生成，不退回随机池（${label}）`, async () => {
+    let generations = 0;
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async (url) => {
+        if (new URL(String(url)).pathname === "/internal/accounts") {
+          return new Response(JSON.stringify(payload), { status });
+        }
+        generations += 1;
+        return new Response("{}");
+      },
+    }));
+    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "acc-legacy-glm" }));
+    await assert.rejects(loaded.fetch("http://placeholder/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "GLM-5.4" }),
+    }), /无法确认.*平台/);
+    assert.equal(generations, 0);
+  });
+}
+
+test("legacy 平台查询暂时失败后，同一 loader 重试可恢复固定绑定", async () => {
+  let lookups = 0;
+  const pins = [];
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async (url, init) => {
+      if (new URL(String(url)).pathname === "/internal/accounts") {
+        if (++lookups === 1) return new Response("unavailable", { status: 503 });
+        return new Response(JSON.stringify({ ok: true, accounts: [
+          { id: "acc-legacy-glm", provider: "chatglm" },
+        ] }));
+      }
+      pins.push(new Headers(init.headers).get("x-account-id"));
+      return new Response("{}");
+    },
+  }));
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "acc-legacy-glm" }));
+  const request = () => loaded.fetch("http://placeholder/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "GLM-5.4" }),
+  });
+  await assert.rejects(request(), /无法确认.*平台/);
+  assert.deepEqual(pins, []);
+  assert.equal((await request()).status, 200);
+  assert.equal(lookups, 2);
+  assert.deepEqual(pins, ["acc-legacy-glm"]);
 });

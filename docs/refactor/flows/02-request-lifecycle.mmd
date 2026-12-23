@@ -1,0 +1,49 @@
+sequenceDiagram
+  autonumber
+  participant C as 客户端
+  participant G as 网关
+  participant S as 存储
+  participant R as 选号池
+  participant A as 适配器
+  participant U as 上游网页
+
+  C->>G: POST /v1/chat/completions · Bearer sk-…
+  G->>S: find_key · gateway.py:488
+  S-->>G: key_row · 含 enabled / accounts / models
+  alt Key 缺失或无效
+    G-->>C: 401 authentication_error · gateway.py:500
+  else Key 被禁用
+    G-->>C: 403 permission_error · gateway.py:502
+  end
+  G->>G: content-length 先于读 body · 上限 32MB · gateway.py:504-512
+  G->>G: request.json + normalize_reasoning + model 缺省 · gateway.py:513-524
+  G->>G: _conv_key · sha256 截 32 · 跳过 system 与 tool · gateway.py:361-421
+  G->>G: 粘性精查 + 无 assistant 变体兜底 · gateway.py:537-549
+  G->>R: pick · model / allowed / prefer · gateway.py:551-557
+  R->>R: 健康→冷却→配额→偏好过滤 · base.py:287-337
+  R-->>G: AccountClient 或 None
+  Note over G: None 时按平台停用 / 冷却中 / 凭证失效分别回 503 / 429 / 401 · gateway.py:561-609
+  G->>S: touch_key · gateway.py:612
+  G->>A: stream_chat_completion · gateway.py:1070
+  A->>U: 建会话或续会话 + 本轮增量 · kimi/client.py:652-725
+  U-->>A: 首帧常是空 role 块
+  A-->>G: 首个 chunk
+  G->>G: _take_until_content 探测真内容 · 200 帧 + 600 心跳预算 · gateway.py:1217-1251
+  alt 探测抛错或始终无内容
+    G->>R: _apply_failure + pick exclude=tried · gateway.py:1095-1115
+    Note over G,A: MAX_ACCOUNT_TRIES=5 是总尝试次数，不是每号 5 次 · gateway.py:449
+    G->>A: 换号重新发起
+  end
+  G-->>C: StreamingResponse · gateway.py:918
+  loop 逐行透传
+    A-->>G: 已包装好的 SSE 行
+    G-->>C: yield line 原样，不重组 chunk · gateway.py:864
+    G->>G: 同时解析 usage / finish / error 供记账 · gateway.py:822-863
+  end
+  opt 客户端断开
+    G->>A: cancelled.set + 由迭代线程关闭上游流 · gateway.py:865-873
+  end
+  G->>G: 缺 usage 时按字符估算 + ttft · gateway.py:736 / gateway.py:876-881
+  G->>S: log_usage status / latency / first_token_ms · gateway.py:897-916
+  G-->>C: 流结束 · 网关不合成 [DONE]，收尾由适配器发
+  Note over G: 非流式走同一选号与重试循环，见 gateway.py:626-717

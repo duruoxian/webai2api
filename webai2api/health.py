@@ -89,10 +89,11 @@ def _deepseek_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, s
     biz = (data.get("data") or {}).get("biz_data") or {}
     if not biz.get("id"):
         raise RuntimeError(data.get("msg") or "token 无效")
+    # §5.10 PII 最小化：只留布尔标记，原始邮箱/手机号不落库
     profile = {
         "uid": biz.get("id", ""),
-        "email": biz.get("email", ""),
-        "phone": biz.get("mobile_number", ""),
+        "has_email": bool(biz.get("email")),
+        "has_phone": bool(biz.get("mobile_number")),
     }
     return "ok", profile, "", ""
 
@@ -150,9 +151,9 @@ def _chatglm_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, st
     res = info.get("result") or {}
     profile = {
         "uid": res.get("_id", result.get("user_id", "")),
-        "nickname": res.get("nickname", ""),
-        "phone": res.get("phone", ""),
-        "avatar": res.get("avatar", ""),
+        "has_nickname": bool(res.get("nickname")),
+        "has_phone": bool(res.get("phone")),
+        "has_avatar": bool(res.get("avatar")),
     }
     # 顺带把轮换后的 refresh_token 存回去
     new_refresh = result.get("refresh_token") or ""
@@ -334,8 +335,8 @@ def _qwen_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
         raise RuntimeError("token 无效（响应缺少用户 id）")
     return "ok", {
         "uid": uid,
-        "email": str(user.get("email") or ""),
-        "nickname": str(user.get("name") or user.get("nickname") or ""),
+        "has_email": bool(user.get("email")),
+        "has_nickname": bool(user.get("name") or user.get("nickname")),
     }, new_token, ""
 
 
@@ -439,8 +440,10 @@ class HealthMonitor:
     def _check_one(self, account: dict) -> dict:
         try:
             status, profile, new_token, new_refresh = check_account(account)
+            if profile:
+                self.store.merge_account_profile(account["id"], profile)
             self.store.set_account_health(
-                account["id"], status, profile,
+                account["id"], status, None,
                 new_token or None, new_refresh or None)
             return {"id": account["id"], "status": status}
         except urllib.error.HTTPError as exc:

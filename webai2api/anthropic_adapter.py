@@ -284,13 +284,17 @@ def normalize_error_type(err_type: str) -> str:
 def openai_error_to_anthropic(payload: dict) -> dict:
     """网关 OpenAI 错误体 → Anthropic 错误体。"""
     err = payload.get("error") or {}
-    return {
+    converted = {
         "type": "error",
         "error": {
             "type": normalize_error_type(err.get("type") or "api_error"),
             "message": err.get("message") or "上游错误",
         },
     }
+    for field in ("reason", "request_id"):
+        if err.get(field):
+            converted["error"][field] = err[field]
+    return converted
 
 
 def _sse(event: str, data: dict) -> str:
@@ -308,7 +312,10 @@ class AnthropicStreamTranslator:
     为 input_json_delta。上游错误映射为 event: error。
     """
 
-    def __init__(self, model: str = "") -> None:
+    def __init__(self, model: str = "", *, provider: str = "") -> None:
+        from .stream_terminal import AnthropicTerminalObserver
+
+        self.terminal = AnthropicTerminalObserver(provider=provider, model=model)
         self._model = model
         self._started = False
         self._index = -1
@@ -317,16 +324,22 @@ class AnthropicStreamTranslator:
         self._in_tokens = 0
         self._out_tokens = 0
         self._text_parts: list[str] = []
-        # 当前 tool_use 块的调用 id（OpenAI 流式把 id 放在 tool_call 对象上；
-        # id 变化 = 新调用，必须切新 content_block，否则第 2 个起全部并进
-        # 第 1 块（2026-10-30 审计 GW-1）。GW-1 首修只改了 feed 的触发条件，
-        # _switch 的同类短路未处理，并行第二条仍整体丢失（2026-11-01 审计
-        # A1 运行时复现）——_switch 现感知 tool→tool 换 id）
         self._tool_id = ""
-        # 最近一次见到的 (id, name)，args 被其它块打断后重开时用
-        # （否则重开的 tool_use 块无名，客户端按 name 查工具必败）
-        self._last_tool_meta: dict = {}
+        # OpenAI 的后续分片通常只有 index，没有 id/name。首个工具继续流式
+        # 输出，其余工具按首次出现顺序缓存，finish 时串行输出完整内容块；
+        # 不能在换 index 时关闭旧块后又把旧工具的参数写入新块。
+        self._tools: dict[tuple, dict] = {}
+        self._active_tool: tuple | None = None
+        self._last_tool: tuple | None = None
+        self._deferred_content: list[tuple[str, str]] = []
         self._errored = False
+        self._finished = False
+        self.after_finish_frames = 0
+
+    def _observe(self, events: list[str]) -> list[str]:
+        for frame in events:
+            self.terminal.observe(frame)
+        return events
 
     # ── 内部：确保 message_start 已发 ──
     def _start_events(self) -> list[str]:
@@ -411,15 +424,77 @@ class AnthropicStreamTranslator:
             {"type": "content_block_delta", "index": self._index, "delta": delta},
         )
 
+    def _tool_events(self, call: dict) -> list[str]:
+        fn = call.get("function") or {}
+        tid = str(call.get("id") or fn.get("id") or "")
+        name = str(fn.get("name") or "")
+        index = call.get("index")
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            key = ("index", index)
+        elif tid:
+            key = next((key for key, tool in self._tools.items() if tool["id"] == tid),
+                       ("id", tid))
+        elif name and (self._last_tool is None or self._tools[self._last_tool]["name"] != name):
+            key = ("anonymous", len(self._tools))
+        else:
+            key = self._last_tool if self._last_tool is not None else ("index", 0)
+        tool = self._tools.setdefault(key, {
+            "id": tid or f"toolu_{uuid.uuid4().hex[:16]}",
+            "name": name,
+            "pending": [],
+        })
+        if name:
+            tool["name"] = name
+        self._last_tool = key
+        args = arguments_delta(fn.get("arguments"))
+        if args:
+            tool["pending"].append(args)
+        events: list[str] = []
+        if self._active_tool is None and key == next(iter(self._tools)) and tool["name"]:
+            self._active_tool = key
+            events += self._switch("tool_use", tool)
+        if key == self._active_tool:
+            events += self._tool_deltas(tool)
+        return events
+
+    def _tool_deltas(self, tool: dict) -> list[str]:
+        events = [self._delta({"type": "input_json_delta", "partial_json": part})
+                  for part in tool["pending"]]
+        tool["pending"].clear()
+        return events
+
+    def _flush_tools(self) -> list[str]:
+        events: list[str] = []
+        for key, tool in self._tools.items():
+            if key != self._active_tool:
+                events += self._switch("tool_use", tool)
+                self._active_tool = key
+            events += self._tool_deltas(tool)
+        # 思考/正文不能提前关闭参数尚未收完的工具块，否则只能重复同一 id
+        # 开块，两个块的 input 都是不完整 JSON。延迟的内容仍按原顺序保留。
+        for kind, piece in self._deferred_content:
+            events += self._switch(kind)
+            delta = {"type": "thinking_delta", "thinking": piece} if kind == "thinking" else {
+                "type": "text_delta", "text": piece,
+            }
+            events.append(self._delta(delta))
+        self._deferred_content.clear()
+        return events
+
     # ── 对外：喂一个 OpenAI chunk ──
     def feed(self, obj: dict) -> list[str]:
         if self._errored:
+            return []
+        if self._finished:
+            if obj.get("choices"):
+                self.after_finish_frames += 1
+                self.terminal.after_stop()
             return []
         events = self._start_events()
         if obj.get("error"):
             self._errored = True
             events.append(_sse("error", openai_error_to_anthropic(obj)))
-            return events
+            return self._observe(events)
 
         u = obj.get("usage")
         if u:
@@ -428,60 +503,38 @@ class AnthropicStreamTranslator:
 
         choices = obj.get("choices") or []
         if not choices:
-            return events
+            return self._observe(events)
         ch = choices[0]
         d = ch.get("delta") or {}
 
         r = d.get("reasoning_content")
         if r:
-            events += self._switch("thinking")
-            events.append(self._delta({"type": "thinking_delta", "thinking": r}))
+            if self._tools:
+                self._deferred_content.append(("thinking", r))
+            else:
+                events += self._switch("thinking")
+                events.append(self._delta({"type": "thinking_delta", "thinking": r}))
         c = d.get("content")
         if c:
-            events += self._switch("text")
             self._text_parts.append(str(c))
-            events.append(self._delta({"type": "text_delta", "text": c}))
+            if self._tools:
+                self._deferred_content.append(("text", c))
+            else:
+                events += self._switch("text")
+                events.append(self._delta({"type": "text_delta", "text": c}))
         for tc in d.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            tid = str(tc.get("id") or fn.get("id") or "")
-            name = str(fn.get("name") or "")
-            if tid:
-                prev = self._last_tool_meta
-                if prev.get("id") == tid:
-                    # 同一调用的后续分片常不带 name：合并保留，别抹掉
-                    self._last_tool_meta = {
-                        "id": tid, "name": name or prev.get("name") or ""
-                    }
-                else:
-                    self._last_tool_meta = {"id": tid, "name": name}
-            elif name:
-                self._last_tool_meta = {"id": "", "name": name}
-            if tid and tid != self._tool_id:
-                events += self._switch("tool_use", {"id": tid, "name": name})
-                self._tool_id = tid
-            elif not tid and name and self._type != "tool_use":
-                # 无 id 带 name：按新调用开块（每轮单调用形态）
-                events += self._switch("tool_use", {"id": "", "name": name})
-            args = arguments_delta(fn.get("arguments"))
-            if args:
-                if self._type != "tool_use":
-                    # args 被其它块（思考/正文穿插）打断后恢复：用记住的
-                    # meta 重开，否则重开的块无名无 id，客户端无法配对
-                    # （2026-11-01 审计 D8）
-                    events += self._switch("tool_use", dict(self._last_tool_meta))
-                events.append(
-                    self._delta({"type": "input_json_delta", "partial_json": args})
-                )
+            events += self._tool_events(tc)
         fin = ch.get("finish_reason")
         if fin:
             self._stop_reason = STOP_REASON_MAP.get(fin, "end_turn")
-        return events
+        return self._observe(events)
 
     # ── 对外：收尾 ──
     def finish(self) -> list[str]:
-        if self._errored:
+        if self._errored or self._finished:
             return []
-        events = self._start_events()
+        self._finished = True
+        events = self._start_events() + self._flush_tools()
         if self._index < 0:
             # 全程零内容块：补一个空 text 块再收尾——与非流式空回复补空
             # text 一致；message_stop 前没有任何 content_block_start 会被
@@ -526,4 +579,4 @@ class AnthropicStreamTranslator:
             )
         )
         events.append(_sse("message_stop", {"type": "message_stop"}))
-        return events
+        return self._observe(events)

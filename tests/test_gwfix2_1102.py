@@ -89,13 +89,11 @@ def test_relay_timeout_pushes_error_frame(monkeypatch):
     import webai2api.qwen_relay as qr
     from http.server import ThreadingHTTPServer
 
-    class _IdleRuntime:
-        """start_request 成功但永不回帧：模拟上游挂着不吐字。"""
+    class _IdleRuntime(qr._Runtime):
+        """Use the real lifecycle contract but never produce frames."""
 
         def __init__(self):
-            self.lock = threading.Lock()
-            self.queues = {}
-            self.stop = threading.Event()
+            super().__init__("offline-timeout")
 
         def start_request(self, req_id, req):
             pass

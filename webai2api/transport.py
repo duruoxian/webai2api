@@ -27,7 +27,16 @@ from .adapters import tool_bridge
 from .tools.pipeline import ToolPipeline
 from .tools.registry import get_profile
 
-EVENT_TYPES = ("text", "reasoning", "native_tool_calls", "finish")
+EVENT_TYPES = (
+    "text",
+    "reasoning",
+    "native_tool_calls",
+    "finish",
+    "usage",
+    "chunk",
+    "keepalive",
+    "error",
+)
 
 
 @dataclass
@@ -37,13 +46,20 @@ class Event:
     - ``text``：正文增量
     - ``reasoning``：思维链增量，不进正文
     - ``native_tool_calls``：仅 ``native_tools=True`` 的站点
-    - ``finish``：本轮结束，``reason`` 取 stop / length / error
+    - ``finish``：本轮结束，``reason`` 可取 stop / length / error / cancelled
+    - ``usage``：用量统计
+    - ``chunk``：完整的 OpenAI chunk（供动态帧兼容透传）
+    - ``keepalive``：SSE 注释心跳
+    - ``error``：带内错误，详情放在 ``meta``
     """
 
     type: str
     delta: str = ""
     calls: list | None = None
     reason: str = ""
+    usage: dict | None = None
+    frame: dict | None = None
+    meta: dict | None = None
 
 
 def normalize_event(raw) -> Event | None:
@@ -52,7 +68,7 @@ def normalize_event(raw) -> Event | None:
     上游改版加了新事件类型时，旧框架应当降级运行，而不是整条链路 500。
     """
     if isinstance(raw, Event):
-        return raw
+        return raw if raw.type in EVENT_TYPES else None
     if isinstance(raw, dict):
         t = str(raw.get("type") or "")
         if t not in EVENT_TYPES:
@@ -63,6 +79,9 @@ def normalize_event(raw) -> Event | None:
             delta=str(raw.get("delta") or ""),
             calls=list(calls) if isinstance(calls, (list, tuple)) else None,
             reason=str(raw.get("reason") or ""),
+            usage=dict(raw["usage"]) if isinstance(raw.get("usage"), dict) else None,
+            frame=dict(raw["frame"]) if isinstance(raw.get("frame"), dict) else None,
+            meta=dict(raw["meta"]) if isinstance(raw.get("meta"), dict) else None,
         )
     return None
 
@@ -83,6 +102,22 @@ class Transport(Protocol):
 
     def send(self, session, text: str) -> Iterator[Event]:
         """向会话发一轮文本，产出归一事件流。"""
+
+
+def _pseudo_emit_done() -> bool:
+    """伪桥终端是否由适配器补 `[DONE]`：读取 ``wire.PSEUDO_PROFILE``。
+
+    延迟导入避免 ``adapters.wire`` ↔ ``transport`` 的模块级循环。
+    当前 ``PSEUDO_PROFILE.emit_done=False``：两类终止分支（tool_calls / 文本）都不写 ``[DONE]``，
+    正常 EOF 的终止帧由网关按 A10-prime 统一补**恰好一次**（设计书 §5.4）。
+    profile 是唯一开关：若改为 True，适配器收尾后补一条，网关观测到
+    ``done_seen=1`` 后不再追加（仍恰好 1 条，不会重复）。
+    """
+    try:
+        from .adapters.wire import PSEUDO_PROFILE
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(PSEUDO_PROFILE.emit_done)
 
 
 def _usage(payload: dict, text: str) -> dict:
@@ -182,7 +217,9 @@ class GenericPseudoClient:
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": _usage(payload, res.content or text),
         }
-
+    # 流式入口：将文本/原生工具事件转换为 OpenAI SSE（保留历史证据锚点）。
+    # 终止帧：pseudo profile emit_done=False → 两条终止分支（tool_calls / 文本）都不发 [DONE]，
+    # 由网关 A10-prime 在正常 EOF 统一补恰好一次（见 _pseudo_emit_done）。
     def stream_chat_completion(self, payload: dict):
         pipe = self._pipeline(payload)
         model = payload.get("model") or ""
@@ -229,6 +266,8 @@ class GenericPseudoClient:
                     "function": c["function"],
                 }]})
             yield chunk({}, finish="tool_calls", usage=_usage(payload, text))
+            if _pseudo_emit_done():
+                yield "data: [DONE]\n\n"
             return
 
         # 扣留器没放行的尾巴（或无 opener 时的全文）一次性补齐
@@ -236,3 +275,5 @@ class GenericPseudoClient:
         if tail:
             yield chunk({"content": tail})
         yield chunk({}, finish="stop", usage=_usage(payload, res.content))
+        if _pseudo_emit_done():
+            yield "data: [DONE]\n\n"

@@ -80,7 +80,7 @@ def test_login_cancel_calls_manager(tmp_path, monkeypatch):
     monkeypatch.setattr(
         LoginManager,
         "cancel",
-        lambda self, acc_id: called.setdefault("id", acc_id) or {"ok": True},
+        lambda self, acc_id: (called.setdefault("id", acc_id), {"ok": True})[1],
     )
     store, client = _client(tmp_path)
     acc = store.add_account("deepseek", "登录中", {}, "")

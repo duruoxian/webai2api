@@ -404,6 +404,7 @@ class StreamState:
         "context_exceeded",
         "last_fragment_type",
         "emitted_fragment_ids",
+        "fragment_types",
     )
 
     def __init__(self) -> None:
@@ -415,6 +416,8 @@ class StreamState:
         self.context_exceeded: bool = False
         self.last_fragment_type: str = "RESPONSE"
         self.emitted_fragment_ids: set = set()
+        # frag id / numeric index / "-1" -> THINK|RESPONSE
+        self.fragment_types: dict[str, str] = {}
 
 
 def _build_chunk(
@@ -459,6 +462,7 @@ def convert_deepseek_to_openai_chunk(
         state.context_exceeded = False
         state.emitted_fragment_ids = set()
         state.last_fragment_type = "RESPONSE"
+        state.fragment_types = {}
         return _build_chunk(model, {"role": "assistant", "content": ""}, None, completion_id)
 
     # ── hint（错误/提示，主要由 client 侧提前捕获） ──
@@ -489,17 +493,46 @@ def convert_deepseek_to_openai_chunk(
     operation = data.get("o", "")
     value = data.get("v")
 
-    # 新片段声明：response/fragments APPEND [{id, type, content}]
+    def _is_think(frag_type: str) -> bool:
+        return str(frag_type or "").upper() in ("THINK", "THINKING")
+
+    def _remember_type(ref: object, frag_type: str) -> None:
+        state.last_fragment_type = frag_type
+        if ref is not None and str(ref):
+            state.fragment_types[str(ref)] = frag_type
+
+    # 片段类型切换（补丁式事件）：{"p":"response/fragments/-1/type","o":"SET","v":"RESPONSE"}
+    if (
+        isinstance(path, str)
+        and path.startswith("response/fragments/")
+        and path.rstrip("/").endswith("/type")
+        and isinstance(value, str)
+        and value.strip()
+    ):
+        ref = path[len("response/fragments/"):].split("/", 1)[0]
+        _remember_type(ref, value.strip().upper())
+        return None
+
+    # 新片段声明：response/fragments APPEND [{id, type, content}]（也兼容单个 dict）
     # DeepSeek expert 模式会先开 THINK 片段（思考），结束后再开 RESPONSE 片段（正文，
     # 工具调用的 DSML 就在这里）。必须在此更新 last_fragment_type，否则后续裸值/续写
-    # 会被误判为 thinking，导致 DSML 工具调用混进 reasoning_content 无法解析。
-    if operation == "APPEND" and path == "response/fragments" and isinstance(value, list):
+    # 会被误判为 thinking，导致正文/DSML 工具调用混进 reasoning_content。
+    if (
+        operation in ("APPEND", "SET")
+        and path == "response/fragments"
+        and isinstance(value, (list, dict))
+    ):
+        frags = value if isinstance(value, list) else [value]
         out_delta = None
-        for frag in value:
+        for idx, frag in enumerate(frags):
             if not isinstance(frag, dict):
                 continue
-            frag_type = frag.get("type", "RESPONSE")
-            state.last_fragment_type = frag_type
+            frag_type = str(frag.get("type") or "RESPONSE").upper()
+            ref = frag.get("id")
+            _remember_type(ref, frag_type)
+            if not ref:
+                _remember_type(idx, frag_type)
+            _remember_type("-1", frag_type)
             content = frag.get("content", "")
             if isinstance(content, str) and content:
                 if out_delta is None:
@@ -512,7 +545,7 @@ def convert_deepseek_to_openai_chunk(
                 # 装不下，此前只留最后一个 fragment，同帧前面的内容整体丢失
                 # （2026-11-01 审计 D3）。消费端按快照口径分别 diff 两键，
                 # 事件粒度的先后顺序保持原样。
-                if frag_type in ("THINK", "THINKING"):
+                if _is_think(frag_type):
                     out_delta["reasoning_content"] = out_delta.get("reasoning_content", "") + content
                 else:
                     out_delta["content"] = out_delta.get("content", "") + content
@@ -526,21 +559,32 @@ def convert_deepseek_to_openai_chunk(
         if state.is_first_content:
             delta["role"] = "assistant"
             state.is_first_content = False
-        if state.last_fragment_type in ("THINK", "THINKING"):
+        if str(state.last_fragment_type or "").upper() in ("THINK", "THINKING"):
             delta["reasoning_content"] = value
         else:
             delta["content"] = value
         return _build_chunk(model, delta, None, completion_id)
 
-    # APPEND
-    if operation == "APPEND" and "content" in path:
+    # APPEND（含补丁式 content 路径 response/fragments/<ref>/content）
+    if operation in ("APPEND", "SET") and "content" in path:
         if not isinstance(value, str) or not value:
             return None
         delta = {}
         if state.is_first_content:
             delta["role"] = "assistant"
             state.is_first_content = False
-        if "thinking" in path.lower() or state.last_fragment_type in ("THINK", "THINKING"):
+        low = path.lower()
+        frag_type = ""
+        if path.startswith("response/fragments/"):
+            ref = path[len("response/fragments/"):].split("/", 1)[0]
+            frag_type = state.fragment_types.get(ref, "")
+        if "thinking" in low or "think" in low.split("/")[-2:-1]:
+            is_think = True
+        elif frag_type:
+            is_think = _is_think(frag_type)
+        else:
+            is_think = state.last_fragment_type in ("THINK", "THINKING")
+        if is_think:
             delta["reasoning_content"] = value
         else:
             delta["content"] = value
@@ -588,7 +632,9 @@ def convert_deepseek_to_openai_chunk(
                         continue
 
                     state.emitted_fragment_ids.add(frag_id)
-                    state.last_fragment_type = frag_type
+                    frag_type = str(frag_type or "RESPONSE").upper()
+                    _remember_type(frag_id, frag_type)
+                    _remember_type("-1", frag_type)
 
                     if out_delta is None:
                         out_delta = {}
@@ -599,7 +645,7 @@ def convert_deepseek_to_openai_chunk(
                     # 快照内多个 fragment：合并进同一 delta（D3 同款——
                     # 此前处理完第一个就 return，同快照其余 fragment 若
                     # 不再重发即永久丢字）
-                    if frag_type in ("THINK", "THINKING"):
+                    if _is_think(frag_type):
                         out_delta["reasoning_content"] = out_delta.get("reasoning_content", "") + content
                     else:
                         out_delta["content"] = out_delta.get("content", "") + content

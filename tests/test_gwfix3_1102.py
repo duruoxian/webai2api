@@ -63,9 +63,11 @@ def test_models_carry_capabilities(tmp_path, monkeypatch):
         caps = m.get("capabilities")
         assert isinstance(caps, dict) and caps.get("output") == ["text"]
         assert isinstance(m.get("limit"), dict)
-    # 真实能力：deepseek/GLM 有图片，kimi/qwen 没有；当前 DeepSeek V4.1 Flash 支持思考。
+    # 目录能力声明：deepseek/GLM 有图片，kimi/qwen 没有；当前 DeepSeek V4.1 Flash 支持思考。
     assert data["deepseek-v4.1-flash"]["capabilities"]["input"] == ["image", "text"]
-    assert data["GLM-5.3"]["capabilities"]["input"] == ["image", "text"]
+    assert {mid for mid in data if mid.startswith("GLM-")} == {"GLM-5.4", "GLM-5.3-Flash"}
+    for mid in ("GLM-5.4", "GLM-5.3-Flash"):
+        assert data[mid]["capabilities"]["input"] == ["image", "text"]
     assert data["kimi-k3"]["capabilities"]["input"] == ["text"]
     assert data["qwen3.7-plus"]["capabilities"]["input"] == ["text"]
     assert data["deepseek-v4.1-flash"]["capabilities"]["reasoning"]["supported"] is True

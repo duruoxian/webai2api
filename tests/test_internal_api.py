@@ -58,6 +58,18 @@ def test_all_internal_endpoints_require_token(tmp_path):
             assert resp.status_code == 401, f"{method} {path} 未鉴权"
 
 
+def test_meta_declares_request_only_legacy_deepseek_compatibility(tmp_path):
+    _, client = _client(tmp_path)
+    response = client.get("/internal/meta", headers=_auth())
+    assert response.status_code == 200
+    capability = response.json()["capabilities"]["legacyDeepSeek"]
+    assert capability == {
+        "supported": True,
+        "request_only": True,
+        "models": ["deepseek-chat", "deepseek-r1", "deepseek-reasoner"],
+    }
+
+
 def test_internal_requires_token(tmp_path):
     _, client = _client(tmp_path)
     assert client.get("/internal/accounts").status_code == 401

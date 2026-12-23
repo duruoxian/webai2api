@@ -1,0 +1,23 @@
+flowchart TD
+  A(["决定接入站点 X"]) --> B["写 Transport 三个方法<br/>login / ensure_session / send · transport.py:71-85"]
+  B --> C{"站点能自报模型？"}
+  C -->|"能"| D["实现 list_models<br/>自动登记发现器 · transport.py:103-108"]
+  C -->|"不能"| E["手填模型清单"]
+  D --> F["登记 provider：前缀 + 模型 + fallback<br/>models_config.register_provider · models_config.py:221-260"]
+  E --> F
+  F --> G["写 1 条 profile<br/>data/tool_profiles.json 覆盖 · tools/registry.py:24-70"]
+  G --> H{"要零代码接入吗？"}
+  H -->|"录制式"| I["账号 profile.recording<br/>RecordedPool 自动建 · providers.py:272-284"]
+  H -->|"自写 Transport"| J["在 ProviderRegistry._ensure_pool 加 build 分支<br/>providers.py:245-292"]
+  I --> K["/v1/models 出现该站模型<br/>providers.py:310-356"]
+  J --> K
+  K --> L["加 golden case<br/>fixtures/golden/*.ndjson · 回放逐字节比对"]
+  L --> M{"两次录制字节一致？"}
+  M -->|"否"| N["先消除不确定性：随机 id / 签名 / 时间戳归一<br/>golden_harness.py:31-52"]
+  N --> L
+  M -->|"是"| O["上线检查清单逐项过"]
+  O --> P{"清单全绿？"}
+  P -->|"否"| Q["回到对应层修：适配器 / profile / 前缀登记"]
+  Q --> B
+  P -->|"是"| R(["可对外"])
+  R --> S["观察日志：auth 失败率 / 首包失败 / 空响应 / 冷却时长"]

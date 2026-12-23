@@ -105,3 +105,25 @@ def test_qwen_tag_without_closer_truncated():
 def test_qwen_marker_fragments_in_prose_survive():
     """正文里的普通 tool_call 字样（无尖括号结构）不误伤。"""
     assert "调用 tool_call 工具" in qwen_strip("调用 tool_call 工具")
+
+
+def test_qwen_prose_mention_of_tag_does_not_truncate_following_answer():
+    """回归：正文引用 `<tool_call>` 示例时，不能从 opener 起吞掉整段回答。"""
+    text = "我会严格按照 `<tool_call>` 的格式调用工具，并在之后继续说明完整步骤。"
+    out = tool_bridge.strip_tool_markup(
+        text, tag="tool_call", marker=QWEN_TOOL_MARKER
+    )
+    assert "格式调用工具" in out
+    assert "继续说明完整步骤" in out
+    # 非行内代码的普通提及：去掉标签本身但保留后文
+    out2 = tool_bridge.strip_tool_markup(
+        "前文 <tool_call> 后文", tag="tool_call", marker=QWEN_TOOL_MARKER
+    )
+    assert "前文" in out2 and "后文" in out2
+    assert "<tool_call>" not in out2
+    # 真正的半截调用（opener 后是 JSON）仍截断
+    out3 = tool_bridge.strip_tool_markup(
+        '正文\n<tool_call>{"name": "write", "arguments": {"filePath": "D',
+        tag="tool_call", marker=QWEN_TOOL_MARKER,
+    )
+    assert out3 == "正文"

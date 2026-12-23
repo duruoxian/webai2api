@@ -8,24 +8,35 @@ from webai2api import models_config as mc
 
 def test_default_config_shape():
     c = mc._normalize({})
-    assert set(c["models"]) >= {"deepseek", "chatglm", "kimi", "qwen"}
-    assert "kimi-k3" in c["models"]["kimi"]
+    assert c["schema_version"] == 2
+    assert set(c["platforms"]) >= {"deepseek", "chatglm", "kimi", "qwen"}
+    assert c["models"]["kimi-k3"]["provider"] == "kimi"
     assert isinstance(c["aliases"], dict)
     assert isinstance(c["internal_map"], dict)
+    assert isinstance(c["quality"], dict)
+    assert isinstance(c["fallback_chains"], dict)
+    assert isinstance(c["fallback_policy"], dict)
 
 
-def test_normalize_ignores_junk(monkeypatch, tmp_path):
+def test_v1_list_migrates_to_v2_and_unknown_v2_keys_survive(monkeypatch, tmp_path):
     monkeypatch.setattr(mc, "config_path", lambda: tmp_path / "models.json")
     (tmp_path / "models.json").write_text(
-        json.dumps({"models": {"kimi": ["kimi-new", 123, "  "]},
+        json.dumps({"version": 1, "models": {"kimi": ["kimi-new", 123, "  "]},
                     "aliases": {"latest": "kimi-new"}}),
         encoding="utf-8",
     )
     c = mc.load(force=True)
-    assert c["models"]["kimi"] == ["kimi-new"]
+    assert c["schema_version"] == 2
+    assert c["models"]["kimi-new"]["provider"] == "kimi"
     assert c["aliases"]["latest"] == "kimi-new"
     # 未提供的平台继续用代码兜底
-    assert "deepseek-v4.1-flash" in c["models"]["deepseek"]
+    assert "deepseek-v4.1-flash" in mc.provider_models("deepseek")
+
+    c["catalog_extension"] = {"opaque": [1, 2, 3]}
+    c["models"]["kimi-new"]["vendor_extension"] = {"keep": True}
+    saved = mc.save(c)
+    assert saved["catalog_extension"] == {"opaque": [1, 2, 3]}
+    assert saved["models"]["kimi-new"]["vendor_extension"] == {"keep": True}
 
 
 def test_hot_reload_on_mtime(monkeypatch, tmp_path):
@@ -77,4 +88,4 @@ def test_corrupt_config_falls_back(monkeypatch, tmp_path):
     monkeypatch.setattr(mc, "config_path", lambda: path)
     path.write_text("{not valid json", encoding="utf-8")
     c = mc.load(force=True)
-    assert "kimi-k3" in c["models"]["kimi"]
+    assert "kimi-k3" in mc.provider_models("kimi")

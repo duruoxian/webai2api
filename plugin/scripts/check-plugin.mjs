@@ -20,6 +20,58 @@ async function ok(label, fn) {
 }
 
 console.log("check-plugin: offline Magpie host contract (mock sidecar)");
+const valueOf = (flag) => {
+  const index = process.argv.indexOf(flag);
+  if (index < 0) return undefined;
+  assert.ok(process.argv[index + 1] && !process.argv[index + 1].startsWith("--"), `${flag} requires a value`);
+  return path.resolve(process.argv[index + 1]);
+};
+const requireAssets = process.argv.includes("--require-assets");
+const manifestPath = valueOf("--manifest") || path.join(pluginDir, "release-manifest.json");
+const archivePath = valueOf("--sidecar-archive");
+
+// Copied host-only checker fixtures intentionally have no sidecar source tree.
+// Actual source and packed plugin artifacts always take this mandatory check.
+if (existsSync(path.join(pluginDir, "src", "sidecar.mjs")) || requireAssets || archivePath) {
+  await ok("packaged release manifest, independent versions and protocol", async () => {
+    const { validateReleaseManifest } = await import("../src/sidecar.mjs");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    validateReleaseManifest(manifest, { requireAssets: requireAssets || !!archivePath });
+    const nested = JSON.parse(readFileSync(path.join(pluginDir, "package.json"), "utf8"));
+    assert.equal(nested.version, manifest.plugin_version);
+    assert.ok(nested.files.includes("release-manifest.json"));
+    const rootPath = path.join(path.dirname(pluginDir), "package.json");
+    if (existsSync(rootPath)) {
+      const root = JSON.parse(readFileSync(rootPath, "utf8"));
+      assert.equal(root.version, manifest.plugin_version);
+      assert.ok(root.files.includes("plugin/release-manifest.json"));
+    }
+    if (requireAssets) assert.ok(manifest.assets.some((asset) => asset.platform_id === "win64"), "Magpie Windows release needs a real win64 pin");
+  });
+}
+
+if (archivePath) {
+  await ok("local sidecar archive: fresh install and verified cache, never execute", async () => {
+    assert.ok(!process.env.WEBAI2API_BIN && !process.env.WEBAI2API_PYTHON, "unset explicit sidecar overrides for archive verification");
+    const { resolveCmd } = await import("../src/sidecar.mjs");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const asset = manifest.assets.find((candidate) => candidate.archive_name === path.basename(archivePath));
+    assert.ok(asset, "archive is not pinned in the packaged manifest");
+    const directory = mkdtempSync(path.join(tmpdir(), "webai2api-install-check-"));
+    let downloads = 0;
+    try {
+      const bytes = readFileSync(archivePath);
+      const args = { options: {}, port: 18409, dataDir: directory, releaseManifest: manifest,
+        bundled: path.join(directory, "missing", "webai2api.exe"),
+        fetchImpl: async (url) => { assert.equal(url, asset.url); downloads++; return new Response(bytes); } };
+      const first = await resolveCmd(args);
+      assert.ok(existsSync(first[0]));
+      const cached = await resolveCmd({ ...args, fetchImpl: async () => { throw new Error("cache must not fetch"); } });
+      assert.deepEqual(cached, first);
+      assert.equal(downloads, 1);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+}
 
 await ok("package.json entry points (root and nested source checkout)", () => {
   for (const dir of [pluginDir, path.dirname(pluginDir)]) {
@@ -56,7 +108,9 @@ await ok("combined provider config and model hook use the mock sidecar", async (
         assert.equal(url, "http://sidecar.invalid/v1/models");
         assert.equal(init.method, "GET");
         assert.equal(new Headers(init.headers).get("authorization"), "Bearer check-only-token");
-        return new Response(JSON.stringify({ data: [{ id, limit }, { id: "unrelated-model" }] }));
+        return new Response(JSON.stringify({ data: [
+          { id, limit }, { id: "GLM-5.3", provider: "chatglm" }, { id: "unrelated-model" },
+        ] }));
       },
     });
     assert.equal(hooks.auth.provider, "webai2api");
@@ -65,9 +119,12 @@ await ok("combined provider config and model hook use the mock sidecar", async (
     await hooks.config(cfg);
     assert.deepEqual(Object.keys(cfg.provider), ["webai2api"]);
     assert.equal(cfg.provider.webai2api.npm, "@ai-sdk/openai-compatible");
-    for (const model of [id, "GLM-5.3", "kimi-k3", "qwen3.7-plus"]) {
+    for (const model of [id, "GLM-5.4", "GLM-5.3-Flash", "kimi-k3", "qwen3.7-plus", "hy4-flash", "hy4", "ds"]) {
       assert.ok(cfg.provider.webai2api.models[model], `missing combined model: ${model}`);
     }
+    const glmIds = ["GLM-5.4", "GLM-5.3-Flash"];
+    assert.deepEqual(Object.keys(cfg.provider.webai2api.models).filter((model) => /^glm/i.test(model)), glmIds);
+    for (const model of glmIds) assert.equal(cfg.provider.webai2api.models[model].name, model);
     const models = await hooks.provider.models({ models: {} });
     assert.equal(calls, 1, "model discovery must call the injected mock");
     assert.deepEqual(Object.keys(models), [id]);

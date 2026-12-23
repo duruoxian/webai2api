@@ -10,21 +10,21 @@ import webai2api.internal_token as it
 
 def test_env_wins(monkeypatch, tmp_path):
     monkeypatch.setenv("WAPI_INTERNAL_TOKEN", "from-env")
-    monkeypatch.setattr(it, "user_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("WAPI_DATA_DIR", str(tmp_path))
     assert it.resolve() == "from-env"
     assert not (tmp_path / "internal-token").exists()
 
 
 def test_reuses_file(monkeypatch, tmp_path):
     monkeypatch.delenv("WAPI_INTERNAL_TOKEN", raising=False)
-    monkeypatch.setattr(it, "user_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("WAPI_DATA_DIR", str(tmp_path))
     (tmp_path / "internal-token").write_text("from-file", encoding="utf-8")
     assert it.resolve() == "from-file"
 
 
 def test_generates_and_persists(monkeypatch, tmp_path):
     monkeypatch.delenv("WAPI_INTERNAL_TOKEN", raising=False)
-    monkeypatch.setattr(it, "user_data_dir", lambda: tmp_path / "nested")
+    monkeypatch.setenv("WAPI_DATA_DIR", str(tmp_path / "nested"))
     token = it.resolve()
     assert len(token) >= 16
     written = (tmp_path / "nested" / "internal-token").read_text(encoding="utf-8").strip()
@@ -35,7 +35,7 @@ def test_generates_and_persists(monkeypatch, tmp_path):
 
 def test_blank_file_regenerates(monkeypatch, tmp_path):
     monkeypatch.delenv("WAPI_INTERNAL_TOKEN", raising=False)
-    monkeypatch.setattr(it, "user_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("WAPI_DATA_DIR", str(tmp_path))
     (tmp_path / "internal-token").write_text("   \n", encoding="utf-8")
     token = it.resolve()
     assert token.strip()

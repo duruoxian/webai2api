@@ -4,15 +4,19 @@ on:
   push:
     tags:
       - "v*"
+      - "plugin-v*"
+      - "magpie-v*"
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
+# CI 仅验证、构建并上传 artifact，不创建或覆盖 GitHub Release 及其资产。
+# 发布唯一权威是本地最终已验证字节，tag CI 不得重新发布构建结果。
 # SignPath 代码签名（可选启用）：仓库 Settings → Secrets and variables 配置
 #   Secrets：SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID
 #   Variables：SIGNPATH_PROJECT_SLUG / SIGNPATH_SIGNING_POLICY_SLUG / SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
-# 未配置时签名步骤自动跳过，Release 照常发布未签名包。
+# 未配置时签名步骤自动跳过，仅保留未签名 CI artifact。
 # 申请 SignPath 开源签名：https://signpath.org （人工申请与审核，签名政策见仓库 CODE_SIGNING.md）
 env:
   SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -22,8 +26,13 @@ env:
   SIGNPATH_ARTIFACT_CFG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
 
 jobs:
-  build:
+  contract:
+    name: Contract gate (pre-release)
     runs-on: windows-latest
+    env:
+      # 脚本输出中文：Windows 管道默认 cp1252 会 UnicodeEncodeError，统一 utf-8
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,6 +41,79 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Version policy gate (before build)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            python scripts/check_versions.py --strict --tag $env:GITHUB_REF_NAME
+          } else {
+            python scripts/check_versions.py --strict
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install -r requirements-dev.txt
+
+      - name: JS tests (node --test)
+        # 目录形式 node --test plugin/test/ 在 Node 24 上把目录当入口模块直接
+        # MODULE_NOT_FOUND（00-audit.md:288 / 00-audit-frontend-plugin.md:710-713 实测），必须用 glob
+        run: node --test "plugin/test/*.test.mjs"
+
+      - name: Pytest (excluding PoW)
+        run: python -m pytest -q --ignore=tests/test_deepseek_pow_robust.py -k 'not pow'
+
+      - name: Golden OpenAI replay
+        run: python tools/golden_openai/replay.py
+
+      - name: Golden Anthropic replay
+        run: python tools/golden_anthropic/replay_golden.py
+
+      - name: Doc refs check
+        run: python scripts/check_doc_refs.py
+
+      - name: Platform capabilities check
+        run: python scripts/export_platform_capabilities.py --check
+
+      - name: Model catalog consistency
+        run: python scripts/check_catalog_consistency.py --check=quality,fallback
+
+      - name: Plugin offline host and release layout check
+        run: node plugin/scripts/check-plugin.mjs
+
+  build:
+    needs: contract
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version policy gate (before dependency install and build)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            python scripts/check_versions.py --strict --tag $env:GITHUB_REF_NAME
+          } else {
+            python scripts/check_versions.py --strict
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install deps
         run: |
@@ -92,15 +174,41 @@ jobs:
           output-artifact-directory: signed
           skip-decompress: true
 
-      - name: Use signed archive for release
+      - name: Use signed archive for verification
         if: ${{ startsWith(github.ref, 'refs/tags/') && env.SIGNPATH_API_TOKEN != '' }}
         shell: pwsh
         run: |
           Copy-Item "signed/*-win64.zip" "$env:DIST/webai2api-win64.zip" -Force
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Prepare complete sidecar and trusted plugin pins from final signed-or-unsigned archive
+        shell: pwsh
+        run: |
+          $version = python -c "import webai2api; print(webai2api.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import zipfile; zipfile.ZipFile('dist/webai2api-win64.zip').extractall('dist/sidecar-final')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/gen_bundle.py --dir dist/sidecar-final/webai2api
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import shutil; shutil.make_archive('dist/webai2api-sidecar-$version-win64', 'zip', 'dist/sidecar-final/webai2api')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/plugin-v$version"
+          python scripts/stage_release.py --dist dist --plugin-manifest plugin/release-manifest.json --base-url $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_versions.py --strict --require-assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node plugin/scripts/check-plugin.mjs --require-assets --sidecar-archive "dist/webai2api-sidecar-$version-win64.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item plugin/release-manifest.json dist/release-manifest.json
+
+      - name: Pack plugin only after local fresh-install verification
+        shell: pwsh
+        run: npm pack --ignore-scripts --pack-destination dist
+
+      - name: Upload verified local plugin and sidecar artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: ${{ env.DIST }}/*-win64.zip
-          generate_release_notes: true
+          name: magpie-webai2api-prepared
+          path: |
+            dist/webai2api-sidecar-*-win64.zip
+            dist/release-manifest.json
+            dist/*.tgz

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "webai2api"
-version = "0.1.53"
+version = "0.3.0"
 description = "把多家 AI 网页版反向代理成统一的 OpenAI 兼容 API，带中文管理面板"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,6 +18,8 @@ dependencies = [
     "pillow>=10",
     "PySocks>=1.7",
     "curl_cffi>=0.7",
+    # 凭据加密（env/file 后端都要 AES-GCM；DPAPI 之外必须有可移植后端）
+    "cryptography>=42",
 ]
 
 [project.scripts]

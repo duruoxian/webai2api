@@ -189,12 +189,28 @@ class ClientPool:
         want = {a["id"] for a in accounts if a.get("enabled")}
         for aid in list(self._clients.keys()):
             if aid not in want:
-                self._clients.pop(aid, None)
+                # 停用/删除的账号同样走 dispose（W-DS-2）：只 pop 会让
+                # keep-alive 连接/浏览器会话脱离释放路径而泄漏。
+                old = self._clients.pop(aid, None)
+                if old is not None:
+                    try:
+                        dispose_client(old.client)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logger.warning("释放旧客户端失败（%s）: %s", aid, exc)
         for a in accounts:
             if not a.get("enabled"):
                 continue
             cached = self._clients.get(a["id"])
-            if cached and cached.account.get("updated_at") == a.get("updated_at"):
+            if (
+                cached
+                and cached.account.get("updated_at") == a.get("updated_at")
+                and (cached.account.get("health") or "") == (a.get("health") or "")
+                and (cached.account.get("auth_token") or "")
+                == (a.get("auth_token") or "")
+            ):
+                # 三元比较（A7 / W-DS-1，对齐 adapters.base.GenericClientPool）：
+                # 只比 updated_at 会漏掉同 tick 的 health 变更，以及
+                # set_account_health 写轮换 token 不碰 updated_at 的情况。
                 continue
             try:
                 cfg = build_config(self.store, a)
@@ -202,6 +218,7 @@ class ClientPool:
                 old = self._clients.get(a["id"])
                 ac = AccountClient(a, client, cfg, store=self.store)
                 if old:
+                    # 保留封禁长冷却与限流计数（重建不清冷却）
                     ac.cooldown_until = old.cooldown_until
                     ac.rate_hits = old.rate_hits
                     dispose_client(old.client)
@@ -211,6 +228,17 @@ class ClientPool:
 
     def refresh(self) -> None:
         with self._lock:
+            # 先逐个释放旧客户端再清空（W-DS-2）：直接 clear() 会让
+            # DeepSeek 的 keep-alive 连接/浏览器会话脱离 dispose 路径。
+            for old in self._clients.values():
+                try:
+                    dispose_client(old.client)
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning(
+                        "释放旧客户端失败（%s）: %s",
+                        old.account.get("name"),
+                        exc,
+                    )
             self._clients.clear()
             self._last_sync = 0.0
             self._sync()

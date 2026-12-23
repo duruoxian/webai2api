@@ -1,0 +1,24 @@
+import fs from 'node:fs';
+const L=fs.readFileSync('webai2api/web/index.html','utf8').split(/\r?\n/);
+const inJs=i=>i>=845&&i<3382;
+let sites=0; const rows=[];
+L.forEach((l,i)=>{const n=i+1;if(!inJs(n))return;
+ const m=l.match(/\bapi\(/); if(!m) return;
+ if(/^async function api\(/.test(l.trim())) return;
+ const seg=l.slice(m.index);
+ const meth=seg.match(/,\s*'(GET|POST|PUT|DELETE)'/);
+ const path=seg.match(/'([^']*)'/);
+ rows.push({line:n,method:meth?meth[1]:'GET',path:path?path[1]:'?'});
+ sites++;
+});
+console.log('api() sites (excl. definition):',sites);
+const byMethod={}; rows.forEach(r=>byMethod[r.method]=(byMethod[r.method]||0)+1);
+console.log(JSON.stringify(byMethod));
+rows.forEach(r=>console.log(`  ${r.line} ${r.method} ${r.path}`));
+// window globals
+const wins=[];
+L.forEach((l,i)=>{const n=i+1;if(!inJs(n))return;
+ for(const m of l.matchAll(/window\.([A-Za-z_$][\w$]*)\s*=/g)) wins.push(n+':'+m[1]);
+ for(const m of l.matchAll(/window\[['"]([^'"]+)['"]\]/g)) wins.push(n+':['+m[1]+']');
+});
+console.log('window writes:',wins.length,wins.join(' '));

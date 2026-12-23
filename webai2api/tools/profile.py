@@ -90,6 +90,11 @@ BUILTIN_PROFILES: dict[str, ToolProfile] = {
         accept=("tag", "marker", "json"), result_budget=12000,
         tool_line_style="json", prompt_template="qwen_hermes",
     ),
+    "yuanbao": ToolProfile(
+        provider="yuanbao", format="tag", result="tag",
+        accept=("tag", "marker", "json"), result_budget=12000,
+        tool_line_style="compact",
+    ),
 }
 
 

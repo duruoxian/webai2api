@@ -1,0 +1,115 @@
+name: Contract & golden replay
+
+# 设计书 §5.4.7 回归门 / §10.2 CI 门禁（P7 D-03）：
+# - contract-replay：ubuntu + windows matrix，跑 pytest（排除 PoW）、两条 golden 回放、
+#   check_doc_refs、平台能力矩阵 --check；
+# - contract-selfcheck：每日重录自检（两条 selfcheck），确认基准不过期且回放器能抓到漂移。
+#
+# 状态：只写 yml，**未在 GitHub runner 实跑**（三平台 runner 未验证，见 06-platform-notes.md）。
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  contract-replay:
+    name: Contract replay (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # 脚本输出中文：Windows 管道默认 cp1252 会 UnicodeEncodeError，统一 utf-8
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version policy gate
+        run: python scripts/check_versions.py --strict
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install -r requirements-dev.txt
+
+      - name: JS tests (node --test)
+        # 目录形式 node --test plugin/test/ 在 Node 24 上把目录当入口模块直接
+        # MODULE_NOT_FOUND（00-audit.md:288 / 00-audit-frontend-plugin.md:710-713 实测），必须用 glob
+        run: node --test "plugin/test/*.test.mjs"
+
+      - name: Pytest (excluding PoW)
+        run: python -m pytest -q --ignore=tests/test_deepseek_pow_robust.py -k 'not pow'
+
+      - name: Golden OpenAI replay (13/13)
+        run: python tools/golden_openai/replay.py
+
+      - name: Golden Anthropic replay (12/12)
+        run: python tools/golden_anthropic/replay_golden.py
+
+      - name: Doc refs check
+        run: python scripts/check_doc_refs.py
+
+      - name: Platform capabilities check
+        run: python scripts/export_platform_capabilities.py --check > ${{ runner.temp }}/platform-capabilities.json
+
+      - name: Model catalog consistency
+        run: python scripts/check_catalog_consistency.py --check=quality,fallback
+
+      - name: Plugin offline host and release layout check
+        run: node plugin/scripts/check-plugin.mjs
+
+  contract-selfcheck:
+    name: Contract selfcheck (daily re-record)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version policy gate
+        run: python scripts/check_versions.py --strict
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install -r requirements-dev.txt
+
+      - name: Golden OpenAI selfcheck
+        run: python tools/golden_openai/selfcheck.py
+
+      - name: Golden Anthropic selfcheck
+        run: python tools/golden_anthropic/selfcheck.py

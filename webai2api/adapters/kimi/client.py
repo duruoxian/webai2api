@@ -430,9 +430,23 @@ class _ReplyState:
 
 
 class KimiWebClient:
-    def __init__(self, config: KimiConfig, logger: Logger) -> None:
+    def __init__(
+        self,
+        config: KimiConfig,
+        logger: Logger,
+        *,
+        store=None,
+        account_id: str = "",
+        on_token_refresh=None,
+    ) -> None:
         self.config = config
         self.logger = logger
+        # 续期落库（A8/W-KIMI-3）：显式注入优先；未注入时按需从已绑定的
+        # Store 解析（生产由 build_app 的 model_discovery.bind_store 提供），
+        # 不改变既有 KimiWebClient(config, logger) 构造签名默认行为。
+        self._store = store
+        self._account_id = str(account_id or "")
+        self._on_token_refresh = on_token_refresh
         # accessToken 只有 15 分钟：用 refreshToken 自动续期，续期后的 token 缓存在实例上
         self._token_lock = threading.Lock()
         self._access_token = str(getattr(config, "auth_token", "") or "")
@@ -581,6 +595,77 @@ class KimiWebClient:
             )
         return conn, resp
 
+    # ── 续期落库（A8 / W-KIMI-3）────────────────────────
+    def _persist_target(self, old_access: str = "", old_refresh: str = ""):
+        """解析落库目标 ``(store, account_id)``。
+
+        显式构造注入优先；未注入时取进程内已绑定的 Store（生产由
+        ``create_default_app`` 的 ``model_discovery.bind_store`` /
+        ``bootstrap._ready_store`` 提供），找不到则静默跳过（测试/独立使用）。
+        """
+        store = self._store
+        if store is None:
+            try:
+                from ... import model_discovery
+
+                store = model_discovery._store()
+            except Exception:  # noqa: BLE001
+                store = None
+        if store is None:
+            try:
+                from ... import bootstrap
+
+                cand = getattr(bootstrap, "_ready_store", None)
+                if cand is not None and hasattr(cand, "update_account"):
+                    store = cand
+            except Exception:  # noqa: BLE001
+                store = None
+        aid = self._account_id or str(getattr(self.config, "account_id", "") or "")
+        if store is not None and not aid:
+            aid = self._lookup_account_id(store, old_access, old_refresh)
+        return store, aid
+
+    def _lookup_account_id(self, store, old_access: str = "", old_refresh: str = "") -> str:
+        """KimiConfig 无 account_id：按旧 refresh/access token 反查账号行。"""
+        try:
+            accounts = store.list_accounts("kimi")
+        except Exception:  # noqa: BLE001
+            return ""
+        olds = {t for t in (old_refresh, old_access, self._refresh_token, self._access_token) if t}
+        for acc in accounts:
+            if (acc.get("settings_token") or "") in olds:
+                return str(acc.get("id") or "")
+            if (acc.get("auth_token") or "") in olds:
+                return str(acc.get("id") or "")
+        return ""
+
+    def _persist_tokens(self, old_access: str, old_refresh: str) -> None:
+        """把续期后的新 token 写回账号库：只写内存的话重启回退旧 token。"""
+        fields: dict = {}
+        if self._access_token and self._access_token != old_access:
+            fields["auth_token"] = self._access_token
+        if self._refresh_token and self._refresh_token != old_refresh:
+            # login_webview 把 refreshToken 存在 settings_token 列；build_config
+            # 优先读 settings_token，写回这里重启后才能接着续期。
+            fields["settings_token"] = self._refresh_token
+        if not fields:
+            return
+        cb = self._on_token_refresh or getattr(self.config, "on_token_refresh", None)
+        if callable(cb):
+            try:
+                cb(dict(fields))
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("Kimi token 续期回调失败: %s", exc)
+        store, aid = self._persist_target(old_access, old_refresh)
+        if store is None or not aid:
+            return
+        try:
+            store.update_account(aid, **fields)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "Kimi token 续期落库失败（重启可能回退旧 token）: %s", exc
+            )
+
     # ── accessToken 自动续期 ────────────────────────────
     def _valid_token(self, force: bool = False) -> str:
         """返回可用的 accessToken；过期/401 时用 refreshToken 换新的。
@@ -629,6 +714,7 @@ class KimiWebClient:
                 data = json.loads(raw.decode("utf-8"))
                 acc = str(data.get("access_token") or "")
                 ref = str(data.get("refresh_token") or "")
+                old_access, old_refresh = self._access_token, self._refresh_token
                 if acc:
                     self._access_token = acc
                     self.config.auth_token = acc
@@ -636,6 +722,9 @@ class KimiWebClient:
                     self._refresh_token = ref
                     self.config.refresh_token = ref
                 self._token_checked_at = now
+                if (acc and acc != old_access) or (ref and ref != old_refresh):
+                    # 续期落库（A8/W-KIMI-3）：只写内存的话重启回退旧 token
+                    self._persist_tokens(old_access, old_refresh)
                 if acc:
                     self.logger.info("Kimi accessToken 已自动续期")
                 return self._access_token
@@ -1309,11 +1398,14 @@ class KimiWebClient:
             }
 
         # 空正文兜底：Kimi 全系实测会把最终答案写进思考块（正文空白），
-        # content 为空时用 reasoning 顶上，保证客户端拿得到答案
+        # content 为空时用 reasoning 顶上，保证客户端拿得到答案。
+        # 工具轮禁止把思考顶成正文（W-SPI-2，对齐 chatglm:1773）：模型只想
+        # 没调工具时把英文思考当正文下发会让客户端以为本轮结束，agent 停摆。
         content, reasoning = reasoning_bridge.finalize_reasoning(
             _strip_tool_block(text),
             reasoning,
             legacy=self.config.legacy_reasoning_in_content,
+            allow_promote=not tools,
         )
         if not finish_seen:
             self.logger.warning(
@@ -1465,7 +1557,8 @@ class KimiWebClient:
                 else None
             )
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=self.config.legacy_reasoning_in_content,
+                promote_empty=not tools,
             )
             emitted_tail = ""
             visible_all = ""

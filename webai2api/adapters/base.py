@@ -8,10 +8,67 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass, field
 from logging import Logger
-from typing import Callable
+from typing import Callable, Literal
 
+from .. import credential_mode
 from ..store import Store
+
+
+ATTEMPT_BUDGET_TOTAL = 5
+
+
+class AttemptBudget:
+    """Request-wide attempt budget shared by the gateway and adapters."""
+
+    def __init__(self, total: int = ATTEMPT_BUDGET_TOTAL) -> None:
+        self.total = max(0, int(total))
+        self.attempts = 0
+        self.retry_reasons: list[str] = []
+        self._lock = threading.Lock()
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return max(0, self.total - self.attempts)
+
+    def take(self, reason: str = "") -> bool:
+        with self._lock:
+            if self.attempts >= self.total:
+                return False
+            if self.attempts:
+                self.retry_reasons.append(reason or "unknown_upstream")
+            self.attempts += 1
+            return True
+
+    def update_usage(self, base: dict) -> None:
+        with self._lock:
+            base.update(
+                attempts=self.attempts,
+                retry_reasons=list(self.retry_reasons),
+            )
+
+
+class AttemptBudgetExhausted(RuntimeError):
+    """Request-wide retry budget exhausted; not an account failure."""
+
+
+AbortStatus = Literal[
+    "stopped", "already_done", "unknown_request", "unsupported", "timeout", "error"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AbortResult:
+    """Frozen stop result shared by adapters and the gateway."""
+
+    status: AbortStatus
+    request_id: str
+    mechanism: str = ""
+    upstream_stopped: bool | None = None
+    elapsed_ms: int = 0
+    detail: str = ""
 
 COOLDOWN_SECONDS = 300
 # 限流冷却：首次 60s，连续命中翻倍，封顶 5 分钟。用户「没怎么用」却被锁
@@ -23,11 +80,63 @@ RATE_DECAY_SECONDS = 600
 
 
 def account_ready(account: dict) -> bool:
-    """账号至少要有一种可用凭证，否则选了也只会报错、白等重试。"""
-    return bool(
-        str(account.get("auth_token") or "").strip()
-        or str(account.get("cookie") or "").strip()
-    )
+    """账号是否有一份可用登录态（薄包装 `credential_mode.account_ready`）。
+
+    保持函数名与 6 处调用点不动：profile 模式（元宝 state-only）以
+    「`browser_profiles/<acc_id>` 存在 + `profile.login.ok`」为判据，
+    其它平台仍是 auth_token/cookie。
+    """
+    return credential_mode.account_ready(account)
+
+
+# 租约 TTL：relay 单轮 600s + 40s 余量（设计书 §7.9）。正常路径显式释放，
+# TTL 只作崩溃兜底。
+LEASE_TTL_S = 640.0
+
+
+class SessionBusyError(RuntimeError):
+    """409 元数据；文本以 `session_busy` 开头（网关分类只认该子串）。"""
+
+    def __init__(self, reason: str = "busy", *, same_conv: bool = False,
+                 retry_after_ms: int = 1000) -> None:
+        reason = reason if reason in ("busy", "conv_hold") else "busy"
+        super().__init__(f"session_busy: {reason}")
+        self.status_code = 409
+        self.code = "session_busy"
+        self.reason = reason
+        self.same_conv = same_conv is True
+        self.retry_after_ms = max(1, int(retry_after_ms))
+        self.headers = {"Retry-After": "1"}
+        self.payload = {
+            "error": "session_busy", "code": "session_busy", "reason": reason,
+            "same_conv": self.same_conv, "retry_after_ms": self.retry_after_ms,
+        }
+
+
+@dataclass
+class Lease:
+    """账号级在途租约（I1 强制点二）。`release()` 幂等。"""
+
+    account_id: str
+    conv_key: str = ""
+    owner: str = ""
+    expires_at: float = 0.0
+    released: bool = False
+    _on_release: Callable[[], None] | None = field(default=None, repr=False)
+
+    def expired(self, now: float | None = None) -> bool:
+        return self.released or (
+            self.expires_at > 0 and (now or time.time()) >= self.expires_at
+        )
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        callback = self._on_release
+        self._on_release = None
+        if callback is not None:
+            callback()
 
 
 def _is_rate_limited(exc: Exception) -> bool:
@@ -49,6 +158,9 @@ class AccountClient:
         self.config = config
         self.store = store
         self.cooldown_until = 0.0
+        # 最近一次该账号被冷却的失败类别（upstream_auth/rate_limited/...）；
+        # 网关据此在“全部账号冷却”时区分「重新登录」与「限流等待」。
+        self.last_failure_reason = ""
         self.rate_hits = 0
         self._rate_last = 0.0
         # ── 日请求配额：有 store 时持久化（跨重启累计、按自然日归零）──
@@ -58,6 +170,34 @@ class AccountClient:
         self._daily_base = self._load_daily()
         self._risk_last_read: dict | None = None
         self._risk_lock = threading.Lock()
+        # 在途租约（单活跃槽平台的跨请求互斥；详见 Lease / all_busy）
+        self._lease_lock = threading.Lock()
+        self._lease: Lease | None = None
+
+    def abort(self, request_id: str, *, timeout_s: float = 2.0) -> AbortResult:
+        """Stop an in-flight request, delegating to the provider client when available."""
+        fn = getattr(self.client, "abort", None)
+        if callable(fn):
+            try:
+                result = fn(request_id, timeout_s=timeout_s)
+            except TypeError:
+                result = fn(request_id)
+            if isinstance(result, AbortResult):
+                return result
+            if isinstance(result, dict):
+                return AbortResult(
+                    status=str(result.get("status") or "error"),  # type: ignore[arg-type]
+                    request_id=str(result.get("request_id") or request_id),
+                    mechanism=str(result.get("mechanism") or ""),
+                    upstream_stopped=result.get("upstream_stopped"),
+                    elapsed_ms=int(result.get("elapsed_ms") or 0),
+                    detail=str(result.get("detail") or ""),
+                )
+        return AbortResult(
+            status="unsupported",
+            request_id=str(request_id or ""),
+            mechanism="default",
+        )
 
     def _account_id(self) -> str:
         return str(self.account.get("id") or "")
@@ -92,6 +232,50 @@ class AccountClient:
         """当日请求数已达上限则不可用（limit<=0 表示不限）。"""
         return self.daily_limit > 0 and self.daily_used() >= self.daily_limit
 
+    # ── 在途租约 ──────────────────────────────────────
+    def lease(self) -> Lease | None:
+        with self._lease_lock:
+            return self._lease if self._lease and not self._lease.expired() else None
+
+    def lease_busy(self) -> bool:
+        with self._lease_lock:
+            lease = self._lease
+            if lease is None:
+                return False
+            if lease.expired():
+                self._lease = None
+                return False
+            return True
+
+    def try_lease(self, conv_key: str = "", *, owner: str = "",
+                  ttl: float = LEASE_TTL_S) -> Lease | None:
+        """拿账号租约；已被别人持有返回 None（调用方立即 409，不排队）。"""
+        with self._lease_lock:
+            current = self._lease
+            if current is not None and current.expired():
+                self._lease = None
+                current = None
+            if current is not None and not (owner and current.owner == owner):
+                return None
+            # ttl<=0 取默认 LEASE_TTL_S；显式正数按给定值（测试可用短 TTL）
+            span = float(ttl)
+            if span <= 0:
+                span = LEASE_TTL_S
+            lease = Lease(
+                account_id=self._account_id(),
+                conv_key=str(conv_key or ""),
+                owner=str(owner or ""),
+                expires_at=time.time() + span,
+            )
+            lease._on_release = lambda: self._release_lease(lease)
+            self._lease = lease
+            return lease
+
+    def _release_lease(self, lease: Lease) -> None:
+        with self._lease_lock:
+            if self._lease is lease:
+                self._lease = None
+
     def healthy(self) -> bool:
         return self.cooldown_until < time.time()
 
@@ -115,6 +299,7 @@ class AccountClient:
 
     def mark_ok(self) -> None:
         self.cooldown_until = 0.0
+        self.last_failure_reason = ""
         self.rate_hits = 0
         self._rate_last = 0.0
         self._roll_day()
@@ -286,7 +471,8 @@ class GenericClientPool:
 
     def pick(self, exclude: set[str] | None = None,
              allowed: set[str] | None = None,
-             prefer: str | None = None) -> AccountClient | None:
+             prefer: str | None = None,
+             single_active: bool = False) -> AccountClient | None:
         """轮询选一个"健康"的可用账号，可排除 / 限定范围 / 优先指定。
 
         全部处于冷却时，只有冷却快结束（≤45 秒）才勉强放行，
@@ -302,13 +488,15 @@ class GenericClientPool:
             items = [c for c in self._clients.values()
                      if c.account["id"] not in exclude and c.healthy() and enabled(c)
                      and (c.account.get("health") or "ok") != "expired"
-                     and account_ready(c.account) and not c.daily_exhausted()]
+                     and account_ready(c.account) and not c.daily_exhausted()
+                     and not (single_active and c.lease_busy())]
             if not items:
                 cooling = [c for c in self._clients.values()
                            if c.account["id"] not in exclude and enabled(c)
                            and (c.account.get("health") or "ok") != "expired"
                            and account_ready(c.account)
-                           and not c.daily_exhausted()]
+                           and not c.daily_exhausted()
+                           and not (single_active and c.lease_busy())]
                 cooling = [c for c in cooling if c.cooldown_left() <= 45]
                 items = cooling
             if allowed:
@@ -335,6 +523,21 @@ class GenericClientPool:
                         return c
             self._rr = (self._rr + 1) % len(items)
             return items[self._rr]
+
+    def all_busy(self, allowed: set[str] | None = None) -> bool:
+        """所有能服务的账号都在租用中（网关据此回 409，不进冷却、不换号）。"""
+        with self._lock:
+            self._sync()
+            items = [
+                c for c in self._clients.values()
+                if int(c.account.get("enabled", 1) or 0) != 0
+                and (c.account.get("health") or "ok") != "expired"
+                and account_ready(c.account)
+                and not c.daily_exhausted()
+            ]
+        if allowed:
+            items = [c for c in items if c.account["id"] in allowed]
+        return bool(items) and all(c.lease_busy() for c in items)
 
     def cooldowns(self) -> dict[str, int]:
         """各账号剩余冷却秒数（>0 表示正在休息）。"""

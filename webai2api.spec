@@ -79,7 +79,7 @@ hiddenimports = [
 
 a = Analysis(
     ["run.py"],
-    pathex=[],
+    pathex=[SPECPATH],
     binaries=wt_bins + _tray_bins + _cc_bins,
     datas=datas,
     hiddenimports=hiddenimports,

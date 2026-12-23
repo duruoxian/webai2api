@@ -286,6 +286,48 @@ def test_reasoning_without_complete_block_still_promoted():
     assert finish == "stop"
 
 
+def test_stream_mixed_reasoning_and_content_same_event_not_duplicated():
+    """同一 frame 同时带 THINK+RESPONSE：正文只出现一次，不能再被镜像补一遍。"""
+    events = [
+        {"_event_type": "ready"},
+        {"p": "response/fragments", "o": "APPEND", "v": [
+            {"id": "f1", "type": "THINK", "content": "英文思考"},
+            {"id": "f2", "type": "RESPONSE", "content": "中文答案"},
+        ]},
+        {"data": {"p": "response/status", "v": "FINISHED"}},
+    ]
+    c = _stub_client([events])
+    content, calls, finish = _stream_parts(
+        _parse_stream(list(c.stream_chat_completion(_payload(tools=TOOLS))))
+    )
+    assert content == "中文答案", "正文不应再追加镜像的思考"
+    assert calls == [] and finish == "stop"
+
+
+def test_stream_type_patch_think_to_response_no_duplicate_mirror():
+    """THINK 之后用补丁事件切 RESPONSE：正文进 content，思考不重复下发。"""
+    events = [
+        {"_event_type": "ready"},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"id": "f1", "type": "THINK", "content": ""}]},
+        {"v": "The user asks who I am. "},
+        {"p": "response/fragments/-1/type", "o": "SET", "v": "RESPONSE"},
+        {"v": "我是 ZCode 编码代理。"},
+        {"data": {"p": "response/status", "v": "FINISHED"}},
+    ]
+    c = _stub_client([events])
+    chunks = _parse_stream(list(c.stream_chat_completion(_payload(tools=TOOLS))))
+    content, calls, finish = _stream_parts(chunks)
+    reasoning = "".join(
+        x["choices"][0]["delta"].get("reasoning_content", "")
+        for x in chunks if x.get("choices")
+    )
+    assert reasoning.strip() == "The user asks who I am."
+    assert content == "我是 ZCode 编码代理。"
+    assert content.count("The user asks") == 0
+    assert calls == [] and finish == "stop"
+
+
 def test_nonstream_reasoning_draft_with_prose_content_not_extracted():
     """正文有实际内容时，思考里的调用是「草稿」——绝不提取（收紧版红线）。"""
     c = _stub_client([_events_normal_with_prose_and_think()])

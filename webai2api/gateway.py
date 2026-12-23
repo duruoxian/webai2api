@@ -18,6 +18,8 @@ import json
 import re
 import threading
 import time
+import uuid
+from codecs import getincrementaldecoder
 from collections import OrderedDict
 from logging import Logger
 from typing import Any
@@ -26,8 +28,22 @@ from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from .errors import (
+    allow_inplace, classify_failure, is_code_error as _is_code_error,
+    request_id_context,
+)
+from .adapters.base import (
+    ATTEMPT_BUDGET_TOTAL, AttemptBudget as SharedAttemptBudget,
+    AttemptBudgetExhausted,
+)
+from . import models_config
+from .platform_caps import effective_caps
 from .providers import DEFAULT_MODEL, PROVIDER_META, ProviderRegistry, infer_provider
 from .store import Store
+from .stream_terminal import (
+    OpenAITerminalGuard, count_terminal,
+    split_sse_events as _split_sse_events,
+)
 
 router = APIRouter()
 
@@ -97,17 +113,171 @@ def _err_code(exc: Exception | None) -> str:
 def _key_scope(row: dict) -> tuple[set[str], set[str]]:
     """Key 的可用账号 / 可用模型范围（空集合表示不限）。"""
     accounts = {str(a) for a in (row.get("accounts") or []) if str(a).strip()}
-    models = {
-        str(m).strip().lower() for m in (row.get("models") or []) if str(m).strip()
-    }
+    # Keep invalid/blank entries restrictive. Filtering them all out must not
+    # turn a nonempty stored scope into the empty (= unrestricted) scope.
+    models = {str(m).strip().lower() for m in (row.get("models") or [])}
     return accounts, models
 
 
-def _error(status: int, message: str, code: str = "invalid_request_error"):
+def _model_scope_identity(model: str, cfg: dict) -> tuple[str, str] | None:
+    raw = str(model or "").strip()
+    if not raw:
+        return None
+    resolved = models_config.resolve_model(raw)
+    records = cfg.get("models", {})
+    record = next((entry for name, entry in records.items()
+                   if str(name).lower() == resolved.lower()), None) if isinstance(records, dict) else None
+    if isinstance(record, dict) and record.get("provider"):
+        # Only actual catalog records establish alias equivalence. Do not use
+        # provider prefix inference or synthesized legacy model metadata here.
+        return str(record["provider"]), resolved.lower()
+    aliases = cfg.get("aliases", {})
+    if (resolved.lower() != raw.lower() or isinstance(aliases, dict)
+            and any(str(name).lower() == raw.lower() for name in aliases)):
+        # Configured alias cycles, malformed targets and removed models deny
+        # even an exact raw spelling; they never become passthrough grants.
+        return None
+    # Preserve explicit exact-name grants for unregistered passthrough models,
+    # without allowing prefix siblings or aliases with unknown targets.
+    return "literal", raw.lower()
+
+
+def _model_scope_allows(model: str, allowed_models) -> bool:
+    """One scope rule for listing, both request protocols and fallback hops."""
+    if not allowed_models:
+        return True
+    try:
+        cfg = models_config.load()
+        identity = _model_scope_identity(model, cfg)
+        return identity is not None and any(
+            _model_scope_identity(granted, cfg) == identity for granted in allowed_models
+        )
+    except Exception:  # noqa: BLE001
+        # A broken registry must not widen a restricted API key.
+        return False
+
+
+def _error(status: int, message: str, code: str = "invalid_request_error", *,
+           reason: str = "", headers: dict | None = None):
+    response_headers = dict(headers or {})
+    if reason:
+        response_headers["X-Webai-Reason"] = reason
+    request_id = request_id_context.get()
+    if request_id:
+        response_headers["X-Request-Id"] = request_id
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": code, "code": code}},
+        headers=response_headers,
     )
+
+
+def _valid_function_call(value: Any) -> bool:
+    return (isinstance(value, dict)
+            and isinstance(value.get("name"), str) and bool(value["name"].strip())
+            and isinstance(value.get("arguments", ""), (str, dict)))
+
+
+def _valid_message_content(content: Any, *, anthropic: bool = False,
+                           depth: int = 0) -> bool:
+    """Check bridge-consumed shapes, not provider capabilities or full schemas."""
+    if isinstance(content, str):
+        return True
+    if not isinstance(content, list) or depth > 32:
+        return False
+    for block in content:
+        # Historical OpenAI clients also send arrays of plain text parts.
+        if isinstance(block, str) and not anthropic:
+            continue
+        if not isinstance(block, dict):
+            return False
+        kind = block.get("type")
+        if not isinstance(kind, str) or not kind:
+            if not anthropic and kind is None and isinstance(
+                block.get("text", block.get("content")), str
+            ):
+                continue
+            return False
+        if kind == "text" and not isinstance(block.get("text"), str):
+            return False
+        if kind == "image_url":
+            image = block.get("image_url")
+            if not (isinstance(image, str) or isinstance(image, dict)
+                    and isinstance(image.get("url"), str)):
+                return False
+        if not anthropic:
+            continue
+        if kind in {"image", "document"} and not isinstance(block.get("source"), dict):
+            return False
+        if kind == "tool_use":
+            if (not isinstance(block.get("name"), str) or not block["name"].strip()
+                    or not isinstance(block.get("input", {}), dict)
+                    or not isinstance(block.get("id", ""), str)):
+                return False
+        if kind == "tool_result":
+            if not isinstance(block.get("tool_use_id", ""), str):
+                return False
+            result = block.get("content")
+            if result is not None and not _valid_message_content(
+                result, anthropic=True, depth=depth + 1
+            ):
+                return False
+        if kind == "thinking" and not isinstance(block.get("thinking", ""), str):
+            return False
+    return True
+
+
+def _messages_error(messages: Any, *, anthropic: bool = False) -> str | None:
+    """Reject malformed messages before fingerprinting, account selection or bridging.
+
+    Keep empty text/parts, images, tool history and legacy function messages;
+    do not enforce conversation alternation or a provider-specific block allowlist.
+    """
+    if not isinstance(messages, list) or not messages:
+        return "messages 必须为非空消息数组"
+    roles = {"user", "assistant"} if anthropic else {
+        "system", "developer", "user", "assistant", "tool", "function",
+    }
+    for index, message in enumerate(messages):
+        where = f"messages[{index}]"
+        if not isinstance(message, dict):
+            return f"{where} 必须为消息对象"
+        role = message.get("role")
+        if not isinstance(role, str) or role not in roles:
+            return f"{where}.role 无效"
+        calls = message.get("tool_calls")
+        function = message.get("function_call")
+        if not anthropic:
+            if calls is not None and (not isinstance(calls, list) or any(
+                not isinstance(call, dict) or not _valid_function_call(call.get("function"))
+                for call in calls
+            )):
+                return f"{where}.tool_calls 格式错误"
+            if function is not None and not _valid_function_call(function):
+                return f"{where}.function_call 格式错误"
+            if role == "tool" and (not isinstance(message.get("tool_call_id"), str)
+                                   or not message["tool_call_id"].strip()):
+                return f"{where}.tool_call_id 无效"
+            if role == "function" and (not isinstance(message.get("name"), str)
+                                       or not message["name"].strip()):
+                return f"{where}.name 无效"
+        content = message.get("content")
+        if content is None and not anthropic and (
+            role == "function" or role == "assistant" and (
+                calls or function or isinstance(message.get("refusal"), str)
+                or isinstance(message.get("reasoning_content"), str)
+            )
+        ):
+            continue
+        if not _valid_message_content(content, anthropic=anthropic):
+            return f"{where}.content 格式错误"
+        if anthropic and isinstance(content, list) and any(
+            block.get("type") == "tool_use" and role != "assistant"
+            or block.get("type") == "tool_result" and role != "user"
+            for block in content
+        ):
+            return f"{where} 工具内容与 role 不匹配"
+    return None
 
 
 def normalize_reasoning(payload: dict) -> None:
@@ -125,34 +295,12 @@ def normalize_reasoning(payload: dict) -> None:
             payload["reasoning_effort"] = str(eff)
 
 
-def _friendly_error(exc: Exception) -> tuple[int, str]:
-    """把上游异常翻译成中文可读提示。"""
-    if _is_code_error(exc):
-        # 代码级 bug 不冒充上游异常，直接透出真实信息便于定位
-        return 500, f"网关内部错误（{type(exc).__name__}）：{str(exc)[:200]}"
-    text = str(exc)
-    low = text.lower()
-
-    def has(*words: str) -> bool:
-        return any(w in low for w in words)
-
-    if has("refresh_token", "refresh token", "40102", "token 已过期", "重新登录"):
-        return 401, "账号凭证已失效，请到面板重新登录该账号"
-    if has("401", "unauthorized", "authentication"):
-        return 401, "账号未登录或登录已过期，请到面板重新登录"
-    if has("403", "forbidden", "risk", "风控", "verify"):
-        return 403, "账号被上游风控拦截，请稍后再试或更换账号"
-    if has("429", "rate limit", "too many", "限流", "频繁"):
-        return 429, "请求过于频繁，已被上游限流，请稍后重试"
-    if has("timeout", "timed out", "超时"):
-        return 504, "上游响应超时，请重试或换用其他模型"
-    if has("connection", "connect", "network", "网络", "unreachable", "ssl", "握手"):
-        return 503, "无法连接上游服务，请检查网络后重试"
-    if has("余额", "quota", "insufficient", "额度"):
-        return 402, "账号额度不足"
-    if has("content", "sensitive", "审核", "违规"):
-        return 400, "内容被上游审核拦截，请调整提问后重试"
-    return 502, f"上游服务异常：{text[:200]}"
+def _friendly_error(exc: Exception | None) -> tuple[int, str]:
+    """兼容旧调用面；状态码与账号策略都取自同一有序表。"""
+    if isinstance(exc, AttemptBudgetExhausted):
+        return 429, "请求重试次数已达上限，请稍后重试"
+    failure = classify_failure(exc)
+    return failure.http_status, failure.template
 
 
 def _estimate_tokens(text: str) -> int:
@@ -216,117 +364,44 @@ def _response_text(resp: dict) -> str:
     return "".join(out)
 
 
-def _is_code_error(exc: Exception | None) -> bool:
-    """网关/适配器自身的代码级异常（不是账号或上游的问题）。
-
-    这类错误换任何账号都会原样复现：冷却账号只会把整个池子冻住
-    （UnboundLocalError 级 bug 一次冻一个号），换号重试也纯属浪费——
-    正确做法是立即失败并把真实异常透给客户端。
-    """
-    return isinstance(
-        exc,
-        (
-            NameError,
-            UnboundLocalError,
-            AttributeError,
-            TypeError,
-            KeyError,
-            IndexError,
-            RecursionError,
-            ZeroDivisionError,
-            NotImplementedError,
-        ),
-    )
-
-
 def _classify_error(exc: Exception | None) -> str:
-    """把上游异常分类，决定「换号 / 冷却 / 直接失败」。"""
-    if exc is None:
-        return "unknown"
-    if _is_code_error(exc):
-        return "internal"
-    text = str(exc)
-    low = text.lower()
-
-    def has(*words: str) -> bool:
-        return any(w in low for w in words)
-
-    if has("429", "rate limit", "too many", "限流", "频繁"):
-        return "rate"
-    if has(
-        "封禁",
-        "被封",
-        "封号",
-        "封停",
-        "账号已被限制",
-        "账号异常",
-        "banned",
-        "suspended",
-    ):
-        return "banned"
-    if re.search(r"\b401\b", text) or has(
-        "unauthorized",
-        "authorization failed",
-        "40003",
-        "refresh_token",
-        "40102",
-        "token 已过期",
-        "token expired",
-        "invalid token",
-        "access token",
-        "登录",
-        "凭证",
-    ):
-        return "auth"
-    if has("content", "sensitive", "审核", "违规"):
-        return "content"
-    if has(
-        "timeout",
-        "timed out",
-        "超时",
-        "connection",
-        "connect",
-        "network",
-        "网络",
-        "unreachable",
-        "ssl",
-        "握手",
-    ):
-        return "network"
-    if re.search(r"\b5\d\d\b", text):
-        return "server"
-    return "unknown"
+    """旧字符串兼容壳，供 admin_api/health 与既有调用者继续使用。"""
+    return classify_failure(exc).legacy_kind
 
 
 def _apply_failure(registry: ProviderRegistry, ac, exc: Exception) -> str:
     """按错误类型更新账号状态，返回分类结果。"""
-    kind = _classify_error(exc)
-    if kind == "internal":
-        # 代码级 bug：不是账号的错，冷却只会把池子冻住；记 error 级日志
-        # 便于夜里第一时间发现（warning 会被淹没）。
+    if isinstance(exc, AttemptBudgetExhausted):
+        return "budget"
+    failure = classify_failure(exc)
+    kind = failure.legacy_kind
+    if kind in {"internal", "busy"}:
+        # 代码级 bug 或单活跃冲突都不是账号的健康失败；busy 不能冷却、
+        # 惩罚或触发换号，否则 I1 会退化成 502 + 账号冷却。
         logger = getattr(registry, "logger", None)
-        if logger is not None:
+        if logger is not None and kind == "internal":
             logger.error(
                 "网关内部错误（非账号/上游问题，不冷却不换号）: %s: %s",
                 type(exc).__name__,
                 exc,
             )
         return kind
-    if kind == "auth":
+    try:
+        ac.last_failure_reason = failure.reason
+    except Exception:  # noqa: BLE001
+        pass
+    if failure.auth_action == "failure":
         registry.note_auth_failure(ac.account["id"])
-        ac.mark_bad(600, exc=exc)
-    elif kind == "rate":
+    elif failure.auth_action == "ok":
         registry.note_auth_ok(ac.account["id"])
-        ac.mark_bad(exc=exc)
-    elif kind == "banned":
-        # 封禁类：mark_bad 内部按关键词给 7 天长冷却；不计 auth 失败
-        # （note_auth_failure 可能把账号在库里误禁用，封禁应保持可观察）
-        ac.mark_bad(exc=exc)
+    if failure.mark_bad:
+        if failure.cooldown_s is None:
+            # rate 指数冷却 / provider 封禁冷却仍由账号池唯一决定。
+            ac.mark_bad(exc=exc)
+        else:
+            ac.mark_bad(failure.cooldown_s, exc=exc)
     elif kind == "content":
         ac.mark_ok()
-    else:
-        registry.note_auth_ok(ac.account["id"])
-        ac.mark_bad(30, exc=exc)
     return kind
 
 
@@ -446,7 +521,352 @@ def _sticky_set(ck: str, account_id: str) -> None:
             _STICKY.popitem(last=False)
 
 
-MAX_ACCOUNT_TRIES = 5
+MAX_ACCOUNT_TRIES = ATTEMPT_BUDGET_TOTAL  # legacy public name
+AttemptBudget = SharedAttemptBudget
+
+
+def _default_model() -> str:
+    try:
+        registered = models_config.default_model("deepseek")
+    except Exception:  # noqa: BLE001
+        registered = ""
+    return str(registered or DEFAULT_MODEL)
+
+
+def _platform_caps(model: str):
+    try:
+        return effective_caps(infer_provider(model))
+    except Exception:  # noqa: BLE001
+        return effective_caps("deepseek")
+
+
+def _pick_account(registry, model: str, *, exclude=None, allowed=None,
+                  prefer=None):
+    """Pick through the registry while preserving old registry shims.
+
+    New registries receive ``single_active``.  The current ProviderRegistry in
+    the P4 worktree predates that keyword, so its provider pool is used as the
+    compatibility path and still enforces the base pool's lease filter.
+    """
+    caps = _platform_caps(model)
+    kwargs = {
+        "exclude": exclude,
+        "allowed": allowed,
+        "prefer": prefer,
+        "single_active": bool(caps.relay_single_active),
+    }
+    try:
+        return registry.pick(model, **kwargs)
+    except TypeError as exc:
+        if "single_active" not in str(exc):
+            raise
+        if not caps.relay_single_active:
+            return registry.pick(
+                model, exclude=exclude, allowed=allowed, prefer=prefer
+            )
+        pool_for_model = getattr(registry, "pool_for_model", None)
+        if not callable(pool_for_model):
+            return registry.pick(
+                model, exclude=exclude, allowed=allowed, prefer=prefer
+            )
+        pool = pool_for_model(model)
+        return pool.pick(
+            exclude=exclude, allowed=allowed, prefer=prefer, single_active=True
+        )
+
+
+def _all_busy(registry, model: str, allowed=None) -> bool:
+    caps = _platform_caps(model)
+    if not caps.relay_single_active:
+        return False
+    fn = getattr(registry, "all_busy", None)
+    if callable(fn):
+        try:
+            return bool(fn(allowed))
+        except TypeError:
+            return bool(fn())
+    try:
+        pool = registry.pool_for_model(model)
+        fn = getattr(pool, "all_busy", None)
+        return bool(fn(allowed)) if callable(fn) else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _adapter_manages_budget(ac) -> bool:
+    client = getattr(ac, "client", None)
+    return bool(getattr(client, "uses_shared_attempt_budget", False))
+
+
+def _begin_attempt(ac, budget: AttemptBudget, reason: str = "",
+                   payload: dict | None = None) -> bool:
+    """Let adapters count their own real attempts; legacy clients count here."""
+    if _adapter_manages_budget(ac):
+        if payload is not None:
+            payload["_wapi_attempt_reason"] = reason
+        return budget.remaining > 0
+    return budget.take(reason)
+
+
+def _ensure_attempt_progress(ac, budget: AttemptBudget, reason: str = "",
+                             before: int = -1) -> None:
+    """Bound adapters that failed before reaching their shared attempt hook."""
+    if _adapter_manages_budget(ac) and budget.attempts == before:
+        budget.take(reason)
+
+
+def _request_id_from(request: Request) -> str:
+    value = getattr(request.state, "request_id", "") or request_id_context.get()
+    return str(value or uuid.uuid4().hex)
+
+
+_ABORT_STATUS_LOG = {
+    # AbortResult.status → 设计书 §5.11 的 abort_status 词表
+    "stopped": "stopped",
+    "already_done": "stopped",  # 幂等成功
+    "unsupported": "stop_unsupported",
+    "timeout": "stop_timeout",
+    "unknown_request": "stop_failed",
+    "error": "stop_failed",
+}
+
+
+def _abort_quietly(ac, request_id: str, logger: Logger, *,
+                   provider: str = "", stop_before: str = "unknown") -> None:
+    started = time.perf_counter()
+    status = "unsupported"
+    elapsed = 0
+    try:
+        target = getattr(ac, "abort", None)
+        if not callable(target):
+            target = getattr(getattr(ac, "client", None), "abort", None)
+        if callable(target):
+            try:
+                result = target(request_id, timeout_s=2.0)
+            except TypeError:
+                result = target(request_id)
+            status = str(getattr(result, "status", None) or (
+                result.get("status") if isinstance(result, dict) else "error"
+            ) or "error")
+            elapsed = int(getattr(result, "elapsed_ms", 0) or (
+                result.get("elapsed_ms", 0) if isinstance(result, dict) else 0
+            ) or 0)
+    except Exception:  # noqa: BLE001
+        status = "error"
+    finally:
+        if not elapsed:
+            elapsed = int((time.perf_counter() - started) * 1000)
+        account = getattr(ac, "account", {})
+        account = account if isinstance(account, dict) else {}
+        # 「停止前上游状态 → 停止动作 → 停止后状态」三段可追溯（§5.11）。
+        # 只有上游明确接受停止（stopped/already_done）才算 closed。
+        stop_after = "closed" if status in ("stopped", "already_done") else "unknown"
+        logger.info(
+            "event=cancel request_id=%s provider=%s account_id=%s "
+            "stop_before=%s action=abort stop_after=%s "
+            "abort_status=%s abort_elapsed_ms=%d",
+            request_id,
+            provider or str(account.get("provider") or ""),
+            account.get("id", ""),
+            stop_before,
+            stop_after,
+            _ABORT_STATUS_LOG.get(status, "stop_failed"),
+            elapsed,
+        )
+
+
+def _start_abort(ac, request_id: str, logger: Logger, started: threading.Event,
+                 *, provider: str = "", stop_before: str = "unknown") -> None:
+    if started.is_set():
+        return
+    started.set()
+    threading.Thread(
+        target=_abort_quietly, args=(ac, request_id, logger),
+        kwargs={"provider": provider, "stop_before": stop_before},
+        daemon=True,
+    ).start()
+
+
+class _SSEEventBuffer:
+    """Accumulate raw chunks until complete SSE event boundaries are present.
+
+    Bytes chunks are decoded incrementally: a multi-byte UTF-8 character split
+    across two upstream chunks must not degrade into U+FFFD, otherwise the
+    in-band error observation (`_error_of_event` / `classify_failure`) loses
+    classification words such as ``额度``.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._decoder = getincrementaldecoder("utf-8")("replace")
+
+    def feed(self, chunk: str | bytes, *, final: bool = False) -> list[str]:
+        if isinstance(chunk, bytes):
+            text = self._decoder.decode(chunk, final=final)
+        else:
+            text = str(chunk)
+            if final:
+                # 流真正结束：把解码器里残留的半字符冲刷成替换字符。
+                text += self._decoder.decode(b"", final=True)
+        self._buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+        events: list[str] = []
+        while "\n\n" in self._buffer:
+            block, self._buffer = self._buffer.split("\n\n", 1)
+            events.extend(_split_sse_events(block))
+        if final and self._buffer:
+            events.extend(_split_sse_events(self._buffer))
+            self._buffer = ""
+        return events
+
+
+class _RequestBodyTooLarge(ValueError):
+    """The declared or actually received body exceeds the shared API limit."""
+
+
+async def _request_json(request: Request):
+    """Read once with a real byte limit, including chunked/false-length bodies.
+
+    The early model observer and both protocols share this result. Cache the
+    parsed JSON (or rejection), not an unbounded Request.body() copy. Stop on
+    the first crossing chunk without draining the rest of the request.
+    """
+    state = request.state
+    if getattr(state, "_wapi_body_too_large", False):
+        raise _RequestBodyTooLarge()
+    if getattr(state, "_wapi_invalid_json", False):
+        raise ValueError("invalid JSON body")
+    if hasattr(state, "_wapi_json_body"):
+        return state._wapi_json_body
+    try:
+        declared = int(request.headers.get("content-length") or "0")
+    except ValueError:
+        declared = 0
+    if declared > MAX_BODY_BYTES:
+        state._wapi_body_too_large = True
+        raise _RequestBodyTooLarge()
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY_BYTES:
+            state._wapi_body_too_large = True
+            raise _RequestBodyTooLarge()
+        body.extend(chunk)
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        state._wapi_invalid_json = True
+        raise
+    state._wapi_json_body = parsed
+    return parsed
+
+
+async def _set_early_requested_model(request: Request, internal: dict | None = None) -> str:
+    """Best-effort model for early errors; body reads obey the same byte limit."""
+    model = _default_model()
+    try:
+        parsed = internal if isinstance(internal, dict) else await _request_json(request)
+        candidate = parsed.get("model") if isinstance(parsed, dict) else None
+        if isinstance(candidate, str) and candidate.strip():
+            model = candidate.strip()
+    except Exception:  # noqa: BLE001
+        # The authenticated caller gets the cached 400/413 later without
+        # re-reading or accepting a model extracted from a partial body.
+        pass
+    request.state.requested_model = model
+    return model
+
+
+def _hop_targets(requested: str, allowed_models=None) -> list[str]:
+    from . import models_config as mc
+
+    source = mc.resolve_model(requested)
+    provider = mc.provider_for(source)
+    policy = mc.fallback_policy(provider)
+    if not policy.get("enabled"):
+        return []
+    allowed = {str(m).lower() for m in (allowed_models or ())}
+    limit = max(0, min(3, int(policy.get("max_hops") or 0)))
+    seen = {requested.lower(), source.lower()}
+    targets = []
+    for raw in mc.fallback_chain(source):
+        target = mc.resolve_model(raw)
+        low = target.lower()
+        if (not target or low in seen or not _model_scope_allows(raw, allowed)
+                or mc.is_unknown_model(target) or mc.provider_for(target) != provider
+                or mc.quality(target).get("state") == "degraded"):
+            continue
+        seen.add(low)
+        targets.append(target)
+    return targets[:limit]
+
+
+def _safe_model_header(value: object) -> str | None:
+    """Optional diagnostic header, not a restriction on JSON model IDs.
+
+    Starlette encodes header values as latin-1. Non-latin-1 or control-bearing
+    model names remain valid in requests/responses but must not break HTTP.
+    """
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return None
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+        return None
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def _model_headers(requested: str, effective: str = "") -> dict[str, str]:
+    requested = str(requested or _default_model())
+    effective = effective or requested
+    headers = {}
+    safe_model = _safe_model_header(effective)
+    if safe_model is not None:
+        headers["X-WebAI2API-Model"] = safe_model
+    if effective != requested:
+        safe_fallback = _safe_model_header(f"{requested}->{effective}")
+        if safe_fallback is not None:
+            headers["X-WebAI2API-Fallback"] = safe_fallback
+    return headers
+
+
+async def _retry_account(registry, ac, model, exc, tried, targets, allowed,
+                         want_acc, budget, payload, base, *, stream):
+    failure = classify_failure(exc)
+    caps = _platform_caps(model)
+    if (
+        want_acc
+        or caps.account_bound
+        or failure.failover == "none"
+        or not budget.remaining
+    ):
+        return None, model
+    tried.add(ac.account["id"])
+    nxt = _pick_account(registry, model, exclude=tried, allowed=allowed)
+    if nxt is None:
+        # Challenge/quota deliberately remain pool-only even though their legacy
+        # compatibility string is unknown.  Neither is an inplace/model retry.
+        can_hop = failure.legacy_kind in {"rate", "server", "network", "unknown"} and (
+            failure.reason not in {"challenge_required", "quota_exhausted"}
+        )
+        if can_hop:
+            for target in targets:
+                nxt = _pick_account(registry, target, allowed=allowed)
+                if nxt is not None:
+                    model = target
+                    payload["model"] = target
+                    tried.clear()
+                    base["model_effective"] = target
+                    base["fallback_hops"] += 1
+                    break
+        if nxt is None:
+            if not allow_inplace(failure, stream=stream):
+                return None, model
+            await asyncio.sleep(min(2 ** (budget.attempts - 1), 8))
+            nxt = ac
+    base.update(account_id=nxt.account["id"], account_name=nxt.account["name"],
+                provider=nxt.account["provider"])
+    return nxt, model
 
 
 def create_gateway_router(
@@ -465,18 +885,41 @@ def create_gateway_router(
                 _mask_key(request.headers.get("authorization", "")),
                 (request.headers.get("user-agent") or "")[:120],
             )
-            return _error(401, "缺少或无效的 API Key", "authentication_error")
+            return _error(401, "缺少或无效的 API Key", "authentication_error", reason="api_key_invalid")
+        if not row.get("enabled"):
+            return _error(403, "该 API Key 已被禁用", "permission_error", reason="key_forbidden")
         catalog = await run_in_threadpool(registry.model_catalog)
         _, allowed_models = _key_scope(row)
         if allowed_models:
             catalog = [
                 m
                 for m in catalog
-                if str(m.get("id", "")).strip().lower() in allowed_models
+                if _model_scope_allows(str(m.get("id", "")), allowed_models)
             ]
         return {"object": "list", "data": catalog}
 
-    async def _chat_core(request: Request, internal: dict | None = None):
+    async def _authenticate(request: Request):
+        key = _extract_api_key(request)
+        key_row = await run_in_threadpool(store.find_key, key) if key else None
+        model_headers = _model_headers(getattr(request.state, "requested_model", ""))
+        if not key_row:
+            logger.warning(
+                "鉴权失败 path=%s key=%s auth=%s api-key=%s ua=%s",
+                request.url.path,
+                _mask_key(key),
+                _mask_key(request.headers.get("authorization", "")),
+                _mask_key(request.headers.get("x-api-key", "") or request.headers.get("api-key", "")),
+                (request.headers.get("user-agent") or "")[:120],
+            )
+            return _error(401, "缺少或无效的 API Key", "authentication_error",
+                          reason="api_key_invalid", headers=model_headers)
+        if not key_row.get("enabled"):
+            return _error(403, "该 API Key 已被禁用", "permission_error",
+                          reason="key_forbidden", headers=model_headers)
+        return key_row
+
+    async def _chat_core(request: Request, internal: dict | None = None, *,
+                         authenticated_key: dict | None = None):
         """chat 链路的实现体。
 
         `internal` 非空表示来自 /v1/messages 的内部调用：直接复用已在内存
@@ -484,56 +927,49 @@ def create_gateway_router(
         把 body 缓存住，改写后 request.json() 仍返回旧内容（Anthropic 原始
         body），导致整条链路按错误形状跑。
         """
-        key = _extract_api_key(request)
-        key_row = await run_in_threadpool(store.find_key, key) if key else None
-        if not key_row:
-            logger.warning(
-                "鉴权失败 path=/v1/chat/completions key=%s auth=%s api-key=%s ua=%s",
-                _mask_key(key),
-                _mask_key(request.headers.get("authorization", "")),
-                _mask_key(
-                    request.headers.get("x-api-key", "")
-                    or request.headers.get("api-key", "")
-                ),
-                (request.headers.get("user-agent") or "")[:120],
-            )
-            return _error(401, "缺少或无效的 API Key", "authentication_error")
-        if not key_row.get("enabled"):
-            return _error(403, "该 API Key 已被禁用", "permission_error")
+        request.state.requested_model = _default_model()
+        key_row = authenticated_key if authenticated_key is not None else await _authenticate(request)
+        if isinstance(key_row, JSONResponse):
+            return key_row
+        await _set_early_requested_model(request, internal)
 
-        if internal is None:
-            # 体积检查必须先于读 body：request.json() 会全量进内存
-            cl = request.headers.get("content-length") or ""
-            try:
-                if cl and int(cl) > MAX_BODY_BYTES:
-                    return _error(413, f"请求体过大（上限 {MAX_BODY_BYTES // 1048576}MB）",
-                                  "request_too_large")
-            except ValueError:
-                pass
         try:
-            payload = dict(internal) if internal is not None else await request.json()
+            payload = dict(internal) if internal is not None else await _request_json(request)
+        except _RequestBodyTooLarge:
+            return _error(413, f"请求体过大（上限 {MAX_BODY_BYTES // 1048576}MB）",
+                          "request_too_large", reason="request_too_large")
         except Exception:
-            return _error(400, "请求体不是合法 JSON")
+            return _error(400, "请求体不是合法 JSON", reason="invalid_request_error")
         if not isinstance(payload, dict):
-            return _error(400, "请求体格式错误")
-        if not payload.get("messages"):
-            return _error(400, "缺少 messages 字段")
+            return _error(400, "请求体格式错误", reason="invalid_request_error")
+        message_error = _messages_error(payload.get("messages"))
+        if message_error:
+            return _error(400, message_error, reason="invalid_request_error")
 
         normalize_reasoning(payload)
-        model = payload.get("model") or DEFAULT_MODEL
+        model = str(payload.get("model") or "").strip() or _default_model()
+        # 选号、粘性指纹、适配器实际请求与记账必须使用同一个默认值。
+        # 尤其 Anthropic 转换后含 model=""，适配器不能再各自回落默认。
+        payload["model"] = model
+        request.state.requested_model = model
         stream = bool(payload.get("stream"))
         # 内部字段（下划线前缀）：仅本进程使用，translator 白名单取字段不会转发到上游。
         payload["_wapi_key_id"] = key_row["id"]
+        request_id = _request_id_from(request)
+        payload["_wapi_request_id"] = request_id
+        payload["_wapi_attempt_budget"] = AttemptBudget()
 
         allowed_accs, allowed_models = _key_scope(key_row)
-        if allowed_models and str(model).strip().lower() not in allowed_models:
-            return _error(403, f"该 API Key 无权使用模型 {model}", "permission_error")
+        if not _model_scope_allows(model, allowed_models):
+            return _error(403, f"该 API Key 无权使用模型 {model}", "permission_error", reason="key_model_denied")
 
         started = time.perf_counter()
         want_acc = request.headers.get("x-account-id", "").strip()
         if want_acc and allowed_accs and want_acc not in allowed_accs:
-            return _error(403, "该 API Key 无权使用指定账号", "permission_error")
+            return _error(403, "该 API Key 无权使用指定账号", "permission_error", reason="key_account_denied")
         conv = _conv_key(payload, key_row["id"])
+        payload["_wapi_conv_key"] = conv
+        caps = _platform_caps(str(model))
         sticky = ""
         if not want_acc:
             sticky = _sticky_get(conv)
@@ -551,14 +987,21 @@ def create_gateway_router(
             ac = (
                 registry.pick_by_id(want_acc)
                 if want_acc
-                else registry.pick(
-                    model, allowed=allowed_accs or None, prefer=sticky or None
+                else _pick_account(
+                    registry, str(model), allowed=allowed_accs or None,
+                    prefer=sticky or None,
                 )
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("选号失败: %s", exc)
-            return _error(500, "内部错误：账号池异常", "internal_error")
+            return _error(500, "内部错误：账号池异常", "internal_error", reason="pool_error")
         if ac is None:
+            if _all_busy(registry, str(model), allowed_accs or None):
+                return _error(
+                    409, "该账号正在处理另一条对话，请稍后重试",
+                    "upstream_error", reason="session_busy",
+                    headers=_model_headers(str(model)),
+                )
             # 供应商平台级停用：pick() 对停用平台吞掉 ProviderDisabledError
             # 返回 None 走到这里；先于冷却检查给出可行动的提示，避免误报
             # 「账号都在冷却中」。x-account-id 显式点名（pick_by_id）不走
@@ -568,11 +1011,43 @@ def create_gateway_router(
                 disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
                 return _error(
                     503, f"「{disp}」已在供应商处停用，可在面板重新开启",
-                    "unavailable",
+                    "unavailable", reason="provider_disabled",
                 )
             cds = registry.cooldowns()
             wait = max(cds.values()) if cds else 0
             if wait:
+                # 冷却也可能是鉴权失效（40003/401）：全部冷却账号均为鉴权
+                # 失败时，必须提示重新登录，不能误报成「429 上游限流」。
+                try:
+                    accounts_now = list(registry.available())
+                except Exception:  # noqa: BLE001
+                    accounts_now = []
+                def _cool_left(x) -> int:
+                    fn = getattr(x, "cooldown_left", None)
+                    if callable(fn):
+                        try:
+                            return int(fn())
+                        except Exception:  # noqa: BLE001
+                            return 0
+                    return 0
+
+                cooling_now = [
+                    x for x in accounts_now
+                    if _cool_left(x) > 0
+                    and str((x.account or {}).get("provider") or "") == prov_now
+                ]
+                auth_only = bool(cooling_now) and all(
+                    getattr(x, "last_failure_reason", "") in
+                    {"upstream_auth", "account_banned"}
+                    for x in cooling_now
+                )
+                if auth_only:
+                    disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
+                    return _error(
+                        401,
+                        f"「{disp}」登录已失效，请在 Magpie 里重新登录该账号",
+                        "authentication_error", reason="account_unavailable",
+                    )
                 secs = int(wait)
                 hint = (
                     f"约 {max(1, secs // 60)} 分钟后"
@@ -582,7 +1057,7 @@ def create_gateway_router(
                 return _error(
                     429,
                     f"上游限流，账号冷却中，{hint}自动恢复；也可先换用其他模型",
-                    "rate_limit_error",
+                    "rate_limit_error", reason="pool_cooling",
                 )
             # 有账号但全部过期/停用：直接说“重新登录”，别让用户以为是没加油。
             try:
@@ -599,14 +1074,14 @@ def create_gateway_router(
                 return _error(
                     401,
                     f"「{disp}」登录已失效或账号已停用，请在 Magpie 里重新登录该账号",
-                    "authentication_error",
+                    "authentication_error", reason="account_unavailable",
                 )
             msg = (
                 "该 Key 绑定的账号暂无可用，请检查账号状态"
                 if allowed_accs
                 else "没有可用的账号，请先在面板添加并启用账号"
             )
-            return _error(503, msg, "unavailable")
+            return _error(503, msg, "unavailable", reason="no_account_available")
 
         try:
             await run_in_threadpool(store.touch_key, key_row["id"])
@@ -621,15 +1096,31 @@ def create_gateway_router(
             account_name=ac.account["name"],
             provider=ac.account["provider"],
             model=model,
+            model_effective=model,
+            fallback_hops=0,
+            attempts=0,
+            retry_reasons=[],
+            request_id=request_id,
         )
+        budget = payload["_wapi_attempt_budget"]
+        targets = iter(_hop_targets(model, allowed_models)) if not want_acc else iter(())
+        effective = model
 
         if not stream:
             resp = None
             last_exc: Exception | None = None
             tried: set[str] = set()
-            for attempt in range(MAX_ACCOUNT_TRIES):
+            while _begin_attempt(
+                ac, budget, classify_failure(last_exc).reason, payload
+            ):
+                budget.update_usage(base)
+                before = budget.attempts
                 try:
                     resp = await run_in_threadpool(ac.client.chat_completion, payload)
+                    _ensure_attempt_progress(
+                        ac, budget, classify_failure(last_exc).reason, before
+                    )
+                    budget.update_usage(base)
                     ac.mark_ok()
                     registry.note_auth_ok(ac.account["id"])
                     _sticky_set(conv, ac.account["id"])
@@ -639,37 +1130,26 @@ def create_gateway_router(
                     logger.warning(
                         "非流式请求失败(账号 %s, 第%d次): %s",
                         ac.account["name"],
-                        attempt + 1,
+                        budget.attempts,
                         exc,
                     )
-                    kind = _apply_failure(registry, ac, exc)
-                    # 内容审核：换号也没用，直接返回。
-                    # internal（代码级 bug）：换号照样复现，立即失败把真实
-                    # 异常透给客户端，也不冷却账号（2026-11-01 审计）。
-                    # auth 不能 break（2026-10-29 冒烟实测抓到）：多账号池里
-                    # 各号凭证独立，A 号 token 过期不代表 B 号也死了——
-                    # 撞上死号要排除它换下一个，本次请求才能救回来；
-                    # note_auth_failure 的连续两次自动停用仍然生效。
-                    if want_acc or kind in ("content", "internal"):
-                        break
-                    tried.add(ac.account["id"])
-                    nxt = registry.pick(
-                        model, exclude=tried, allowed=allowed_accs or None
+                    _apply_failure(registry, ac, exc)
+                    # 适配器在一次 client 调用内部可能真实打开上游多次
+                    # （DeepSeek 429 重试 3 次）：失败路径同样回写真实
+                    # attempts；未到达上游 hook 就失败的 adapter 计一次，
+                    # 保证 while 预算循环不会空转到无穷。
+                    _ensure_attempt_progress(
+                        ac, budget, classify_failure(exc).reason, before
+                    )
+                    budget.update_usage(base)
+                    nxt, effective = await _retry_account(
+                        registry, ac, effective, exc, tried, targets,
+                        allowed_accs or None, want_acc, budget, payload, base,
+                        stream=False,
                     )
                     if nxt is None:
-                        if attempt + 1 >= MAX_ACCOUNT_TRIES:
-                            break
-                        # 没有别的账号：只有网络/5xx 才值得原地重试
-                        if kind not in ("network", "server"):
-                            break
-                        await asyncio.sleep(min(2**attempt, 8))
-                        continue
+                        break
                     ac = nxt
-                    base.update(
-                        account_id=ac.account["id"],
-                        account_name=ac.account["name"],
-                        provider=ac.account["provider"],
-                    )
             if resp is None:
                 try:
                     await run_in_threadpool(
@@ -684,7 +1164,9 @@ def create_gateway_router(
                 code, msg = (
                     _friendly_error(last_exc) if last_exc else (502, "上游服务异常")
                 )
-                return _error(code, msg, "upstream_error")
+                return _error(code, msg, "upstream_error",
+                              reason=classify_failure(last_exc).reason,
+                              headers=_model_headers(model))
             p, c, t = _usage_tokens_from_openai(resp)
             if not p:
                 p = _estimate_prompt(payload)
@@ -714,7 +1196,7 @@ def create_gateway_router(
                 # 对话已成功、token 已消耗：记账失败绝不能把 200 变成 500
                 #（客户端会重试导致双倍消耗；2026-11-02 审查）
                 logger.warning("非流式记账失败（响应正常返回）: %s", exc)
-            return JSONResponse(resp)
+            return JSONResponse(resp, headers=_model_headers(model, effective))
 
         # ── 流式 ──
         # 先在异步上下文里尝试拿到第一块数据，成功后再开始吐流；
@@ -732,7 +1214,10 @@ def create_gateway_router(
             allowed_accs or None,
             logger,
             conv,
+            budget=budget,
+            targets=targets,
         )
+        effective = base["model_effective"]
         ttft_ms = int((time.perf_counter() - t_pick) * 1000)
         if first_chunk is None:
             # 对齐非流式路径：全部账号失败也要记 usage_log，否则面板的
@@ -758,18 +1243,25 @@ def create_gateway_router(
                 if stream_last_exc
                 else (502, "所有可用账号均请求失败，请稍后重试")
             )
-            return _error(code, msg, "upstream_error")
+            return _error(code, msg, "upstream_error",
+                          reason=classify_failure(stream_last_exc).reason,
+                          headers=_model_headers(model))
 
         async def gen():
+            guard = OpenAITerminalGuard(provider=base["provider"], model=effective)
+            sse_events = _SSEEventBuffer()
             prompt_t = completion_t = total_t = 0
             status = "ok"
             out_parts: list[str] = []
             last_finish = ""
-            stream_err = ""  # 流内错误块（前缀成功后无法重试，只记账）
+            stream_err = ""  # 流内错误块（前缀成功后无法重试）
+            normal_eof = False
             aq: "asyncio.Queue" = asyncio.Queue()
             loop = asyncio.get_event_loop()
             _DONE = object()
             cancelled = threading.Event()
+            abort_started = threading.Event()
+            producer_done = threading.Event()
 
             def _push(item):
                 try:
@@ -779,6 +1271,10 @@ def create_gateway_router(
 
             def _producer():
                 # 继续消费「已经拿到前缀」的那个流（不要重新发起请求）。
+                # 手动线程不继承 contextvars：显式带入 request_id，续流
+                # 线程里的适配器/日志与预取阶段看到同一个 id（payload 里
+                # 的 _wapi_request_id 是同一值的另一份载体）。
+                token = request_id_context.set(request_id)
                 try:
                     for chunk in first_chunk:
                         if cancelled.is_set():
@@ -795,31 +1291,69 @@ def create_gateway_router(
                         except Exception:
                             pass
                     _push(_DONE)
+                    producer_done.set()
+                    request_id_context.reset(token)
 
             threading.Thread(target=_producer, daemon=True).start()
             try:
                 while True:
                     item = await aq.get()
                     if item is _DONE:
+                        normal_eof = True
+                        for event in sse_events.feed("", final=True):
+                            was_done = bool(guard.done_seen)
+                            guard.observe(event + "\n\n", final=False)
+                            body = event[5:].strip()
+                            if body == "[DONE]":
+                                continue
+                            try:
+                                obj = json.loads(body)
+                            except Exception:
+                                obj = None
+                            if isinstance(obj, dict) and obj.get("error") and not was_done:
+                                guard.mark_in_band_error()
+                                if not stream_err:
+                                    _apply_failure(registry, ac, RuntimeError(_error_of_event(event) or "上游流内错误"))
+                                    status = "error:upstream_stream"
+                                    stream_err = (_error_of_event(event) or "上游流内错误")[:120]
                         break
                     if isinstance(item, tuple):
+                        for event in sse_events.feed("", final=True):
+                            guard.observe(event + "\n\n", final=False)
+                        guard.observe("", final=True)
+                        if guard.terminated:
+                            status = "error:post_done"
+                            logger.warning("terminal.post_done_exception provider=%s model=%s", base["provider"], effective)
+                            break
                         status = f"error:{type(item[1]).__name__}"
-                        logger.warning("流式请求失败: %s", item[1])
+                        logger.warning("流式请求失败 request_id=%s: %s", request_id, item[1])
                         _apply_failure(registry, ac, item[1])
-                        _, msg = _friendly_error(item[1])
-                        err = {"error": {"message": msg, "type": "upstream_error"}}
-                        yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
-                        yield "data: [DONE]\n\n"
+                        failure = classify_failure(item[1])
+                        for tail in guard.at_error(
+                            failure.template, reason=failure.reason,
+                            request_id=request_id,
+                        ):
+                            yield tail
                         break
                     line = item
-                    if line.startswith("data:"):
+                    if line:
+                        # 原始 chunk 交给跨块缓冲：bytes 由增量 UTF-8 解码器
+                        # 解码（多字节字符跨 chunk 拆开时不得出现替换字符，
+                        # 否则带内错误的分类词会被观察链路丢掉）。
+                        #
                         # 拆多事件帧再逐条解析（与 _chunk_has_payload 同口径：
-                        # 上游可能把多个 data: 一次性刷进同一 chunk，整帧只
+                        # 上游可能把多个 data 一次性刷进同一 chunk，整帧只
                         # 解析一次会漏掉后续事件的 usage/finish/内容）。
-                        # 所有事件统一解析再分流。此前用 `"usage" in line`
-                        # 子串预分流：正文/错误文案里带 "usage" 字样的块会
-                        # 走错分支（2026-10-30 审计遗留，2026-11-02 修复）。
-                        for ev in _split_sse_events(line):
+                        # guard 接收原始 chunk，只有完整 SSE 事件才推进终止状态；
+                        # 跨 chunk 的 data: [DO + NE] 必须在第二块拼成后才观察。
+                        # 解析统计使用同一跨 chunk buffer，不能把半帧当坏 JSON。
+                        events = sse_events.feed(line)
+                        for ev in events:
+                            was_done = bool(guard.done_seen)
+                            guard.observe(ev + "\n\n", final=False)
+                            # 所有事件统一解析再分流。此前用 `"usage" in line`
+                            # 子串预分流：正文/错误文案里带 "usage" 字样的块会
+                            # 走错分支（2026-10-30 审计遗留，2026-11-02 修复）。
                             body = ev[5:].strip()
                             obj = None
                             if body and body != "[DONE]":
@@ -832,13 +1366,14 @@ def create_gateway_router(
                             # 流内（前缀成功之后）的错误块：不可重试（已在
                             # 下发），但必须记账并给账号冷却，不能当成功
                             if obj.get("error"):
-                                emsg = str(
-                                    (obj["error"] or {}).get("message")
-                                    or "上游流内错误"
-                                )
-                                status = "error:upstream_stream"
-                                stream_err = emsg[:120]
-                                logger.warning("流内上游错误块: %s", emsg)
+                                emsg = _error_of_event(ev) or "上游流内错误"
+                                guard.mark_in_band_error()
+                                if not was_done:
+                                    if not stream_err:
+                                        _apply_failure(registry, ac, RuntimeError(emsg))
+                                    status = "error:upstream_stream"
+                                    stream_err = emsg[:120]
+                                logger.warning("流内上游错误块 request_id=%s", request_id)
                             u = obj.get("usage")
                             if isinstance(u, dict) and u:
                                 prompt_t = int(u.get("prompt_tokens") or prompt_t)
@@ -862,6 +1397,9 @@ def create_gateway_router(
                                     if ch.get("finish_reason"):
                                         last_finish = str(ch["finish_reason"])
                     yield line
+                if normal_eof:
+                    for tail in guard.at_eof():
+                        yield tail
             except (asyncio.CancelledError, GeneratorExit):
                 # 客户端断开：通知上游线程停止拉取，避免继续消耗额度。
                 # 两条断开路径都要接：任务被取消时在 await 点抛 CancelledError；
@@ -869,9 +1407,24 @@ def create_gateway_router(
                 # GeneratorExit——此前只捕前者，断开没被发现，producer 会把
                 # 上游流拉完（白耗额度）且 status 记成 ok（2026-11-02 审查）。
                 cancelled.set()
+                # 停止前上游状态：DONE 已观察/生产者已收尾 = closed，否则仍在
+                # streaming（设计书 §5.11 要求「停止前 → 动作 → 停止后」可追溯）。
+                stop_before = (
+                    "closed"
+                    if (normal_eof or guard.terminated or producer_done.is_set())
+                    else "streaming"
+                )
+                _start_abort(
+                    ac, request_id, logger, abort_started,
+                    provider=str(base.get("provider") or ""),
+                    stop_before=stop_before,
+                )
                 status = "cancelled"
                 raise
             finally:
+                if status != "cancelled" and not abort_started.is_set():
+                    # 正常/异常收尾不触发 abort；重复取消也由 Event 保证幂等。
+                    pass
                 # 上游没给 usage 时用估算兜底，保证面板/客户端都有数
                 if not prompt_t:
                     prompt_t = _estimate_prompt(payload)
@@ -915,7 +1468,8 @@ def create_gateway_router(
                     except Exception:
                         pass
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers=_model_headers(model, effective))
 
     @router.post("/v1/chat/completions")
     async def chat_completions(request: Request):
@@ -935,44 +1489,71 @@ def create_gateway_router(
             openai_to_anthropic,
         )
 
-        # Anthropic 用 x-api-key 鉴权（_extract_api_key 已兼容），同时
-        # 接受 Authorization Bearer——两种客户端习惯都照顾。
-        if not _extract_api_key(request):
+        def convert_error(resp):
+            try:
+                data = json.loads(resp.body)
+            except Exception:
+                data = {}
+            oai = data.get("error") or {}
+            err_type = str(oai.get("type") or "api_error")
+            if resp.status_code == 401:
+                err_type = "authentication_error"
+            elif resp.status_code == 429:
+                err_type = "rate_limit_error"
+            elif resp.status_code == 403:
+                err_type = "permission_error"
+            elif err_type == "upstream_error":
+                err_type = "api_error"
             status, content = anthropic_error(
-                401, "authentication_error", "缺少或无效的 API Key"
+                resp.status_code, normalize_error_type(err_type),
+                str(oai.get("message") or "上游错误"),
             )
-            return JSONResponse(status_code=status, content=content)
+            return JSONResponse(status_code=status, content=content,
+                                headers={k: v for k, v in resp.headers.items()
+                                         if k.lower().startswith("x-")})
 
-        # 体积检查必须先于读 body（与 /v1/chat/completions 同口径）——
-        # 此前 413 只包在 _chat_core 的 external 分支里，Anthropic 路径
-        # 恒走 internal 分支，未认证 POST 可无限大 body 全量进内存
-        cl = request.headers.get("content-length") or ""
+        # 同 OpenAI：无效/缺失 Key 优先 401 且完全不读 body；只有通过
+        # 鉴权才安全提取模型与解析 JSON，超限回 413，不重复读取 body。
+        request.state.requested_model = _default_model()
+        key_row = await _authenticate(request)
+        if isinstance(key_row, JSONResponse):
+            return convert_error(key_row)
+        await _set_early_requested_model(request)
         try:
-            if cl and int(cl) > MAX_BODY_BYTES:
-                status, content = anthropic_error(
-                    413, "request_too_large",
-                    f"请求体过大（上限 {MAX_BODY_BYTES // 1048576}MB）",
-                )
-                return JSONResponse(status_code=status, content=content)
-        except ValueError:
-            pass
-
-        try:
-            abody = await request.json()
+            abody = await _request_json(request)
+        except _RequestBodyTooLarge:
+            status, content = anthropic_error(
+                413, "request_too_large",
+                f"请求体过大（上限 {MAX_BODY_BYTES // 1048576}MB）",
+            )
+            return JSONResponse(status_code=status, content=content,
+                                headers={"X-Webai-Reason": "request_too_large"})
         except Exception:
             status, content = anthropic_error(
                 400, "invalid_request_error", "请求体不是合法 JSON"
             )
-            return JSONResponse(status_code=status, content=content)
-        if not isinstance(abody, dict) or not abody.get("messages"):
+            return JSONResponse(status_code=status, content=content,
+                                headers={"X-Webai-Reason": "invalid_request_error"})
+        message_error = (_messages_error(abody.get("messages"), anthropic=True)
+                         if isinstance(abody, dict) else "请求体格式错误")
+        if isinstance(abody, dict) and "messages" not in abody:
+            message_error = "缺少 messages 字段"
+        if not message_error and abody.get("system") is not None and not _valid_message_content(
+            abody["system"], anthropic=True
+        ):
+            message_error = "system 格式错误"
+        if message_error:
             status, content = anthropic_error(
-                400, "invalid_request_error", "缺少 messages 字段"
+                400, "invalid_request_error", message_error
             )
-            return JSONResponse(status_code=status, content=content)
+            return JSONResponse(status_code=status, content=content,
+                                headers={"X-Webai-Reason": "invalid_request_error"})
 
         payload = anthropic_to_openai(abody)
         payload["_wapi_key_id"] = ""  # 占位：chat_completions 会写入真实值
-        model = payload.get("model") or DEFAULT_MODEL
+        model = str(payload.get("model") or "").strip() or _default_model()
+        payload["model"] = model
+        request.state.requested_model = model
         want_stream = bool(payload.get("stream"))
         # Anthropic 的 system 已由 anthropic_to_openai 转成 messages[0]；
         # 只有当转换结果里确实没有任何 system 消息时才补占位——
@@ -993,38 +1574,22 @@ def create_gateway_router(
 
         # 复用 chat 链路的全部实现（鉴权/额度/选号/重试/用量）：payload 直接
         # 以内存交接，不经过 request body（见 _chat_core 的说明）。
-        resp = await _chat_core(request, payload)
+        resp = await _chat_core(request, payload, authenticated_key=key_row)
 
         # 错误（鉴权/额度/选号/上游）统一转 Anthropic 错误格式
         if resp.status_code != 200:
-            try:
-                data = json.loads(resp.body)
-            except Exception:
-                data = {}
-            oai = data.get("error") or {}
-            err_type = str(oai.get("type") or "api_error")
-            if resp.status_code == 401:
-                err_type = "authentication_error"
-            elif resp.status_code == 429:
-                err_type = "rate_limit_error"
-            elif resp.status_code == 403:
-                err_type = "permission_error"
-            elif err_type == "upstream_error":
-                err_type = "api_error"
-            aerr = anthropic_error(
-                resp.status_code,
-                normalize_error_type(err_type),
-                str(oai.get("message") or "上游错误"),
-            )
-            return JSONResponse(status_code=aerr[0], content=aerr[1])
+            return convert_error(resp)
 
+        response_headers = {k: v for k, v in resp.headers.items()
+                            if k.lower().startswith("x-")}
+        effective = resp.headers.get("X-WebAI2API-Model", model)
         if not want_stream:
             data = json.loads(resp.body)
-            return JSONResponse(openai_to_anthropic(data, model))
+            return JSONResponse(openai_to_anthropic(data, effective), headers=response_headers)
 
         # 流式：把 OpenAI SSE 块流翻译成 Anthropic 事件流
         async def agen():
-            tr = AnthropicStreamTranslator(model)
+            tr = AnthropicStreamTranslator(effective, provider=infer_provider(effective))
             try:
                 async for line in _iter_sse_lines(resp):
                     body_txt = line[5:].strip()
@@ -1038,6 +1603,12 @@ def create_gateway_router(
                         yield ev
                 for ev in tr.finish():
                     yield ev
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except Exception:
+                # S7: observation only; no synthetic frames after inner abort.
+                tr.terminal.stream_aborted()
+                raise
             finally:
                 # 外层被客户端断开（GeneratorExit）时显式关闭内层生成器：
                 # 否则内层 gen 悬在 yield 点等 GC，用量记账延迟且断开可能
@@ -1049,28 +1620,40 @@ def create_gateway_router(
                     except Exception:  # noqa: BLE001
                         pass
 
-        return StreamingResponse(agen(), media_type="text/event-stream")
+        return StreamingResponse(agen(), media_type="text/event-stream",
+                                 headers=response_headers)
 
     return router
 
 
 async def _stream_with_retry(
-    registry, store, payload, model, ac, base, want_acc, allowed, logger, conv=""
+    registry, store, payload, model, ac, base, want_acc, allowed, logger, conv="",
+    *, budget=None, targets=None,
 ):
     """流式请求：先取到第一块「有内容」的数据，失败则换账号重试。
 
     注意：客户端生成器一开始只发一个空的 role chunk，所以不能拿第一块就判定成功，
     必须等到真正有 content / reasoning / tool_calls 的块，才能确认上游正常。
     """
+    budget = budget if budget is not None else AttemptBudget()
+    targets = targets if targets is not None else iter(())
+    base.setdefault("model_effective", model)
+    base.setdefault("fallback_hops", 0)
     tried: set[str] = set()
     last_exc: Exception | None = None
-    for attempt in range(MAX_ACCOUNT_TRIES):
+    while _begin_attempt(ac, budget, classify_failure(last_exc).reason, payload):
+        budget.update_usage(base)
         it = None
+        before = budget.attempts
         try:
             it = ac.client.stream_chat_completion(payload)
             prefix = await run_in_threadpool(_take_until_content, it)
             if prefix is None:
                 raise RuntimeError("上游未返回任何内容")
+            _ensure_attempt_progress(
+                ac, budget, classify_failure(last_exc).reason, before
+            )
+            budget.update_usage(base)
             ac.mark_ok()
             registry.note_auth_ok(ac.account["id"])
             _sticky_set(conv, ac.account["id"])
@@ -1089,57 +1672,28 @@ async def _stream_with_retry(
             logger.warning(
                 "流式请求失败(账号 %s, 第%d次): %s",
                 ac.account["name"],
-                attempt + 1,
+                budget.attempts,
                 exc,
             )
-            kind = _apply_failure(registry, ac, exc)
-            # internal（代码级 bug）立即失败：换号照样复现，把真实异常透给
-            # 客户端；auth 不能 break（2026-10-29 冒烟实测抓到）：多账号池
-            # 各号凭证独立，死号要排除换下一个；连续两次鉴权失败自动停用。
-            if want_acc or kind in ("content", "internal"):
-                break
-            tried.add(ac.account["id"])
-            nxt = registry.pick(model, exclude=tried, allowed=allowed)
-            if nxt is None:
-                if attempt + 1 >= MAX_ACCOUNT_TRIES:
-                    break
-                if kind not in ("network", "server", "unknown"):
-                    break
-                await asyncio.sleep(min(2**attempt, 8))
-                continue
-            ac = nxt
-            base.update(
-                account_id=ac.account["id"],
-                account_name=ac.account["name"],
-                provider=ac.account["provider"],
+            _apply_failure(registry, ac, exc)
+            # 同非流式：适配器内部真实打开的上游次数必须落回 usage，
+            # 未消耗预算的失败也计入，保证总打开次数 ≤ 5。
+            _ensure_attempt_progress(
+                ac, budget, classify_failure(exc).reason, before
             )
+            budget.update_usage(base)
+            nxt, model = await _retry_account(
+                registry, ac, model, exc, tried, targets, allowed, want_acc,
+                budget, payload, base, stream=True,
+            )
+            if nxt is None:
+                break
+            ac = nxt
     if last_exc:
         logger.warning("流式请求最终失败: %s", last_exc)
     # 最后一次异常一并返回：全失败路径的 usage_log/错误提示要用真实原因
     # （此前引用外层未绑定的 last_exc 直接 NameError——2026-11-01 审计）
     return None, ac, base, last_exc
-
-
-def _split_sse_events(line: str) -> list[str]:
-    """把一个流片段拆成若干条完整 SSE 事件（每条一行）。
-
-    上游可能把多个 `data: {...}` 一次性刷进同一个 chunk；若整段只解析第一条，
-    后续的 tool_calls / finish_reason 会被静默丢掉（Anthropic 端点收不到
-    工具调用与结束原因，表现为「回填后再调一次工具」）。
-    """
-    if not isinstance(line, str):
-        line = line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line)
-    out: list[str] = []
-    for raw in line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        raw = raw.strip()
-        if not raw:
-            continue
-        if raw.startswith("data:"):
-            out.append(raw)
-        elif out:
-            # 多行 data 的续行（SSE 规范），拼回上一条
-            out[-1] = out[-1] + "\n" + raw
-    return out
 
 
 async def _iter_sse_lines(resp):
@@ -1230,24 +1784,33 @@ def _take_until_content(it, limit: int = 200):
       正常预算），但必须有独立上限，否则心跳-only 的挂死流会在这个
       线程池调用里无限循环、prefix 无界增长。
     """
-    prefix: list[str] = []
+    prefix: list[str | bytes] = []
+    events = _SSEEventBuffer()
     seen = 0
     keepalives = 0
     while seen < limit and keepalives < _KEEPALIVE_BUDGET:
         try:
             line = next(it)
         except StopIteration:
+            for event in events.feed("", final=True):
+                err = _error_of_event(event)
+                if err:
+                    raise RuntimeError(f"上游流内错误: {err}")
             return prefix or None
-        err = _error_of_event(line)
-        if err:
-            raise RuntimeError(f"上游流内错误: {err}")
+        complete = events.feed(line)
+        for event in complete:
+            err = _error_of_event(event)
+            if err:
+                raise RuntimeError(f"上游流内错误: {err}")
         prefix.append(line)
-        if _chunk_has_payload(line):
+        if any(_event_has_payload(event) for event in complete):
             return prefix
-        if line.startswith(":"):
+        if line.startswith(b":" if isinstance(line, bytes) else ":"):
             keepalives += 1
         else:
             seen += 1
+    if keepalives >= _KEEPALIVE_BUDGET:
+        count_terminal("keepalive_only")
     return prefix or None
 
 

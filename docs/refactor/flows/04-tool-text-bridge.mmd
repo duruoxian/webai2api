@@ -1,0 +1,34 @@
+flowchart TD
+  ST(["请求进入适配器<br/>messages + tools + tool_choice"]) --> ACT{"tools 非空且 tool_choice 不是 none？"}
+  ACT -->|"否"| OFF["整层旁路，正文照原样<br/>pipeline.py:65-74"]
+  ACT -->|"是"| FT{"首轮 或 inject_scope=request？"}
+  FT -->|"是"| INJ["注入完整工具清单<br/>prompts.py:203-235"]
+  FT -->|"否"| RES["只回填本轮增量<br/>tool_bridge.py:618-676"]
+  INJ --> FEED["流式喂入<br/>pipeline.py:113-130"]
+  RES --> FEED
+  FEED --> OPEN{"出现可识别 opener？"}
+  OPEN -->|"否"| PASS["正文放行，只回扣「最长 opener 长度」的尾巴<br/>tool_bridge.py:1348-1357"]
+  OPEN -->|"是"| HOLD["opener 起全部扣住<br/>tool_bridge.py:1337-1347"]
+  PASS --> DONE{"流结束"}
+  HOLD --> DONE
+  DONE --> NAT{"平台给了原生 tool_calls？"}
+  NAT -->|"是 · 智谱 part / DeepSeek 内核"| WHITE["白名单过滤 + 名字归一<br/>tool_bridge.py:1038-1074 / 237-258"]
+  NAT -->|"否"| PARSE["DSML → tag → marker → 裸 JSON 兜底<br/>tool_bridge.py:1077-1120"]
+  PARSE --> GOT{"解析出调用？"}
+  GOT -->|"否"| FORCE{"tool_choice=required？"}
+  FORCE -->|"是"| NUDGE["required_nudge 强推一次<br/>tool_bridge.py:1275-1294"]
+  NUDGE -->|"新一轮上游请求"| FEED
+  FORCE -->|"否"| PLAIN["按纯文本结束，剥残留标记<br/>pipeline.py:174-191"]
+  GOT -->|"是"| WHITE
+  WHITE --> LOST{"有清单外的名字？"}
+  LOST -->|"是"| STRAY["stray_nudge 指出错名后重发<br/>tool_bridge.py:1178-1205"]
+  STRAY -->|"新一轮上游请求"| FEED
+  LOST -->|"否"| MISS{"必填参数齐全？"}
+  MISS -->|"否"| HEAL["retry_hint 自愈一次<br/>tool_bridge.py:1590-1641 / pipeline.py:152-160"]
+  HEAL -->|"新一轮上游请求"| FEED
+  MISS -->|"是"| OUT["下发标准 tool_calls<br/>finish_reason=tool_calls"]
+  OUT --> EXEC["客户端执行工具"]
+  EXEC --> TOOL["role=tool 结果按预算截断<br/>tool_bridge.py:275-298"]
+  TOOL --> RES
+  OFF --> PLAIN2(["正文直接下发"])
+  PLAIN --> PLAIN2

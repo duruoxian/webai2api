@@ -12,7 +12,15 @@ dist/
 
 # 运行时/敏感文件
 data/
-/tools/
+data-e2e/
+*.db-wal
+*.db-shm
+/.zcode/
+/artifacts/
+# tools/ 只忽略产物与密钥，golden 回放器必须入库（P0 B1）
+/tools/shots/
+/tools/public_key.txt
+/tools/*.log
 *.db
 # 账号库备份（含凭证），绝不入库
 installed_db_backup_*.zip

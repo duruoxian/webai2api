@@ -15,7 +15,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from .providers import DEFAULT_LIMITS, infer_provider, model_capabilities
+from .providers import infer_provider, model_capabilities, model_limits
 
 
 def _prune_opencode_backups(path: Path, keep: int = 10) -> None:
@@ -131,7 +131,7 @@ def _build_opencode_snippet(host: str, key: str, models: list[str]) -> str:
         caps = model_capabilities(mid)
         reasoning = "true" if caps["reasoning"]["supported"] else "false"
         vision = json.dumps(caps["input"], separators=(",", ":"))
-        lim = DEFAULT_LIMITS.get(prov, DEFAULT_LIMITS["deepseek"])
+        lim = model_limits(mid)
         ctx, out = lim["context"], lim["output"]
         tiers: list[tuple[str, str]] = []
         if prov == "chatglm":
