@@ -395,6 +395,49 @@ def test_only_confirmed_unchanged_state_is_cleared(relay_control, monkeypatch):
     cleared.assert_not_called()
 
 
+@pytest.mark.parametrize("owner", ["manager", "relay"])
+def test_owned_child_wait_reaps_without_pid_probe(monkeypatch, owner):
+    from webai2api.browser_session import manager
+    from webai2api import relay_control as control
+
+    module = manager if owner == "manager" else control
+    clock = Clock()
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        time=clock.monotonic, monotonic=clock.monotonic, sleep=clock.sleep))
+    probe = Mock(return_value=True)  # A POSIX zombie still has a live PID.
+    monkeypatch.setattr(module, "pid_alive", probe)
+    child = SimpleNamespace(pid=987654, poll=Mock(side_effect=[None, 0]))
+    if owner == "manager":
+        host = manager.BrowserSessionHost(kind="yuanbao", store=object(), driver=object())
+        host._proc = child
+        alive = host._wait_exit(child.pid, 1.0)
+    else:
+        alive = control._wait_exit(child.pid, 1.0, child)
+    assert alive is False
+    probe.assert_not_called()
+    assert clock.now < 1.0
+
+
+@pytest.mark.parametrize("owned_pid", [None, 987655])
+def test_host_unowned_live_pid_is_not_killed_or_forgotten(monkeypatch, owned_pid):
+    from webai2api.browser_session import manager
+
+    host = manager.BrowserSessionHost(kind="yuanbao", store=object(), driver=object())
+    child = SimpleNamespace(pid=owned_pid, poll=Mock())
+    host._proc = child if owned_pid is not None else None
+    monkeypatch.setattr(manager.state, "read_state", lambda *a: {"pid": 987654})
+    monkeypatch.setattr(manager, "pid_alive", lambda *a: True)
+    kill = Mock()
+    cleared = Mock()
+    monkeypatch.setattr(manager.procs, "kill_tree", kill)
+    monkeypatch.setattr(manager.state, "clear_state", cleared)
+    monkeypatch.setattr(host, "_wait_exit", lambda *a: True)
+    assert host.stop("offline-acc", timeout=0) is False
+    kill.assert_not_called()
+    cleared.assert_not_called()
+    child.poll.assert_not_called()
+
+
 def test_force_fallback_requires_owned_process_handle_and_wait(relay_control, monkeypatch):
     state = {"pid": 987654, "port": 12345, "token": "offline-token", "provider": "qwen"}
     monkeypatch.setattr(relay_control.relay_state, "read_state", lambda *a: dict(state))
@@ -588,6 +631,7 @@ def test_success_publishes_retry_port_then_removes_only_own_publication(
 def test_desktop_tray_external_stop_closes_existing_icon(run_module, monkeypatch):
     import webai2api.tray as tray
 
+    monkeypatch.setattr(run_module, "os", SimpleNamespace(name="nt"))
     stop = threading.Event()
     stop.set()
     icon = SimpleNamespace(stop=Mock(), run=Mock())

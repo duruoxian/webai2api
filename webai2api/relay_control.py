@@ -69,16 +69,18 @@ def _shutdown(port: int, token: str) -> bool:
         connection.close()
 
 
-def _wait_exit(pid: int, timeout: float) -> bool:
-    """Return whether the recorded PID is still alive (unknown means alive)."""
+def _wait_exit(pid: int, timeout: float, child=None) -> bool:
+    """Reap a matching owned child; otherwise probe the PID (unknown is alive)."""
     if pid <= 0:
         return False
+    alive = (lambda: child.poll() is None) if (
+        child is not None and child.pid == pid) else (lambda: pid_alive(pid))
     deadline = time.monotonic() + max(0.0, float(timeout))
     while time.monotonic() < deadline:
-        if not pid_alive(pid):
+        if not alive():
             return False
-        time.sleep(0.1)
-    return pid_alive(pid)
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    return alive()
 
 
 def _terminate_child(process, timeout: float) -> bool:
@@ -129,7 +131,7 @@ def stop_relay(provider: str, acc_id: str, timeout: float = 10.0,
         requested = _shutdown(port, token)
     if not wait_exit:
         return child_exited or requested
-    alive = False if child_exited else _wait_exit(pid, timeout)
+    alive = False if child_exited else _wait_exit(pid, timeout, child)
     if alive and child is not None:
         alive = not _terminate_child(child, timeout)
     if alive:

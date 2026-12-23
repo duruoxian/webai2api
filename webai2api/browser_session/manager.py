@@ -366,8 +366,9 @@ class BrowserSessionHost:
             return True
         alive = self._wait_exit(pid, timeout)
         if alive and pid:
-            if pid == os.getpid():
-                return False  # 绝不对自己/调用方进程树执行 kill
+            child = self._proc
+            if pid == os.getpid() or child is None or child.pid != pid:
+                return False  # 状态 PID 不授予终止未拥有进程的权限
             procs.kill_tree(pid, timeout=max(1.0, min(5.0, timeout)))
             alive = self._wait_exit(pid, 2.0)
         if alive:
@@ -375,17 +376,19 @@ class BrowserSessionHost:
         state.clear_state(acc_id)
         return True
 
-    @staticmethod
-    def _wait_exit(pid: int, timeout: float) -> bool:
-        """等 pid 退出；返回是否仍存活。pid<=0 视为已退出。"""
+    def _wait_exit(self, pid: int, timeout: float) -> bool:
+        """等退出并回收匹配的自有子进程；未拥有的 PID 仍按存活探测。"""
         if pid <= 0:
             return False
-        deadline = time.time() + max(0.0, float(timeout))
-        while time.time() < deadline:
-            if not pid_alive(pid):
+        child = self._proc
+        alive = (lambda: child.poll() is None) if (
+            child is not None and child.pid == pid) else (lambda: pid_alive(pid))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            if not alive():
                 return False
-            time.sleep(0.1)
-        return pid_alive(pid)
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        return alive()
 
     def stop_all(self) -> None:
         """只停本 kind 的实例（`/shutdown` 后等退出）。"""

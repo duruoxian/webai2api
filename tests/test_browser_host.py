@@ -603,24 +603,33 @@ srv.serve_forever()
 """
 
 
-def test_ensure_and_stop_wait_for_a_real_child_exit(_isolated_data_dir):
+def test_ensure_and_stop_wait_for_a_real_child_exit(_isolated_data_dir, monkeypatch):
+    monkeypatch.delenv("WAPI_PLATFORM_BACKEND", raising=False)
     state_path = relay_state.state_path("acc-9")
     stub_token = "stub-token-" + "y" * 32
 
     def cmd_factory(acc_id, quiet):
-        return [sys.executable, "-c", CHILD_STUB, str(state_path), stub_token]
+        # Windows venv launchers have a different PID from the interpreter.
+        return [sys._base_executable, "-c", CHILD_STUB, str(state_path), stub_token]
 
     host = BrowserSessionHost(kind="yuanbao", driver=FakeDriver(),
                               cmd_factory=cmd_factory)
-    port = host.ensure("acc-9", timeout=20.0)
-    assert port > 0
-    written = relay_state.read_state("acc-9")
-    assert written["pid"] != os.getpid()
-    assert BrowserSessionHost.health(port, stub_token)["ok"] is True
-    assert host.stop("acc-9", timeout=10.0) is True
-    assert not relay_state.read_state("acc-9")
-    # 再停一次：没有状态文件即视为已停止
-    assert host.stop("acc-9", timeout=2.0) is True
+    try:
+        port = host.ensure("acc-9", timeout=20.0)
+        assert port > 0
+        written = relay_state.read_state("acc-9")
+        assert written["pid"] != os.getpid()
+        assert BrowserSessionHost.health(port, stub_token)["ok"] is True
+        assert host.stop("acc-9", timeout=10.0) is True
+        assert host._proc.returncode is not None
+        assert not relay_state.read_state("acc-9")
+        # 再停一次：没有状态文件即视为已停止
+        assert host.stop("acc-9", timeout=2.0) is True
+    finally:
+        if host._proc is not None:
+            if host._proc.poll() is None:
+                host._proc.kill()
+            host._proc.wait(timeout=5)
 
 
 # ── drivers ────────────────────────────────────────────
@@ -753,23 +762,26 @@ def test_relay_control_stop_waits_for_real_child(_isolated_data_dir):
 
     acc = "acc-rl"
     stub_token = "stub-token-" + "z" * 32
+    # Run the interpreter directly, not the Windows venv launcher.
     proc = subprocess.Popen(
-        [sys.executable, "-c", CHILD_STUB,
+        [sys._base_executable, "-c", CHILD_STUB,
          str(relay_state.state_path(acc)), stub_token],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
+        relay_control.register_child(acc, proc)
         for _ in range(100):
             time.sleep(0.05)
             if relay_state.read_state(acc):
                 break
         assert relay_control.relay_alive("yuanbao", acc) is True
         assert relay_control.stop_relay("yuanbao", acc, timeout=10.0) is True
+        assert proc.returncode is not None
         assert relay_state.read_state(acc) == {}
-        proc.wait(5)
     finally:
         if proc.poll() is None:
             proc.kill()
+        proc.wait(timeout=5)
 
 
 # ── spike harness：默认只出计划 ────────────────────────

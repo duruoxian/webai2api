@@ -48,7 +48,7 @@ v1.0 有 216 处 `path:line` 引用、165 个不同路径。v1.1 采用「单一
 
 - **R-1（唯一解析）**：每个反引号内的 `path[:line]` 必须解析到 `git ls-files` 中恰好 1 个被跟踪文件（排除 `dist/`、`plugin/bin/`、`.venv`）；命中 0 个（不存在）或 ≥2 个（同名歧义）都算缺陷。
 - **R-2（适配器省略约定）**：`webai2api/adapters/` 下默认省略前缀书成 `<provider>/<file>.py` 或 adapters 根下文件名。basename 重名实测：`client.py`=5、`config.py`=6、`pool.py`=6、`__init__.py`=11（禁止裸写）；`base.py`/`tool_bridge.py`/`reasoning_bridge.py`/`transport.py` 及 `webai2api/` 顶层模块各 1（允许裸写）。
-- **R-3（行号区间）**：上界 ≤ 文件实际行数；起始行不得是空行（v1.0 曾命中 `tray.py` 与 `autostart.py`，v1.1 已修正为 `tray.py:86-97`、`autostart.py:22-23`）；跨函数的两个事实拆成两个引用。
+- **R-3（行号区间）**：上界 ≤ 文件实际行数；起始行不得是空行（v1.0 曾命中 `tray.py` 与 `autostart.py`，v1.1 已修正为 `webai2api/tray.py:86-97`、`webai2api/autostart.py:22-23`）；跨函数的两个事实拆成两个引用。
 - **R-4（豁免清单）**：`data/models.json`、`latest.json`、`internal-token`、`webai2api/yuanbao_relay.py`、`webai2api/adapters/yuanbao/`、`webai2api/platform/`、`packaging/` 允许命中 0 个（本期新建/运行时产物）。
 
 落库脚本 `scripts/check_doc_refs.py`（标准库实现，P0 交付、P7 进 CI）：遍历设计书每行反引号引用，按 R-1 解析（`exact` 匹配优先，否则 `/<ref>` 后缀匹配且命中数必须为 1），按 R-3 检查区间越界与空行起点，输出 `checked=N violations=M` 并以 `M==0` 为退出 0。已知遗留：§7.5 原写行号 703-726（文件 720 行，`_webview_proxy_args` 止于 720），已在本版修正为 `login_webview.py:703-720`；修正前 Y-01 预期 `violations=1`，修正后必须 `violations=0`，不得用豁免清单压掉。
@@ -146,7 +146,7 @@ sidecar    run.py --headless → build_app(headless=True)
 
 ### 2.2 数据、凭证与权限边界
 
-- 可写目录优先级：`WAPI_DATA_DIR` → exe 同级 `data/` → `LOCALAPPDATA` 或 `~`（`paths.py:52-68`；回退实现 `paths.py:35-38`【复核】）。
+- 可写目录优先级：`WAPI_DATA_DIR` → exe 同级 `data/` → `LOCALAPPDATA` 或 `~`（`webai2api/paths.py:52-68`；回退实现 `webai2api/paths.py:35-38`【复核】）。
 - SQLite 单连接、`check_same_thread=False`、进程内 `RLock`（`store.py:109-116`、`store.py:236-259`【复核】）；所有写走同一把锁。
 - `accounts` 的 `auth_token` / `device_id` / `settings_token` / `cookie` 全是 `TEXT` 明文（`store.py:50-68`【复核】）。加密标识按目录分条检索：`command grep -rn "encrypt\|dpapi\|keyring\|fernet" --include=*.py webai2api/` → 0 命中，同命令对 `plugin/src/` → 0 命中；本机 shell 的 `grep` 是 ugrep 包装（`type grep` 显示 `-G --ignore-files --hidden -I`，按 `.gitignore` 跳目录），`command grep -rl encrypt .` 的 40 行命中全在 `.venv-*` 与 `plugin/bin/`（后者被 `.gitignore:47` 忽略，干净检出不存在）。故「无命中」只对 `webai2api/` 与 `plugin/src/` 源码成立，不能写「全仓」。
 - `list_accounts` / `list_keys` 返回原始行（`store.py:271-279`、`store.py:363-372`【复核】）；`/state` 把 `keys` 原样下发（`admin_api.py:247`【复核】），账号走 `_safe_account` 只掩码 token、**保留 profile**（`admin_api.py:1518-1538`【复核】），profile 里有健康检查写入的邮箱/手机号（`health.py:94-95`、`:154`、`:337`【复核】）。
@@ -610,7 +610,7 @@ class ProviderAdapter(Protocol):
 
 **启动自检**：进程启动对每个 `wire_mode=events` 的 provider 调 `wire.selfcheck(profile)`（规范事件编码后与硬编码期望字节比对），任一不等强制回落 `sse` 并写 `wire.profile_mismatch <provider>` error 日志，不带病进请求路径。
 
-**线协议夹具层（必需的第二道门）**：`tools/golden_openai` 13 例与 `tools/golden_anthropic` 12 例只覆盖网关透传（`harness.py:199-201` 的 FakeClient 直接吐录制帧，账号一律注册为 `provider="deepseek"`，`:222`、`:319`），golden 全绿不能证明 chatglm/kimi/qwen 的 shim 字节等价。故新增 `fixtures/wire/<provider>/<case>.ndjson`，每条一个 Event 脚本加该家 profile 下期望帧字节，逐帧对拍（不是拼接后比对）；录制时 `monkeypatch` 冻结 `time.time` 与 `uuid.uuid4`。
+**线协议夹具层（必需的第二道门）**：`tools/golden_openai` 13 例与 `tools/golden_anthropic` 12 例只覆盖网关透传（`tools/golden_openai/harness.py:199-201` 的 FakeClient 直接吐录制帧，账号一律注册为 `provider="deepseek"`，`:222`、`:319`），golden 全绿不能证明 chatglm/kimi/qwen 的 shim 字节等价。故新增 `fixtures/wire/<provider>/<case>.ndjson`，每条一个 Event 脚本加该家 profile 下期望帧字节，逐帧对拍（不是拼接后比对）；录制时 `monkeypatch` 冻结 `time.time` 与 `uuid.uuid4`。
 
 ### 5.9 `/internal` 与 sidecar 握手
 
@@ -618,7 +618,7 @@ class ProviderAdapter(Protocol):
 - 新增 `GET /internal/meta`（P1 交付物 W-07；本轮 `command grep -rn "/internal/meta" webai2api/ plugin/src/` 零命中，是目标态不是现状）：`protocol_version`、`core_version`、`build_id`、`platform`、`capabilities`（含 `qwen_relay_requires_display`、`yuanbao_relay`、`adapter_kinds`、`model_fallback`）。
 - **版本轴分开**：`protocol_version` 只与 `sidecar.mjs` 内的 `EXPECTED_PROTOCOL_VERSION` 常量比较；`core_version` 只作诊断（日志/报错/`/health`），**不得互相比较**（版本治理仍未决，§11.3 Q-2）。插件复用判定用「协议版本 → 版本号 → token」三段（见 §10.3），不再只看 `/health.version` 是字符串。
 - **旧 sidecar 降级**：`/internal/meta` 404 或超时 → 记 `protocol_version = 0`，跳过能力协商、只跑两步探针，日志 `deprecated-sidecar/no-meta`，**不判不可复用、不 spawn/下载**；否则升级会把仍在跑的旧实例判死并起第二份进程。
-- **token 单一路径**：文件固定为 `<WAPI_DATA_DIR>/internal-token`。JS 与 Python 无共享路径函数，只能约定同一公式：插件 `path.join(WAPI_DATA_DIR, "internal-token")`，Python `user_data_dir() / "internal-token"`。现状分叉（`sidecar.mjs:230,250` 写 `<dataDir>/internal-token`，而 `WAPI_DATA_DIR=<dataDir>/data`，Python 读 `<dataDir>/data/internal-token`，`internal_token.py:32`）；修法：插件改写 `WAPI_DATA_DIR` 下的文件，首次若发现旧 `<dataDir>/internal-token` 则读一次、写新位置、删旧文件（幂等迁移）。**「同一 token」的前提**是插件 spawn 的 sidecar 由插件注入 `WAPI_DATA_DIR`；手工 `--headless` 只有显式传入同一目录才同文件，否则源码态落到仓根 `data/`（`paths.py:52-68`），是另一实例另一 token。本文 A9 必须按「同一 `WAPI_DATA_DIR` 下两种启动拿到同一 token」判定，否则永不可通过。
+- **token 单一路径**：文件固定为 `<WAPI_DATA_DIR>/internal-token`。JS 与 Python 无共享路径函数，只能约定同一公式：插件 `path.join(WAPI_DATA_DIR, "internal-token")`，Python `user_data_dir() / "internal-token"`。现状分叉（`sidecar.mjs:230,250` 写 `<dataDir>/internal-token`，而 `WAPI_DATA_DIR=<dataDir>/data`，Python 读 `<dataDir>/data/internal-token`，`internal_token.py:32`）；修法：插件改写 `WAPI_DATA_DIR` 下的文件，首次若发现旧 `<dataDir>/internal-token` 则读一次、写新位置、删旧文件（幂等迁移）。**「同一 token」的前提**是插件 spawn 的 sidecar 由插件注入 `WAPI_DATA_DIR`；手工 `--headless` 只有显式传入同一目录才同文件，否则源码态落到仓根 `data/`（`webai2api/paths.py:52-68`），是另一实例另一 token。本文 A9 必须按「同一 `WAPI_DATA_DIR` 下两种启动拿到同一 token」判定，否则永不可通过。
 - **权限**：三条写路径都要带权限——`sidecar.mjs:229` 加 `mode:0o700` 并 `chmodSync`；`paths.py:61/67`、`internal_token.py:44` 补 `mode=0o700` + `os.chmod`；`internal_token.py:48`、`sidecar.mjs:239/241` 写完 `chmod 0o600`（构造时的 mode 只在创建时生效）。Windows 用等价 ACL（icacls），不用 mode 自证。
 - **挂载条件只看 token 非空**：源码非 reload 恒挂（`__main__.py:35-43` 无条件 resolve）；`--reload` 不挂（factory 无参调用，`__main__.py:31-33`）；桌面在环境无 `WAPI_INTERNAL_TOKEN` 时不挂、有则挂（`run.py:212-219`）；`run.py --headless` 与 `python -m webai2api --headless` 挂。v1「非 headless 不挂 /internal」的说法被推翻，已删除。仍要挂时加回环来源校验。
 
@@ -680,7 +680,7 @@ class ProviderAdapter(Protocol):
 | 源码 API 服务 | 是 | 是（CI 验证） | 是（CI 验证） | P-5 |
 | 桌面包 | onedir + zip | .app/.dmg（仅决策 D1 复活后） | onedir + zip（AppImage/deb 不在清单，另发） | D-1/D-6 |
 | 托盘 | pystray win32 | cocoa 菜单栏（LSUIElement） | appindicator/gtk（GNOME 无托盘区则无托盘、服务不停） | D-8 |
-| 开机自启 | HKCU Run | LaunchAgent plist | XDG autostart / systemd --user | `autostart.py:22-23` |
+| 开机自启 | HKCU Run | LaunchAgent plist | XDG autostart / systemd --user | `webai2api/autostart.py:22-23` |
 | 浏览器登录 | WebView2 | WKWebView（pywebview cocoa） | **WebKitGTK 唯一路线**（不做 Qt 分支） | §6.3.1 |
 | 每账号 profile 隔离 | 是（`storage_path` 生效） | **否**（cocoa 固定 `defaultDataStore`，`.venv-p0/.../webview/platforms/cocoa.py:626` 无 `storage_path`）；v1 单账号/整库隔离 | 是（gtk `WebsiteDataManager(base_data_directory=storage_path)`，`gtk.py:156-176`） | H-11 |
 | 千问中继 | 是（能力探测为真时） | **否**（`reason=no_persistent_profile`，`available=true`） | 条件（门 G-L1：WebKitGTK + display + `gtkwebkit2 ∈ qwen_relay_engines`） | W-1…W-7 |
@@ -734,9 +734,9 @@ Linux 行三处必须一致（本节表、`PLATFORM_CAPABILITIES` 常量、§6.4
 
 `webai2api/platform/` 九模块：`paths`、`autostart`、`tray`、`browser`、`procs`、`proxy`、`notify`、`single_instance`、`logging`；另加 §5.10.1 的 `secrets` 与 §6.1 的 `capabilities` 两个支撑模块。**有平台差异的模块**暴露 `is_available()`；`single_instance`/`logging` 用返回值与异常表达可用性，不硬造 `is_available()`。平台选择用 `WAPI_PLATFORM_BACKEND ∈ {win32,darwin,linux}`（测试用），浏览器后端选择是另一个变量 `WAPI_BROWSER_BACKEND ∈ {auto,gtk}`；两者不得混用，取值域外抛 `ValueError`。
 
-- **paths**：platformdirs；Windows `LOCALAPPDATA`，macOS `~/Library/Application Support/webai2api`（**frozen+darwin 分支跳过 `paths.py:63-68` 的 exe 同级探测**，否则写进 `.app` 签名封套；App Translocation 下不可写再落回退目录），Linux `XDG_DATA_HOME`；保留 `WAPI_DATA_DIR`（`paths.py:52-68`【复核】）。首次启动探测旧目录并一次性迁移（顺序：探测 → 取锁 → 复制 db+WAL/profiles/login_state/relay_state → `PRAGMA integrity_check` → 写 `migration.done`），`WAPI_DATA_DIR` 显式给出时跳过迁移。
-- **tray**：以「后端可导入」判断，不用 `os.name`（修 `tray.py:86-97`：`:86 def run_tray`、`:87-91` docstring「Windows 上应放主线程」、`:92-94 os.name != "nt"` 早退、`:95-97 _tray_enabled()` 门禁；`:110` 的 `start_tray()` 有同一条 nt 短路须一并替换）【复核】。**pystray 的 `run()` 要求主线程**（`tray.py:87-91`），抽层后保持「主线程跑托盘、uvicorn 在后台线程」；非 Windows 且后端缺失时 `run_tray` 返回 False（服务继续），不 raise。
-- **autostart**：`enable/disable/is_enabled` 三方法；Windows winreg，macOS LaunchAgent，Linux desktop 文件或 systemd --user（修 `autostart.py:22-23`：`:22 def _supported`、`:23 return os.name == "nt"`，`:21` 是空行不能作区间起点）【复核】。
+- **paths**：platformdirs；Windows `LOCALAPPDATA`，macOS `~/Library/Application Support/webai2api`（**frozen+darwin 分支跳过 `webai2api/paths.py:63-68` 的 exe 同级探测**，否则写进 `.app` 签名封套；App Translocation 下不可写再落回退目录），Linux `XDG_DATA_HOME`；保留 `WAPI_DATA_DIR`（`webai2api/paths.py:52-68`【复核】）。首次启动探测旧目录并一次性迁移（顺序：探测 → 取锁 → 复制 db+WAL/profiles/login_state/relay_state → `PRAGMA integrity_check` → 写 `migration.done`），`WAPI_DATA_DIR` 显式给出时跳过迁移。
+- **tray**：以「后端可导入」判断，不用 `os.name`（修 `webai2api/tray.py:86-97`：`:86 def run_tray`、`:87-91` docstring「Windows 上应放主线程」、`:92-94 os.name != "nt"` 早退、`:95-97 _tray_enabled()` 门禁；`:110` 的 `start_tray()` 有同一条 nt 短路须一并替换）【复核】。**pystray 的 `run()` 要求主线程**（`webai2api/tray.py:87-91`），抽层后保持「主线程跑托盘、uvicorn 在后台线程」；非 Windows 且后端缺失时 `run_tray` 返回 False（服务继续），不 raise。
+- **autostart**：`enable/disable/is_enabled` 三方法；Windows winreg，macOS LaunchAgent，Linux desktop 文件或 systemd --user（修 `webai2api/autostart.py:22-23`：`:22 def _supported`、`:23 return os.name == "nt"`，`:21` 是空行不能作区间起点）【复核】。
 - **browser**：`open_login/read_cookies/kill_profile_processes/profile_cookie_files/proxy_support/proxy_args/is_available`；Windows 保留 WebView2，macOS cocoa（单账号），Linux **WebKitGTK 唯一**（`WAPI_BROWSER_BACKEND=qt` 直接抛 `UnsupportedBackendError`，`select_backend("auto")` 解析为 `"gtk"`；pywebview 的 `guilib.py:117-127` 有 gtk→qt 回退会掩盖缺依赖，须在入口先调 `select_backend` 阻断）。能力探测 `probe()` 自身不抛异常：Linux 有 gi 但缺 webkit typelib 时两级 `gi.require_version("WebKit2","4.1"/"4.0")` 包 try/except，失败返回 `engine_missing` 而非抛到请求路径（`gtk.py:33-40`）。修 `login_webview.py:273-308` 的 PowerShell/taskkill 硬编码【勘察】。
 - **procs**：Windows Toolhelp32/taskkill，Linux `/proc`，macOS `ps`/libproc；POSIX 子进程统一 `start_new_session=True` + `killpg`。现状 `login.py:145-146` 是 `if sys.platform != "win32": return`（POSIX 无收尾）、`qwen_relay.py:861-870` 的 `stop_relay` 只 `os.kill(pid,15)`，且全仓 `grep -rn "start_new_session\|killpg" webai2api/*.py` 零命中——三项均为**新增**，不是「已修」。
 - **proxy**：winreg、`scutil --proxy`、环境变量/gsettings；TUN 检测三实现（§6.1.4）。
