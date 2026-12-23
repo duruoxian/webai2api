@@ -2,6 +2,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { sidecarFetch } from "../src/http.mjs";
 
+for (const account of ["", "acc-bound"]) {
+  test(`x-account-id 仅由当前可信绑定决定（${account || "pool"}）`, async () => {
+    let seen;
+    await sidecarFetch({
+      baseUrl: "http://127.0.0.1:1", token: "t", path: "/v1/chat/completions",
+      account, headers: { authorization: "Bearer upstream", "x-account-id": "acc-stale" },
+      fetchImpl: async (_url, init) => {
+        seen = new Headers(init.headers);
+        return new Response("{}");
+      },
+    });
+    assert.equal(seen.get("authorization"), "Bearer t");
+    assert.equal(seen.get("x-account-id"), account || null);
+  });
+}
+
 test("ArrayBuffer body 逐字节透传", async () => {
   const bytes = new TextEncoder().encode('{"model":"x"}').buffer;
   let seen;

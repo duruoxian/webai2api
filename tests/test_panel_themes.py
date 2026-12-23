@@ -106,16 +106,78 @@ def test_no_legacy_pattern_or_accent_css():
         assert attr not in css, f"残留旧主题 CSS: {attr}"
 
 
-def test_panel_opens_in_browser_no_webview_window():
-    """面板改由系统浏览器打开（纯后台+托盘），不再创建 pywebview 主窗口。
+def test_panel_opens_in_browser_no_webview_window(monkeypatch, tmp_path):
+    """运行真实桌面入口；仅替换 HTTP/Store/图标，不创建真实 UI 或进程。"""
+    import builtins
+    import importlib.util
+    import logging
+    import os
+    import sys
+    import threading
+    import webbrowser
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
-    2026-11-28 产品首页上线：默认落点从管理后台(/admin)改为首页(/)，
-    但「系统浏览器打开」这一机制不变——守卫锁机制而非锁字面量。
-    """
-    run_py = (ROOT.parent.parent / "run.py").read_text(encoding="utf-8")
-    assert "webbrowser.open(admin_url" in run_py, "面板应由系统浏览器打开"
-    assert "run_tray(" in run_py, "主线程应跑托盘常驻"
-    assert "webview.create_window(" not in run_py, "不应再创建 WebView2 主窗口"
+    from webai2api import app as app_mod, bootstrap, paths, tray
+
+    spec = importlib.util.spec_from_file_location("offline_panel_run", ROOT.parent.parent / "run.py")
+    run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run)
+    main_thread = threading.main_thread()
+    assert threading.current_thread() is main_thread
+    # 仅替换 run 的线程工厂，不改全局 threading，也不启动 HTTP/托盘线程。
+    run_threads = SimpleNamespace(
+        Event=threading.Event, Lock=threading.Lock,
+        current_thread=threading.current_thread, main_thread=threading.main_thread,
+        Thread=lambda *a, **kw: SimpleNamespace(
+            start=lambda: None, join=lambda: None, is_alive=lambda: False),
+    )
+    monkeypatch.setattr(run, "threading", run_threads)
+    monkeypatch.setattr(run, "os", SimpleNamespace(
+        name="nt", path=os.path, environ=os.environ, chmod=lambda *a: None))
+    handler = logging.NullHandler()
+    handler.baseFilename = str(tmp_path / "unused.log")
+    monkeypatch.setattr(run, "_open_log", lambda *a: handler)
+    root_logger = logging.getLogger()
+    monkeypatch.setattr(root_logger, "handlers", [])
+    monkeypatch.setattr(root_logger, "level", root_logger.level)
+    monkeypatch.setattr(run, "_wait_port", lambda *a: True)
+    store = SimpleNamespace(get_setting=lambda key, default="": default)
+    app = SimpleNamespace(state=SimpleNamespace(
+        store=store, instance_id="offline-panel", stop_event=threading.Event()))
+    monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(bootstrap, "ensure_ready", lambda **kw: store)
+    monkeypatch.setattr(bootstrap, "shutdown_ready", Mock())
+    monkeypatch.setattr(app_mod, "create_default_app", lambda **kw: app)
+    closed = Mock()
+    monkeypatch.setattr(app_mod, "shutdown_app", closed)
+    opened = Mock()
+    monkeypatch.setattr(webbrowser, "open", opened)
+    run_on = []
+
+    def icon_run():
+        run_on.append(threading.current_thread())
+        assert threading.current_thread() is main_thread, "icon.run 必须在主线程调用"
+        opened.assert_called_once_with("http://127.0.0.1:8811/admin")
+
+    icon = SimpleNamespace(run=icon_run, stop=Mock())
+    build_icon = Mock(return_value=icon)
+    monkeypatch.setattr(tray, "_build_icon", build_icon)
+    original_import = builtins.__import__
+
+    def no_webview(name, *args, **kwargs):
+        assert name.split(".")[0] not in ("webview", "pywebview"), "桌面面板不得加载 pywebview"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_webview)
+    monkeypatch.setenv("WAPI_INTERNAL_TOKEN", "offline-panel-token")
+    monkeypatch.setattr(sys, "argv", ["run.py", "--port", "8811"])
+    run.main()
+    assert run_on == [main_thread], "真实桌面入口必须调用现有图标的阻塞主循环"
+    build_icon.assert_called_once_with(
+        "http://127.0.0.1:8811/admin", "http://127.0.0.1:8811/v1", logging.getLogger("webai2api"))
+    assert icon.stop.called
+    closed.assert_called_once_with(app)
 
 
 def test_panel_critical_markers():

@@ -1,4 +1,4 @@
-name: Build & Release (Windows exe)
+name: Desktop contracts & build (artifacts only)
 
 on:
   push:
@@ -7,100 +7,73 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
-# SignPath 代码签名（可选启用）：仓库 Settings → Secrets and variables 配置
-#   Secrets：SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID
-#   Variables：SIGNPATH_PROJECT_SLUG / SIGNPATH_SIGNING_POLICY_SLUG / SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
-# 未配置时签名步骤自动跳过，Release 照常发布未签名包。
-# 申请 SignPath 开源签名：https://signpath.org （人工申请与审核，签名政策见仓库 CODE_SIGNING.md）
 env:
-  SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-  SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-  SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-  SIGNPATH_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-  SIGNPATH_ARTIFACT_CFG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+  WAPI_SECRET_BACKEND: file
+  PYTHONDONTWRITEBYTECODE: "1"
 
+# CI outputs are review artifacts, never replacements for locally verified release bytes.
+# Publication is a separate, explicitly approved maintainer operation.
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      WAPI_DATA_DIR: ${{ runner.temp }}/webai2api-release-test-data
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install deps
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e .
-          pip install pyinstaller
-
-      - name: Set build paths
+          pip install pyinstaller pytest httpx
+      - name: Validate source version and tag
         shell: pwsh
         run: |
-          # 单版本（2026-10-28 用户拍板：lite 退役，永远只做开发端）
-          "SPEC=webai2api.spec" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "DIST=dist"          | Out-File -FilePath $env:GITHUB_ENV -Append
-          "WORK=build"         | Out-File -FilePath $env:GITHUB_ENV -Append
-          "APPNAME=webai2api"  | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Output "picked ref=$env:GITHUB_REF"
-
-      - name: Build exe
-        shell: pwsh
-        run: pyinstaller $env:SPEC --noconfirm --distpath $env:DIST --workpath $env:WORK
-
-      - name: Copy usage note
+          python scripts/check_versions.py --strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python scripts/check_versions.py --strict --tag $env:GITHUB_REF_NAME
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Offline regressions before packaging
         shell: pwsh
         run: |
-          $app = "$env:DIST/$env:APPNAME"
-          New-Item -ItemType Directory -Force -Path $app | Out-Null
-          Copy-Item "scripts/usage.txt" "$app/使用说明.txt" -Force
-          Get-Content "$app/使用说明.txt" -TotalCount 3
-
-      - name: Package zip
+          node --test "plugin/test/*.test.mjs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node plugin/scripts/check-plugin.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m pytest -p no:cacheprovider tests -q --ignore=tests/test_deepseek_pow_robust.py -k "not pow"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build complete desktop runtime
+        run: python -B -m PyInstaller webai2api.spec --noconfirm --distpath dist --workpath build
+      - name: Pin and verify desktop artifacts
         shell: pwsh
         run: |
-          $app = "$env:DIST/$env:APPNAME"
-          Remove-Item -Recurse -Force "$app/data" -ErrorAction SilentlyContinue
-          Remove-Item -Force "$app/webai2api.log" -ErrorAction SilentlyContinue
-          Remove-Item -Force "$app/current_port.txt" -ErrorAction SilentlyContinue
-          Compress-Archive -Path $app -DestinationPath "$env:DIST/webai2api-win64.zip" -Force
-
-      - name: Upload artifact
-        id: upload
+          $version = (python -B -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])").Trim()
+          Copy-Item scripts/usage.txt dist/webai2api/使用说明.txt
+          python -B scripts/gen_bundle.py --dir dist/webai2api --archive-root webai2api
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/gen_bundle.py --dir dist/webai2api --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path dist/webai2api -DestinationPath dist/webai2api-win64.zip
+          python -B scripts/gen_bundle.py --zip dist/webai2api-win64.zip --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path release | Out-Null
+          Copy-Item dist/webai2api-win64.zip "release/webai2api-desktop-$version-win64.zip"
+          Copy-Item dist/webai2api-win64.zip release/webai2api-win64.zip
+          Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            $digest = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $($_.Name)"
+          } | Set-Content release/SHA256SUMS.txt -Encoding utf8
+      - name: Upload verified desktop artifacts for review
         uses: actions/upload-artifact@v4
         with:
-          name: webai2api
-          path: ${{ env.DIST }}/*-win64.zip
-
-      - name: Sign with SignPath
-        if: ${{ startsWith(github.ref, 'refs/tags/') && env.SIGNPATH_API_TOKEN != '' }}
-        uses: signpath/github-action-submit-signing-request@v2
-        with:
-          api-token: ${{ env.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ env.SIGNPATH_ORG_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
-          artifact-configuration-slug: ${{ env.SIGNPATH_ARTIFACT_CFG }}
-          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: signed
-          skip-decompress: true
-
-      - name: Use signed archive for release
-        if: ${{ startsWith(github.ref, 'refs/tags/') && env.SIGNPATH_API_TOKEN != '' }}
-        shell: pwsh
-        run: |
-          Copy-Item "signed/*-win64.zip" "$env:DIST/webai2api-win64.zip" -Force
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ env.DIST }}/*-win64.zip
-          generate_release_notes: true
+          name: webai2api-desktop-verified
+          path: release/*

@@ -133,7 +133,10 @@ def test_pending_login_is_claimed_once(tmp_path, monkeypatch):
     store = Store(tmp_path / "db2.sqlite")
     acc = store.add_account("kimi", "k", {"auth_token": "tok"}, "")
     mgr = login_mod.LoginManager(store, None, logging.getLogger("webai2api.test.login"))
-    monkeypatch.setattr(login_mod, "read_state", lambda _id: {"status": "success"})
+    state_root = tmp_path / "login_state"
+    state_root.mkdir()
+    monkeypatch.setattr(login_mod, "_state_dir", lambda: state_root)
+    login_mod.write_state(acc["id"], "success", "登录成功")
 
     assert mgr.pending("kimi") == acc["id"]
     assert mgr.pending("kimi") == ""  # 已认领，不再重复返回

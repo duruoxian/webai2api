@@ -1,28 +1,30 @@
-# <img src="docs/screenshots/logo.png" width="34" valign="middle" alt=""> webai2api
+# <img src="plugin/assets/logo.png" width="34" valign="middle" alt=""> webai2api
 
 > English documentation: [README_EN.md](README_EN.md)
 
 把 DeepSeek、智谱清言、Kimi、通义千问四家 AI 的**网页版**反向代理成统一的
 OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 
-- **独立桌面版**（v0.1.53，最后一个桌面版）：双击 exe，自带窗口和管理面板，不依赖 Magpie。
-- **Magpie 插件版**（当前主推，plugin-v0.1.24）：账号、模型、用量、登录全在 Magpie 原生界面里，没有独立面板。
+- **独立桌面版 v0.2.0**（本地待发布构建）：双击 exe，打开管理面板，不依赖 Magpie。
+- **旧版 Magpie 插件兼容源码**（插件仍为 0.2.11 / core 0.2.0 / protocol 1，未发布 sidecar）：账号、模型、用量、登录全在 Magpie 原生界面里，没有独立面板。
+
+桌面 v0.2.0 保留原有厂商和模型目录，恢复历史蓝色 Logo，并整合启动退出、管理与账号安全、网关校验和可信整包修复。本次仅发布桌面 ZIP，不发布本树旧插件 tgz 或 sidecar；插件包版本不随桌面版冒进。正式发布前，Releases 中的历史 ZIP 不能替代本次本地校验产物。
 
 ## 两种用法，按需要选
 
-### 方式 A · 独立桌面版（v0.1.53，最后一个桌面版）
+### 方式 A · 独立桌面版（v0.2.0，待发布）
 
 适合：想双击即用、要一个独立窗口和管理面板，不装 Magpie。
 
-1. 打开 [Releases](https://github.com/duruoxian/webai2api/releases)，往下找到 **v0.1.53**（不要点最上面的 Latest，那是插件 sidecar），下载 `webai2api-win64.zip`。
+1. 正式发布后，在 [Releases](https://github.com/duruoxian/webai2api/releases) 选择桌面 **v0.2.0**，下载 `webai2api-desktop-0.2.0-win64.zip`（兼容名 `webai2api-win64.zip`，两者字节相同），并核对随版 `SHA256SUMS.txt`。发布前仅使用已核验的本地产物。
 2. 解压，双击 `webai2api.exe`（无需安装 Python）。
 3. 首次运行如弹出 SmartScreen：点「更多信息」→「仍要运行」。如提示「已从 Internet 下载」，右键 exe → 属性 → 勾选「解除锁定」。
-4. 自动弹出窗口面板 `http://127.0.0.1:8800/`（默认密码 `admin`）：首页点平台卡片登录；给 ZCode / opencode 的地址和 Key 在「接入我的工具」；用量、代理、模型清单在右上角「高级管理」。
+4. 自动弹出窗口面板 `http://127.0.0.1:8800/`。面板限本机访问（含 Host/Origin 保护），不需要历史默认密码；旧登录兼容端点仍保留，请勿公开面板。首页点平台卡片登录；给 ZCode / opencode 的地址和 Key 在「接入我的工具」；用量、代理、模型清单在右上角「高级管理」。
 5. 关闭窗口或托盘菜单「退出」即停止服务；数据在 exe 同级的 `data/` 目录。
 
-> **v0.1.53 是最后一个独立桌面版，之后不再更新**；新功能和修复只进 Magpie 插件版。
+> **v0.1.53** 是历史桌面发布，不会被覆盖。v0.2.0 ZIP 使用 `webai2api/` 顶层目录并包含完整运行时、使用说明与逐文件 `bundle.json`；不得与历史归档或其他版本的清单混用。
 
-### 方式 B · Magpie 插件版（当前主推，plugin-v0.1.24）
+### 方式 B · 旧版 Magpie 插件兼容源码（插件 0.2.11 / core 0.2.0，未发布）
 
 适合：已经用 Magpie 管模型 / 多个 agent，不需要独立面板。
 
@@ -30,7 +32,7 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 2. 安装插件（二选一）：
    - 命令行：`magpie plugin add https://github.com/duruoxian/webai2api`
    - 界面：Magpie →「插件」→「发现」→ 底部「已有想装的？」→ 填 `github:duruoxian/webai2api` → 安装
-3. 首次使用会自动下载约 39 MB 的本地 sidecar，之后复用，不用再下。
+3. 本次不发布旧插件或 sidecar，manifest 保持 `unpublished`、资产列表为空，禁止自动下载。仅作本地兼容开发时，设置 `WEBAI2API_BIN` 指向已核验的新构建 exe；不要套用历史归档的 pin。
 4. 在 Magpie「供应商」里打开 `webai2api` →「登录」→ 选平台（DeepSeek / 智谱清言 / Kimi / 通义千问）。登录用内嵌 WebView2 窗口，不碰你日常浏览器；CanTrustAI 选「API Key」粘贴 key。
 5. 在「Agent」页给 ZCode / Claude Code / opencode 选 `webai2api/<模型>`，例如 `webai2api/deepseek-v4.1-flash`。
 
@@ -72,12 +74,12 @@ OpenAI 兼容 API。提供**两种用法**，按需要选一个：
 
 > 对应上面的「方式 A」。只想用 Magpie 插件的话，可以跳过这一节。
 
-1. 到 [Releases](https://github.com/duruoxian/webai2api/releases) 下载
-   `webai2api-win64.zip`，解压后双击 `webai2api.exe`（无需安装 Python）。
+1. 按上面的方式 A 获取并校验桌面 v0.2.0 的
+   `webai2api-desktop-0.2.0-win64.zip`，解压后进入 `webai2api/` 双击 `webai2api.exe`（无需安装 Python）。
 2. 首次运行如弹出 SmartScreen 提示「Windows 已保护你的电脑」：这是系统对
    未签名程序的默认提醒，不是病毒。点「更多信息」→「仍要运行」即可。
    解压后如提示「已从 Internet 下载」，可右键 exe → 属性 → 勾选「解除锁定」。
-3. 服务启动后自动打开首页（`http://127.0.0.1:8800/`，默认密码 `admin`）：
+3. 服务启动后自动打开首页（`http://127.0.0.1:8800/`）。面板限本机访问（含 Host/Origin 保护），不需要历史默认密码；旧登录兼容端点仍保留：
    首页能看到每个平台「可用 / 需登录」，点卡片即可扫码接入；给 ZCode /
    opencode 等客户端用的地址和 Key 在「接入我的工具」里一键复制。
    完整运维功能（用量、代理、模型清单）在右上角「高级管理」。
@@ -230,19 +232,21 @@ exe 同级的 `data/` 目录。
 
 ## 维护者指南
 
+桌面版本同步 `pyproject.toml`、`webai2api/__init__.py`、面板两处缓存参数与活跃文档；现有 strict gate 还要求 manifest 的 core 一致，但两个 npm 包仍为 0.2.11，manifest 保持未发布且无资产。
+
 ```powershell
-# 1. 版本号四处拉齐：webai2api/__init__.py / pyproject.toml / web/index.html 的两处 ?v=
-# 2. 全量测试（必须全绿）
-.venv\Scripts\python.exe -m pytest tests -q
-# 3. 本地构建（必须用 python -m，直接调 pyinstaller.exe 会静默失败）
-.venv\Scripts\python.exe -m PyInstaller webai2api.spec --noconfirm --distpath dist --workpath build
-# 4. 部署开发端 8800：先停进程再覆盖 exe 与 _internal（否则文件占用静默跳过）
-# 5. 真机冒烟：四平台最小对话 + 完整工具链（真实写文件、回填结果、继续对话）
-.venv\Scripts\python.exe scripts\smoke_test.py
-# 6. push main → 打 tag vX.Y.Z → CI 自动构建并创建 GitHub Release → gh release edit 补标题/说明
+# 1. 版本/标签合同；错误版本标签必须失败
+python -B scripts/check_versions.py --strict --tag v0.2.0
+# 2. 在全新 WAPI_DATA_DIR、WAPI_SECRET_BACKEND=file、禁非 loopback 连接审计保护下离线回归
+python -B -m pytest -p no:cacheprovider tests -q --ignore=tests/test_deepseek_pow_robust.py -k "not pow"
+node --test "plugin/test/*.test.mjs"
+node plugin/scripts/check-plugin.mjs
+# 3. 用 python -B -m PyInstaller webai2api.spec 构建到全新目录；禁止覆盖日常实例
+# 4. 复制 scripts/usage.txt，按 scripts/gen_bundle.py 固定完整运行时，校验目录与 ZIP
+# 5. 生成两个同字节桌面 ZIP 和真实 SHA256SUMS.txt，人工审查后再单独确认发布
 ```
 
-冒烟会消耗少量真实额度；任一平台失败退出码为 1。
+本次验收不运行 PoW，不连接真实账号、不启动浏览器、不访问日常端口。CI 仅检查合同、构建并上传审查 artifact，权限为 `contents: read`，不创建或覆盖 GitHub Release；正式发布只能使用本地最终校验的字节。
 
 ## 目录结构
 
@@ -273,6 +277,8 @@ webai2api/
 ## 版本历史
 
 完整发布说明见 [GitHub Releases](https://github.com/duruoxian/webai2api/releases)。
+
+**v0.2.0（2026-12-23，待发布）**：保留桌面完整功能与蓝色 Logo，整合启动退出、账号/管理安全、流终止和网关校验修复；桌面完整运行时逐文件 pin、ZIP 校验与真实校验和交付，CI 不再自动发布。旧插件包 0.2.11 保持原范围，本次不发 tgz/sidecar。
 
 **v0.1.52（2026-11-01）**：夜间批次1-6 全部修复——五区深读审计 54 项、
 面板 UI 16 修复 + 3 增强、工具名模糊匹配全平台接入、Anthropic 层并行

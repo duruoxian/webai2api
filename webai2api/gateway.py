@@ -18,6 +18,7 @@ import json
 import re
 import threading
 import time
+from codecs import getincrementaldecoder
 from collections import OrderedDict
 from logging import Logger
 from typing import Any
@@ -28,6 +29,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .providers import DEFAULT_MODEL, PROVIDER_META, ProviderRegistry, infer_provider
 from .store import Store
+from .stream_terminal import (
+    OpenAITerminalGuard, count_terminal,
+    split_sse_events as _split_sse_events,
+)
 
 router = APIRouter()
 
@@ -97,9 +102,8 @@ def _err_code(exc: Exception | None) -> str:
 def _key_scope(row: dict) -> tuple[set[str], set[str]]:
     """Key 的可用账号 / 可用模型范围（空集合表示不限）。"""
     accounts = {str(a) for a in (row.get("accounts") or []) if str(a).strip()}
-    models = {
-        str(m).strip().lower() for m in (row.get("models") or []) if str(m).strip()
-    }
+    # Nonempty invalid/blank grants stay restrictive, never become unrestricted.
+    models = {str(m).strip().lower() for m in (row.get("models") or [])}
     return accounts, models
 
 
@@ -108,6 +112,114 @@ def _error(status: int, message: str, code: str = "invalid_request_error"):
         status_code=status,
         content={"error": {"message": message, "type": code, "code": code}},
     )
+
+
+def _valid_function_call(value: Any) -> bool:
+    return (isinstance(value, dict)
+            and isinstance(value.get("name"), str) and bool(value["name"].strip())
+            and isinstance(value.get("arguments", ""), (str, dict)))
+
+
+def _valid_message_content(content: Any, *, anthropic: bool = False,
+                           depth: int = 0) -> bool:
+    """Check bridge-consumed shapes, not provider capabilities or full schemas."""
+    if isinstance(content, str):
+        return True
+    if not isinstance(content, list) or depth > 32:
+        return False
+    for block in content:
+        # Historical OpenAI clients also send arrays of plain text parts.
+        if isinstance(block, str) and not anthropic:
+            continue
+        if not isinstance(block, dict):
+            return False
+        kind = block.get("type")
+        if not isinstance(kind, str) or not kind:
+            if not anthropic and kind is None and isinstance(
+                block.get("text", block.get("content")), str
+            ):
+                continue
+            return False
+        if kind == "text" and not isinstance(block.get("text"), str):
+            return False
+        if kind == "image_url":
+            image = block.get("image_url")
+            if not (isinstance(image, str) or isinstance(image, dict)
+                    and isinstance(image.get("url"), str)):
+                return False
+        if not anthropic:
+            continue
+        if kind in {"image", "document"} and not isinstance(block.get("source"), dict):
+            return False
+        if kind == "tool_use":
+            if (not isinstance(block.get("name"), str) or not block["name"].strip()
+                    or not isinstance(block.get("input", {}), dict)
+                    or not isinstance(block.get("id", ""), str)):
+                return False
+        if kind == "tool_result":
+            if not isinstance(block.get("tool_use_id", ""), str):
+                return False
+            result = block.get("content")
+            if result is not None and not _valid_message_content(
+                result, anthropic=True, depth=depth + 1
+            ):
+                return False
+        if kind == "thinking" and not isinstance(block.get("thinking", ""), str):
+            return False
+    return True
+
+
+def _messages_error(messages: Any, *, anthropic: bool = False) -> str | None:
+    """Reject malformed messages before fingerprinting, account selection or bridging.
+
+    Keep empty text/parts, images, tool history and legacy function messages;
+    do not enforce conversation alternation or a provider-specific block allowlist.
+    """
+    if not isinstance(messages, list) or not messages:
+        return "messages 必须为非空消息数组"
+    roles = {"user", "assistant"} if anthropic else {
+        "system", "developer", "user", "assistant", "tool", "function",
+    }
+    for index, message in enumerate(messages):
+        where = f"messages[{index}]"
+        if not isinstance(message, dict):
+            return f"{where} 必须为消息对象"
+        role = message.get("role")
+        if not isinstance(role, str) or role not in roles:
+            return f"{where}.role 无效"
+        calls = message.get("tool_calls")
+        function = message.get("function_call")
+        if not anthropic:
+            if calls is not None and (not isinstance(calls, list) or any(
+                not isinstance(call, dict) or not _valid_function_call(call.get("function"))
+                for call in calls
+            )):
+                return f"{where}.tool_calls 格式错误"
+            if function is not None and not _valid_function_call(function):
+                return f"{where}.function_call 格式错误"
+            if role == "tool" and (not isinstance(message.get("tool_call_id"), str)
+                                   or not message["tool_call_id"].strip()):
+                return f"{where}.tool_call_id 无效"
+            if role == "function" and (not isinstance(message.get("name"), str)
+                                       or not message["name"].strip()):
+                return f"{where}.name 无效"
+        content = message.get("content")
+        if content is None and not anthropic and (
+            role == "function" or role == "assistant" and (
+                calls or function or isinstance(message.get("refusal"), str)
+                or isinstance(message.get("reasoning_content"), str)
+            )
+        ):
+            continue
+        if not _valid_message_content(content, anthropic=anthropic):
+            return f"{where}.content 格式错误"
+        if anthropic and isinstance(content, list) and any(
+            block.get("type") == "tool_use" and role != "assistant"
+            or block.get("type") == "tool_result" and role != "user"
+            for block in content
+        ):
+            return f"{where} 工具内容与 role 不匹配"
+    return None
 
 
 def normalize_reasoning(payload: dict) -> None:
@@ -128,8 +240,8 @@ def normalize_reasoning(payload: dict) -> None:
 def _friendly_error(exc: Exception) -> tuple[int, str]:
     """把上游异常翻译成中文可读提示。"""
     if _is_code_error(exc):
-        # 代码级 bug 不冒充上游异常，直接透出真实信息便于定位
-        return 500, f"网关内部错误（{type(exc).__name__}）：{str(exc)[:200]}"
+        # Detailed exceptions belong in server logs, never in client responses.
+        return 500, "网关内部错误，请查看服务日志"
     text = str(exc)
     low = text.lower()
 
@@ -152,7 +264,7 @@ def _friendly_error(exc: Exception) -> tuple[int, str]:
         return 402, "账号额度不足"
     if has("content", "sensitive", "审核", "违规"):
         return 400, "内容被上游审核拦截，请调整提问后重试"
-    return 502, f"上游服务异常：{text[:200]}"
+    return 502, "上游服务异常，请稍后重试"
 
 
 def _estimate_tokens(text: str) -> int:
@@ -449,6 +561,31 @@ def _sticky_set(ck: str, account_id: str) -> None:
 MAX_ACCOUNT_TRIES = 5
 
 
+class _SSEEventBuffer:
+    """Inspect complete events without rewriting chunks forwarded to the caller."""
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._decoder = getincrementaldecoder("utf-8")("replace")
+
+    def feed(self, chunk: str | bytes, *, final: bool = False) -> list[str]:
+        if isinstance(chunk, bytes):
+            text = self._decoder.decode(chunk, final=final)
+        else:
+            text = str(chunk)
+            if final:
+                text += self._decoder.decode(b"", final=True)
+        self._buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+        events: list[str] = []
+        while "\n\n" in self._buffer:
+            block, self._buffer = self._buffer.split("\n\n", 1)
+            events.extend(_split_sse_events(block))
+        if final and self._buffer:
+            events.extend(_split_sse_events(self._buffer))
+            self._buffer = ""
+        return events
+
+
 def create_gateway_router(
     store: Store, registry: ProviderRegistry, logger: Logger
 ) -> APIRouter:
@@ -466,6 +603,8 @@ def create_gateway_router(
                 (request.headers.get("user-agent") or "")[:120],
             )
             return _error(401, "缺少或无效的 API Key", "authentication_error")
+        if not row.get("enabled"):
+            return _error(403, "该 API Key 已被禁用", "permission_error")
         catalog = await run_in_threadpool(registry.model_catalog)
         _, allowed_models = _key_scope(row)
         if allowed_models:
@@ -476,19 +615,13 @@ def create_gateway_router(
             ]
         return {"object": "list", "data": catalog}
 
-    async def _chat_core(request: Request, internal: dict | None = None):
-        """chat 链路的实现体。
-
-        `internal` 非空表示来自 /v1/messages 的内部调用：直接复用已在内存
-        里的 payload。绝不能改写 `request._body` 再递归调用——Starlette 会
-        把 body 缓存住，改写后 request.json() 仍返回旧内容（Anthropic 原始
-        body），导致整条链路按错误形状跑。
-        """
+    async def _authenticate(request: Request):
         key = _extract_api_key(request)
         key_row = await run_in_threadpool(store.find_key, key) if key else None
         if not key_row:
             logger.warning(
-                "鉴权失败 path=/v1/chat/completions key=%s auth=%s api-key=%s ua=%s",
+                "鉴权失败 path=%s key=%s auth=%s api-key=%s ua=%s",
+                request.url.path,
                 _mask_key(key),
                 _mask_key(request.headers.get("authorization", "")),
                 _mask_key(
@@ -500,6 +633,14 @@ def create_gateway_router(
             return _error(401, "缺少或无效的 API Key", "authentication_error")
         if not key_row.get("enabled"):
             return _error(403, "该 API Key 已被禁用", "permission_error")
+        return key_row
+
+    async def _chat_core(request: Request, internal: dict | None = None, *,
+                         authenticated_key: dict | None = None):
+        """Reuse an in-memory translated payload, never rewrite Request body caches."""
+        key_row = authenticated_key if authenticated_key is not None else await _authenticate(request)
+        if isinstance(key_row, JSONResponse):
+            return key_row
 
         if internal is None:
             # 体积检查必须先于读 body：request.json() 会全量进内存
@@ -516,8 +657,9 @@ def create_gateway_router(
             return _error(400, "请求体不是合法 JSON")
         if not isinstance(payload, dict):
             return _error(400, "请求体格式错误")
-        if not payload.get("messages"):
-            return _error(400, "缺少 messages 字段")
+        message_error = _messages_error(payload.get("messages"))
+        if message_error:
+            return _error(400, message_error)
 
         normalize_reasoning(payload)
         model = payload.get("model") or DEFAULT_MODEL
@@ -761,6 +903,9 @@ def create_gateway_router(
             return _error(code, msg, "upstream_error")
 
         async def gen():
+            guard = OpenAITerminalGuard(provider=base["provider"], model=str(model))
+            sse_events = _SSEEventBuffer()
+            normal_eof = False
             prompt_t = completion_t = total_t = 0
             status = "ok"
             out_parts: list[str] = []
@@ -796,72 +941,68 @@ def create_gateway_router(
                             pass
                     _push(_DONE)
 
+            def _observe_events(events):
+                nonlocal prompt_t, completion_t, total_t, status, stream_err, last_finish
+                for event in events:
+                    was_done = bool(guard.done_seen)
+                    guard.observe(event + "\n\n", final=False)
+                    body = event[5:].strip()
+                    try:
+                        obj = json.loads(body) if body and body != "[DONE]" else None
+                    except Exception:
+                        obj = None
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("error") and not was_done:
+                        emsg = _error_of_event(event) or "上游流内错误"
+                        if not stream_err:
+                            _apply_failure(registry, ac, RuntimeError(emsg))
+                        status = "error:upstream_stream"
+                        stream_err = emsg[:120]
+                        logger.warning("流内上游错误块")
+                    usage = obj.get("usage")
+                    if isinstance(usage, dict) and usage:
+                        prompt_t = int(usage.get("prompt_tokens") or prompt_t)
+                        completion_t = int(usage.get("completion_tokens") or completion_t)
+                        total_t = int(usage.get("total_tokens") or total_t)
+                    else:
+                        for choice in obj.get("choices") or []:
+                            delta = choice.get("delta") or {}
+                            piece = delta.get("content") or delta.get("reasoning_content") or ""
+                            if piece and len(out_parts) < 200000:
+                                out_parts.append(str(piece))
+                            if choice.get("finish_reason"):
+                                last_finish = str(choice["finish_reason"])
+
             threading.Thread(target=_producer, daemon=True).start()
             try:
                 while True:
                     item = await aq.get()
                     if item is _DONE:
+                        normal_eof = True
+                        _observe_events(sse_events.feed("", final=True))
                         break
                     if isinstance(item, tuple):
+                        _observe_events(sse_events.feed("", final=True))
+                        guard.observe("", final=True)
+                        if guard.terminated:
+                            if not stream_err:
+                                status = "error:post_done"
+                            logger.warning("terminal.post_done_exception provider=%s model=%s", base["provider"], model)
+                            break
                         status = f"error:{type(item[1]).__name__}"
                         logger.warning("流式请求失败: %s", item[1])
                         _apply_failure(registry, ac, item[1])
                         _, msg = _friendly_error(item[1])
-                        err = {"error": {"message": msg, "type": "upstream_error"}}
-                        yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
-                        yield "data: [DONE]\n\n"
+                        for tail in guard.at_error(msg):
+                            yield tail
                         break
-                    line = item
-                    if line.startswith("data:"):
-                        # 拆多事件帧再逐条解析（与 _chunk_has_payload 同口径：
-                        # 上游可能把多个 data: 一次性刷进同一 chunk，整帧只
-                        # 解析一次会漏掉后续事件的 usage/finish/内容）。
-                        # 所有事件统一解析再分流。此前用 `"usage" in line`
-                        # 子串预分流：正文/错误文案里带 "usage" 字样的块会
-                        # 走错分支（2026-10-30 审计遗留，2026-11-02 修复）。
-                        for ev in _split_sse_events(line):
-                            body = ev[5:].strip()
-                            obj = None
-                            if body and body != "[DONE]":
-                                try:
-                                    obj = json.loads(body)
-                                except Exception:
-                                    obj = None
-                            if not isinstance(obj, dict):
-                                continue
-                            # 流内（前缀成功之后）的错误块：不可重试（已在
-                            # 下发），但必须记账并给账号冷却，不能当成功
-                            if obj.get("error"):
-                                emsg = str(
-                                    (obj["error"] or {}).get("message")
-                                    or "上游流内错误"
-                                )
-                                status = "error:upstream_stream"
-                                stream_err = emsg[:120]
-                                logger.warning("流内上游错误块: %s", emsg)
-                            u = obj.get("usage")
-                            if isinstance(u, dict) and u:
-                                prompt_t = int(u.get("prompt_tokens") or prompt_t)
-                                completion_t = int(
-                                    u.get("completion_tokens") or completion_t
-                                )
-                                total_t = int(u.get("total_tokens") or total_t)
-                            else:
-                                # 攒输出文本，供上游不给 usage 时估算 completion
-                                #（正文与 reasoning_content 都要攒：思考同样是
-                                # 计费输出）；条数上限只约束内容攒积
-                                for ch in obj.get("choices") or []:
-                                    d = ch.get("delta") or {}
-                                    piece = (
-                                        d.get("content")
-                                        or d.get("reasoning_content")
-                                        or ""
-                                    )
-                                    if piece and len(out_parts) < 200000:
-                                        out_parts.append(str(piece))
-                                    if ch.get("finish_reason"):
-                                        last_finish = str(ch["finish_reason"])
-                    yield line
+                    if item:
+                        _observe_events(sse_events.feed(item))
+                    yield item
+                if normal_eof:
+                    for tail in guard.at_eof():
+                        yield tail
             except (asyncio.CancelledError, GeneratorExit):
                 # 客户端断开：通知上游线程停止拉取，避免继续消耗额度。
                 # 两条断开路径都要接：任务被取消时在 await 点抛 CancelledError；
@@ -935,13 +1076,31 @@ def create_gateway_router(
             openai_to_anthropic,
         )
 
-        # Anthropic 用 x-api-key 鉴权（_extract_api_key 已兼容），同时
-        # 接受 Authorization Bearer——两种客户端习惯都照顾。
-        if not _extract_api_key(request):
+        def convert_error(resp):
+            try:
+                data = json.loads(resp.body)
+            except Exception:
+                data = {}
+            oai = data.get("error") or {}
+            err_type = str(oai.get("type") or "api_error")
+            if resp.status_code == 401:
+                err_type = "authentication_error"
+            elif resp.status_code == 429:
+                err_type = "rate_limit_error"
+            elif resp.status_code == 403:
+                err_type = "permission_error"
+            elif err_type == "upstream_error":
+                err_type = "api_error"
             status, content = anthropic_error(
-                401, "authentication_error", "缺少或无效的 API Key"
+                resp.status_code, normalize_error_type(err_type),
+                str(oai.get("message") or "上游错误"),
             )
             return JSONResponse(status_code=status, content=content)
+
+        # Authenticate before parsing/bridging, including disabled and invalid keys.
+        key_row = await _authenticate(request)
+        if isinstance(key_row, JSONResponse):
+            return convert_error(key_row)
 
         # 体积检查必须先于读 body（与 /v1/chat/completions 同口径）——
         # 此前 413 只包在 _chat_core 的 external 分支里，Anthropic 路径
@@ -964,9 +1123,17 @@ def create_gateway_router(
                 400, "invalid_request_error", "请求体不是合法 JSON"
             )
             return JSONResponse(status_code=status, content=content)
-        if not isinstance(abody, dict) or not abody.get("messages"):
+        message_error = (_messages_error(abody.get("messages"), anthropic=True)
+                         if isinstance(abody, dict) else "请求体格式错误")
+        if isinstance(abody, dict) and "messages" not in abody:
+            message_error = "缺少 messages 字段"
+        if not message_error and abody.get("system") is not None and not _valid_message_content(
+            abody["system"], anthropic=True
+        ):
+            message_error = "system 格式错误"
+        if message_error:
             status, content = anthropic_error(
-                400, "invalid_request_error", "缺少 messages 字段"
+                400, "invalid_request_error", message_error
             )
             return JSONResponse(status_code=status, content=content)
 
@@ -993,30 +1160,11 @@ def create_gateway_router(
 
         # 复用 chat 链路的全部实现（鉴权/额度/选号/重试/用量）：payload 直接
         # 以内存交接，不经过 request body（见 _chat_core 的说明）。
-        resp = await _chat_core(request, payload)
+        resp = await _chat_core(request, payload, authenticated_key=key_row)
 
         # 错误（鉴权/额度/选号/上游）统一转 Anthropic 错误格式
         if resp.status_code != 200:
-            try:
-                data = json.loads(resp.body)
-            except Exception:
-                data = {}
-            oai = data.get("error") or {}
-            err_type = str(oai.get("type") or "api_error")
-            if resp.status_code == 401:
-                err_type = "authentication_error"
-            elif resp.status_code == 429:
-                err_type = "rate_limit_error"
-            elif resp.status_code == 403:
-                err_type = "permission_error"
-            elif err_type == "upstream_error":
-                err_type = "api_error"
-            aerr = anthropic_error(
-                resp.status_code,
-                normalize_error_type(err_type),
-                str(oai.get("message") or "上游错误"),
-            )
-            return JSONResponse(status_code=aerr[0], content=aerr[1])
+            return convert_error(resp)
 
         if not want_stream:
             data = json.loads(resp.body)
@@ -1038,6 +1186,11 @@ def create_gateway_router(
                         yield ev
                 for ev in tr.finish():
                     yield ev
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except Exception:
+                tr.terminal.stream_aborted()
+                raise
             finally:
                 # 外层被客户端断开（GeneratorExit）时显式关闭内层生成器：
                 # 否则内层 gen 悬在 yield 点等 GC，用量记账延迟且断开可能
@@ -1118,28 +1271,6 @@ async def _stream_with_retry(
     # 最后一次异常一并返回：全失败路径的 usage_log/错误提示要用真实原因
     # （此前引用外层未绑定的 last_exc 直接 NameError——2026-11-01 审计）
     return None, ac, base, last_exc
-
-
-def _split_sse_events(line: str) -> list[str]:
-    """把一个流片段拆成若干条完整 SSE 事件（每条一行）。
-
-    上游可能把多个 `data: {...}` 一次性刷进同一个 chunk；若整段只解析第一条，
-    后续的 tool_calls / finish_reason 会被静默丢掉（Anthropic 端点收不到
-    工具调用与结束原因，表现为「回填后再调一次工具」）。
-    """
-    if not isinstance(line, str):
-        line = line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line)
-    out: list[str] = []
-    for raw in line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        raw = raw.strip()
-        if not raw:
-            continue
-        if raw.startswith("data:"):
-            out.append(raw)
-        elif out:
-            # 多行 data 的续行（SSE 规范），拼回上一条
-            out[-1] = out[-1] + "\n" + raw
-    return out
 
 
 async def _iter_sse_lines(resp):
@@ -1230,21 +1361,28 @@ def _take_until_content(it, limit: int = 200):
       正常预算），但必须有独立上限，否则心跳-only 的挂死流会在这个
       线程池调用里无限循环、prefix 无界增长。
     """
-    prefix: list[str] = []
+    prefix: list[str | bytes] = []
+    events = _SSEEventBuffer()
     seen = 0
     keepalives = 0
     while seen < limit and keepalives < _KEEPALIVE_BUDGET:
         try:
             line = next(it)
         except StopIteration:
+            for event in events.feed("", final=True):
+                err = _error_of_event(event)
+                if err:
+                    raise RuntimeError(f"上游流内错误: {err}")
             return prefix or None
-        err = _error_of_event(line)
-        if err:
-            raise RuntimeError(f"上游流内错误: {err}")
+        complete = events.feed(line)
+        for event in complete:
+            err = _error_of_event(event)
+            if err:
+                raise RuntimeError(f"上游流内错误: {err}")
         prefix.append(line)
-        if _chunk_has_payload(line):
+        if any(_event_has_payload(event) for event in complete):
             return prefix
-        if line.startswith(":"):
+        if line.startswith(b":" if isinstance(line, bytes) else ":"):
             keepalives += 1
         else:
             seen += 1

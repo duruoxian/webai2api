@@ -74,11 +74,11 @@ def test_login_status_reports_state(tmp_path, monkeypatch):
 
 def test_login_cancel_calls_manager(tmp_path, monkeypatch):
     called = {}
-    monkeypatch.setattr(
-        LoginManager,
-        "cancel",
-        lambda self, acc_id: called.setdefault("id", acc_id) or {"ok": True},
-    )
+    def cancel(self, acc_id):
+        called["id"] = acc_id
+        return {"ok": True}
+
+    monkeypatch.setattr(LoginManager, "cancel", cancel)
     store, client = _client(tmp_path)
     acc = store.add_account("deepseek", "登录中", {}, "")
     r = client.post(f"/internal/login/cancel/{acc['id']}", headers=_auth())

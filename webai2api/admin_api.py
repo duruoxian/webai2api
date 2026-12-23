@@ -244,7 +244,7 @@ def create_admin_router(
             "accounts": _safe_accounts(accounts),
             "providers": await run_in_threadpool(_provider_cards, store, accounts),
             "login": {a["id"]: login_mgr.state(a["id"]) for a in accounts},
-            "keys": await run_in_threadpool(store.list_keys),
+            "keys": [_safe_key(k) for k in await run_in_threadpool(store.list_keys)],
             "models": [m["id"] for m in catalog],
             "model_providers": {m["id"]: infer_provider(m["id"]) for m in catalog},
             "usage": await run_in_threadpool(store.usage_summary, since_ts, until_ts),
@@ -650,15 +650,17 @@ def create_admin_router(
             status, profile, new_token, new_refresh = await run_in_threadpool(
                 _check, acc
             )
+            if profile:
+                await run_in_threadpool(store.merge_account_profile, account_id, profile)
             await run_in_threadpool(
                 store.set_account_health,
                 account_id,
                 status,
-                profile,
+                None,
                 new_token or None,
                 new_refresh or None,
             )
-            return {"ok": True, "status": status, "profile": profile}
+            return {"ok": True, "status": status, "profile": _safe_profile(profile)}
         except Exception as exc:  # noqa: BLE001
             from .gateway import _classify_error
 
@@ -668,7 +670,8 @@ def create_admin_router(
             # 保持原状（账号照常参与轮询，等下次检查/真实请求再验证）。
             if _classify_error(exc) == "auth":
                 await run_in_threadpool(store.set_account_health, account_id, "expired")
-            return {"ok": False, "error": str(exc)[:300]}
+            logger.warning("账号检测失败（%s）", type(exc).__name__)
+            return {"ok": False, "error": "账号检测失败，请检查登录状态和网络后重试"}
 
     @router.post("/accounts/check-all")
     async def check_all_accounts(request: Request):
@@ -679,28 +682,25 @@ def create_admin_router(
         if monitor is None:
             return {"ok": False, "error": "健康检查未启动"}
         results = await run_in_threadpool(monitor.check_all)
-        return {"ok": True, "results": results}
+        safe = []
+        for row in results:
+            item = {key: value for key, value in row.items() if key in ("id", "status", "health_kept")}
+            if row.get("error"):
+                item["error"] = "账号检测失败，请检查登录状态和网络后重试"
+            safe.append(item)
+        return {"ok": True, "results": safe}
 
     @router.delete("/accounts/{account_id}")
     async def delete_account(account_id: str, request: Request):
         g = _guard(request)
         if g:
             return g
-        acc_del = await run_in_threadpool(store.get_account, account_id)
-        # qwen 账号删除前停掉它的隐藏中继：否则孤儿 WebView2 常驻、relay
-        # worker 继续对已删 id 空转（2026-11-01 审计）
-        if acc_del and acc_del.get("provider") == "qwen":
-            try:
-                from .qwen_relay import stop_relay
+        from .login import valid_account_id
 
-                await run_in_threadpool(stop_relay, account_id)
-            except Exception:  # noqa: BLE001
-                pass
-        await run_in_threadpool(store.delete_account, account_id)
-        await run_in_threadpool(
-            registry.refresh, acc_del.get("provider") if acc_del else None
-        )
-        return {"ok": True}
+        if not valid_account_id(account_id):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid account id"})
+        result = await run_in_threadpool(login_mgr.delete_account, account_id)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     # ── 风险指标 ──
     @router.post("/proxy/test")
@@ -768,7 +768,7 @@ def create_admin_router(
         g = _guard(request)
         if g:
             return g
-        return login_mgr.start(account_id)
+        return await run_in_threadpool(login_mgr.start, account_id)
 
     @router.get("/accounts/{account_id}/login")
     async def login_state(account_id: str, request: Request):
@@ -830,7 +830,7 @@ def create_admin_router(
                     ]
                 except Exception as exc:  # noqa: BLE001
                     row["total"] = -1
-                    row["error"] = str(exc)[:200]
+                    row["error"] = "上游会话操作失败，请检查账号和网络后重试"
                 out.append(row)
             return out
 
@@ -883,7 +883,7 @@ def create_admin_router(
                         )
                     )
                 except Exception as exc:  # noqa: BLE001
-                    row["error"] = str(exc)[:200]
+                    row["error"] = "上游会话操作失败，请检查账号和网络后重试"
                 out.append(row)
             return out
 
@@ -913,7 +913,7 @@ def create_admin_router(
         # 归属人/到期/额度四字段已退役：不再读取请求值，也不再写入
         if note:
             await run_in_threadpool(store.update_key, k["id"], note=note)
-        return {"ok": True, "key": k}
+        return JSONResponse({"ok": True, "key": k}, headers={"Cache-Control": "no-store"})
 
     @router.put("/keys/{key_id}")
     async def update_key(key_id: str, request: Request):
@@ -999,6 +999,55 @@ def create_admin_router(
         day0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         rows = await run_in_threadpool(store.key_daily_by_account, key_id, day0)
         return {"ok": True, "rows": rows}
+
+    @router.post("/keys/{key_id}/reveal")
+    async def key_reveal(key_id: str, request: Request):
+        """Key 明文按需读取，不进入 state/浏览器缓存。"""
+        g = _guard(request)
+        if g:
+            return g
+        import ipaddress
+        from urllib.parse import urlsplit
+
+        def origin(value: str, *, referer: bool = False):
+            if not value or "\\" in value or any(c.isspace() or ord(c) < 32 for c in value):
+                return None
+            try:
+                parsed = urlsplit(value)
+                if (parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                        or parsed.username is not None or parsed.password is not None or parsed.fragment
+                        or (not referer and (parsed.path not in ("", "/") or parsed.query))):
+                    return None
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                return parsed.scheme, parsed.hostname, port
+            except ValueError:
+                return None
+
+        host = request.client.host if request.client else ""
+        try:
+            ip = ipaddress.ip_address(host)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            local = ip.is_loopback
+        except ValueError:
+            local = host == "localhost"
+        target = origin(f"{request.url.scheme}://{request.headers.get('host', '')}")
+        source, ref = request.headers.get("origin"), request.headers.get("referer")
+        browser = any(h in request.headers for h in ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"))
+        if (not local or target is None
+                or any(request.headers.get(h) for h in ("forwarded", "x-forwarded-for", "cf-connecting-ip", "cf-ray"))
+                or (source is not None and origin(source) != target)
+                or (ref is not None and origin(ref, referer=True) != target)
+                or request.headers.get("sec-fetch-site", "").lower() not in ("", "same-origin", "none")
+                or (browser and source is None and ref is None)):
+            return JSONResponse(status_code=403, content={"ok": False, "error": "仅允许本机同源揭示 Key"},
+                                headers={"Cache-Control": "no-store"})
+        raw = await run_in_threadpool(store.find_key_by_id, key_id)
+        if not raw:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "Key 不存在"},
+                                headers={"Cache-Control": "no-store"})
+        logger.info("key_reveal key_id=%s", key_id)
+        return JSONResponse({"ok": True, "key": raw.get("key", "")}, headers={"Cache-Control": "no-store"})
 
     @router.get("/usage/export")
     async def export_usage(
@@ -1209,8 +1258,8 @@ def create_admin_router(
         try:
             res = await run_in_threadpool(_write_opencode_config, snippet)
         except Exception as exc:
-            logger.warning("写入 opencode 配置失败: %s", exc)
-            return {"ok": False, "error": f"自动写入失败：{exc}", "snippet": snippet}
+            logger.warning("写入 opencode 配置失败（%s）", type(exc).__name__)
+            return {"ok": False, "error": "自动写入失败：请检查配置文件和写入权限后重试"}
         return {"ok": True, "config_path": res.get("path"), "provider": "webai2api"}
 
     @router.post("/keys/{key_id}/opencode/disconnect")
@@ -1223,7 +1272,7 @@ def create_admin_router(
         except Exception as exc:
             return {
                 "ok": False,
-                "error": f"移除失败：{exc}",
+                "error": "移除失败：请检查配置文件和写入权限后重试",
                 "hint": '请手动删除 opencode.jsonc 中 provider 下的 "webai2api" 块',
             }
         out = {"ok": True, "config_path": res.get("path")}
@@ -1276,8 +1325,8 @@ def create_admin_router(
         try:
             saved = await run_in_threadpool(models_config.save, new_cfg)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("保存模型配置失败: %s", exc)
-            return {"ok": False, "error": f"保存失败：{exc}"}
+            logger.warning("保存模型配置失败（%s）", type(exc).__name__)
+            return {"ok": False, "error": "保存失败：请检查模型配置格式和写入权限后重试"}
         # 刷新账号池，让新模型的默认选择即时生效
         try:
             registry.refresh()
@@ -1358,7 +1407,7 @@ def _proxy_probe(proxy_url: str) -> dict:
     try:
         px = parse_proxy(proxy_url)
     except ProxyConfigError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": "代理地址无效，请检查协议、主机和端口"}
     if px is None:
         return {"ok": False, "error": "代理地址为空或无法解析"}
 
@@ -1435,7 +1484,7 @@ def _proxy_probe(proxy_url: str) -> dict:
     if not exit_ip:
         return {
             "ok": False,
-            "error": f"代理不可用：{err}",
+            "error": "代理不可用，请检查地址、认证和网络后重试",
             "direct_ip": direct,
             "elapsed_ms": elapsed,
         }
@@ -1515,6 +1564,34 @@ def _network_status() -> dict:
     }
 
 
+def _safe_key(row: dict) -> dict:
+    value = str(row.get("key") or "")
+    masked = (f"(len={len(value)})" if len(value) <= 12 else f"{value[:8]}…{value[-4:]}") if value else ""
+    return {**row, "key": masked, "key_masked": True}
+
+
+def _safe_proxy(value: str) -> tuple[str, bool]:
+    from urllib.parse import urlsplit
+
+    raw = str(value or "")
+    try:
+        parsed = urlsplit(raw if "://" in raw else "http://" + raw)
+        masked = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        masked = "@" in raw
+    return ("" if masked else raw), masked
+
+
+def _safe_profile(profile) -> dict:
+    """仅返回旧面板实际展示的标量画像；HAR/headers/token 均不出管理响应。"""
+    if not isinstance(profile, dict):
+        return {}
+    allowed = {"ua", "platform", "nickname", "avatar", "username", "name", "user_id",
+               "phone_masked", "email_masked", "plan", "tier", "vip", "balance"}
+    return {key: value for key, value in profile.items()
+            if key in allowed and isinstance(value, (str, int, float, bool, type(None)))}
+
+
 def _safe_account(a: dict) -> dict:
     """返回账号（凭证脱敏）。"""
     import json as _json
@@ -1523,6 +1600,7 @@ def _safe_account(a: dict) -> dict:
         profile = _json.loads(a.get("profile") or "{}")
     except Exception:
         profile = {}
+    safe_proxy, proxy_masked = _safe_proxy(a.get("proxy", ""))
     return {
         "id": a["id"],
         "provider": a["provider"],
@@ -1535,8 +1613,10 @@ def _safe_account(a: dict) -> dict:
         "has_cookie": bool(a.get("cookie")),
         "health": a.get("health", ""),
         "checked_at": a.get("checked_at", 0),
-        "profile": profile,
-        "proxy": a.get("proxy", ""),
+        "profile": _safe_profile(profile),
+        "proxy": safe_proxy,
+        "has_proxy": bool(a.get("proxy")),
+        "proxy_masked": proxy_masked,
         "egress": a.get("egress", "system"),
         "created_at": a["created_at"],
         "updated_at": a["updated_at"],

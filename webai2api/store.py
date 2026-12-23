@@ -283,6 +283,32 @@ class Store:
             row = c.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_account_metadata(self, account_id: str) -> dict | None:
+        """登录编排和删除不需要加载凭据；保留原账号 schema。"""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id,provider,name,enabled,note,health,checked_at,created_at,updated_at "
+                "FROM accounts WHERE id=?", (account_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def merge_account_profile(self, account_id: str, profile: dict) -> None:
+        """健康检测只更新它认识的字段，不覆盖登录 UA 等已有画像。"""
+        if not isinstance(profile, dict):
+            return
+        with self._conn() as c:
+            row = c.execute("SELECT profile FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not row:
+                return
+            try:
+                existing = json.loads(row["profile"] or "{}")
+            except (TypeError, ValueError):
+                existing = {}
+            merged = dict(existing) if isinstance(existing, dict) else {}
+            merged.update(profile)
+            c.execute("UPDATE accounts SET profile=?, updated_at=? WHERE id=?",
+                      (json.dumps(merged, ensure_ascii=False), _now(), account_id))
+
     def add_account(self, provider: str, name: str, credentials: dict, note: str = "") -> dict:
         aid = gen_id("acc")
         t = _now()

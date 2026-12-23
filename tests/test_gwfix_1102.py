@@ -376,6 +376,7 @@ def test_relay_rejects_missing_token(relay_server):
     with pytest.raises(urllib.error.HTTPError) as ei:
         urllib.request.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=5)
     assert ei.value.code == 403
+    assert not _rt.stop.is_set(), "未鉴权请求不得触发停止"
 
 
 def test_relay_accepts_valid_token(relay_server):
@@ -388,7 +389,9 @@ def test_relay_accepts_valid_token(relay_server):
         timeout=5,
     ) as r:
         assert r.status == 200
-    assert rt.stop.is_set()
+        assert json.loads(r.read()) == {"ok": True}
+    # ACK 先于 handler 设置事件；等待事件而非假设跨线程调度顺序。
+    assert rt.stop.wait(timeout=1), "有效停止请求 ACK 后必须设置停止事件"
 
 
 def test_relay_body_size_limit(relay_server):

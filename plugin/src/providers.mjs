@@ -196,13 +196,27 @@ export function combinedFallbacks() {
   return out;
 }
 
-// 合并后的供应商接受全部平台的模型；按前缀判定模型属于哪个平台。
-export function platformForModel(model) {
+// 明确归属优先；只有旧目录未提供归属时才按静态 ID / 前缀兼容。
+export function platformForModel(model, metadata) {
+  const ownerOf = (source) => {
+    const provider = typeof source?.provider === "string" ? source.provider.trim().toLowerCase() : "";
+    const owner = typeof source?.owned_by === "string" ? source.owned_by.trim().toLowerCase() : "";
+    return provider || (owner ? owner.replace(/-web$/, "") : undefined);
+  };
+  // options 是 Magpie 编译时保留的字段；本轮目录归属优先于继承的旧 options。
+  const compiled = metadata?.options?.webai2apiPlatform;
+  const declared = ownerOf(metadata)
+    ?? (typeof compiled === "string" ? compiled : undefined)
+    ?? ownerOf(metadata?.options);
+  if (declared !== undefined) return Object.hasOwn(PLATFORMS, declared) ? declared : "";
   const id = String(model || "")
     .replace(/^[^/]+\//, "")
     .replace(/^webai-[^/]+\//, "")
     .toLowerCase();
   if (!id) return "";
+  for (const platform of PLATFORM_ORDER) {
+    if (Object.keys(PLATFORMS[platform].models).some((mid) => mid.toLowerCase() === id)) return platform;
+  }
   for (const platform of PLATFORM_ORDER) {
     if ((MODEL_PREFIXES[platform] || []).some((p) => id.startsWith(p))) return platform;
   }

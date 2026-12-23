@@ -1,6 +1,5 @@
 import path from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import {
   PLATFORMS,
   PLATFORM_ORDER,
@@ -25,13 +24,9 @@ const isSidecarDown = (err) =>
   );
 const SIDECAR_DOWN_TEXT = "本地服务正在启动，请稍后重试（无需操作）";
 
-// 插件目录：本地安装时 bin/webai2api.exe 随插件一起分发。
-const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-const bundledSidecar = path.join(
-  pluginDir,
-  "bin",
-  process.platform === "win32" ? "webai2api.exe" : "webai2api"
-);
+const isConnectionRefused = (err) =>
+  err?.code === "ECONNREFUSED" || err?.cause?.code === "ECONNREFUSED" ||
+  /ECONNREFUSED|Connection refused/i.test(String(err?.message || err));
 
 // 一个 sidecar 服务全部平台：模块级 promise，避免并发启动多个进程。
 const sharedSidecars = new Map();
@@ -47,10 +42,11 @@ function sharedSidecar(key, factory) {
 }
 
 function makeRuntime(input, options = {}) {
-  // Magpie 插件选项：第二参数 + input.magpie.options + magpie.option(provider, key)。
+  // 运行参数来自第二参数 / options 对象；host option 只读取已声明的布尔键。
   const magpieOpts = isPlainObject(input?.magpie?.options) ? input.magpie.options : {};
   const opt = (key, fallback) => {
-    const fromHook = input?.magpie?.option?.(COMBINED_ID, key);
+    // Magpie 对未声明的键恒返回 false，不能覆盖 port/bin/token 等运行参数。
+    const fromHook = key === "poolMode" ? input?.magpie?.option?.(COMBINED_ID, key) : undefined;
     return fromHook ?? options[key] ?? magpieOpts[key] ?? fallback;
   };
   const clampInt = (value, fallbackValue, min, max) => {
@@ -66,19 +62,11 @@ function makeRuntime(input, options = {}) {
     }
   };
 
-  // 本地安装优先用插件自带的 sidecar。
+  // 启动命令的优先级统一交给 sidecar 解析，显式配置优先于内置程序。
   const sidecarOptions = { ...options, ...magpieOpts };
-  for (const k of ["port", "baseUrl", "token", "command", "pollIntervalMs", "loginTimeoutMs", "poolMode"]) {
+  for (const k of ["port", "baseUrl", "token", "command", "bin", "download", "pollIntervalMs", "loginTimeoutMs", "poolMode"]) {
     const v = opt(k, undefined);
     if (v !== undefined) sidecarOptions[k] = v;
-  }
-  if (!sidecarOptions.command && existsSync(bundledSidecar)) {
-    sidecarOptions.command = [
-      bundledSidecar,
-      "--headless",
-      "--port",
-      String(sidecarOptions.port || 18321),
-    ];
   }
 
   // 用最终生效的端口做键：Magpie 选项里改了 port 也不会和默认端口串实例。
@@ -131,7 +119,8 @@ function makeRuntime(input, options = {}) {
 function makeHooks(input, options = {}) {
   const rt = makeRuntime(input, options);
   const { opt, log, getSidecar, resetSidecar, pollIntervalMs, loginTimeoutMs } = rt;
-  const poolMode = Boolean(opt("poolMode", false));
+  // 宿主在工厂返回后才注册选项，且账号池开关可随后改变。
+  const poolMode = () => Boolean(opt("poolMode", false));
   const fallbackChain = combinedFallbacks();
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
@@ -157,21 +146,42 @@ function makeHooks(input, options = {}) {
       return null;
     }
     if (!isPlainObject(data)) return null;
-    const ids = new Set(); // oauth 账号在 sidecar 的 id（metadata.account）
-    const apiKeys = new Set(); // Magpie 侧的 auth key（note 对账）
+    const ids = new Set(); // OAuth 的 metadata.account 或旧版 access
+    const apiKeys = new Set(); // Magpie 侧的 auth key（CanTrust note 对账）
     const apiHints = new Set(); // API Key 末四位（老账号兜底）
+    const legacyProviderIds = new Set(Object.values(PLATFORMS).map(({ id }) => id));
     for (const [key, entry] of Object.entries(data)) {
-      if (String(key).split("#")[0] !== COMBINED_ID) continue;
-      if (!isPlainObject(entry)) continue;
-      const account = String(entry?.metadata?.account || "").trim();
-      if (account) ids.add(account);
-      if (entry.type === "api" && typeof entry.key === "string") {
-        const k = entry.key.trim();
-        if (k) {
-          apiKeys.add(key);
-          if (k.length >= 4) apiHints.add(k.slice(-4));
-        }
+      const providerId = key.split("#")[0];
+      if (providerId !== COMBINED_ID && !legacyProviderIds.has(providerId)) {
+        // 未知旧插件仍可能拥有账号，不能据此推断删除。
+        if (key.startsWith("webai-")) return null;
+        continue;
       }
+      if (!isPlainObject(entry)) return null;
+      const metadata = entry.metadata;
+      if (metadata !== undefined && metadata !== null && !isPlainObject(metadata)) return null;
+      if (entry.type === "api") {
+        const k = typeof entry.key === "string" ? entry.key.trim() : "";
+        if (!k) return null;
+        // 宿主 key/note 迁移不改变已绑定账号，metadata.account 仍是存活凭据。
+        if (isPlainObject(metadata) && Object.hasOwn(metadata, "account")) {
+          if (typeof metadata.account !== "string" || !/^acc-[A-Za-z0-9_-]{1,124}$/.test(metadata.account.trim())) return null;
+          ids.add(metadata.account.trim());
+        }
+        apiKeys.add(key);
+        if (k.length >= 4) apiHints.add(k.slice(-4));
+        continue;
+      }
+      const hasMetadataAccount = isPlainObject(metadata) && Object.hasOwn(metadata, "account");
+      const rawAccount = hasMetadataAccount ? metadata.account : entry.access;
+      if (typeof rawAccount !== "string") return null;
+      const account = rawAccount.trim();
+      if (!/^acc-[A-Za-z0-9_-]{1,124}$/.test(account)) return null;
+      if (hasMetadataAccount && typeof entry.access === "string") {
+        const accessAccount = entry.access.trim();
+        if (/^acc-[A-Za-z0-9_-]{1,124}$/.test(accessAccount) && accessAccount !== account) return null;
+      }
+      ids.add(account);
     }
     return { ids, apiKeys, apiHints };
   };
@@ -195,7 +205,7 @@ function makeHooks(input, options = {}) {
       const data = await res.json().catch(() => ({}));
       for (const a of data.accounts || []) {
         const id = String(a.id || "");
-        if (!id || live.ids.has(id)) continue;
+        if (!id || live.ids.has(id) || a.login_pending) continue;
         // 刚创建的账号留给正在进行的登录认领。
         const born = Number(a.created_at || 0);
         if (born && now - born * 1000 < RECONCILE_FRESH_MS) continue;
@@ -299,6 +309,19 @@ function makeHooks(input, options = {}) {
         const status = data?.state?.status;
         if (status === "success") {
           const account = String(data?.account?.id || session);
+          const claimRes = await sidecarFetch({
+            baseUrl: sc.baseUrl,
+            token: sc.token,
+            path: `/internal/login/claim/${encodeURIComponent(account)}`,
+            method: "POST",
+            fetchImpl: options.fetchImpl,
+            signal,
+          });
+          const claim = await claimRes.json();
+          if (!claimRes.ok || !claim.ok) {
+            message = claim.error || "登录结果确认失败，请重新点一次登录";
+            break;
+          }
           result = successResult(account);
           break;
         }
@@ -358,8 +381,8 @@ function makeHooks(input, options = {}) {
         signal,
       });
     } catch (err) {
-      // 登录窗口还没开出来就连不上：重启一次 sidecar 再试，仍失败给可读提示。
-      if (!isSidecarDown(err)) throw err;
+      // 仅明确拒连且未取消时重试；模糊断线可能已开出登录窗口，不能重放。
+      if (signal?.aborted || !isConnectionRefused(err)) throw err;
       log(`[webai2api] sidecar 掉线，重启后重试登录：${err?.message || err}`);
       try {
         sc = await resetSidecar();
@@ -426,12 +449,36 @@ function makeHooks(input, options = {}) {
       }
       return { account: String(data.account.id), platform: "cantrust" };
     }
-    if (poolMode) return { account: "", platform: "" };
+    if (poolMode()) return { account: "", platform: "" };
     if (auth?.metadata?.account) {
       return { account: String(auth.metadata.account), platform };
     }
     if (auth?.access) return { account: String(auth.access), platform };
     return { account: "", platform };
+  };
+
+  // 旧认证只有账号 id 时必须从 sidecar 精确补齐平台；查询失败不能悄悄用池。
+  const completeAccountBinding = async (sc, binding, signal) => {
+    if (poolMode() || !binding.account || binding.platform) return binding;
+    const fail = () => new Error("webai2api: 无法确认已登录账号的平台，请刷新账号或重新登录");
+    const res = await sidecarFetch({
+      baseUrl: sc.baseUrl,
+      token: sc.token,
+      path: "/internal/accounts",
+      fetchImpl: options.fetchImpl,
+      signal,
+    });
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      throw fail();
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.ok !== true || !Array.isArray(data.accounts)) throw fail();
+    const matches = data.accounts.filter((a) => isPlainObject(a) && a.id === binding.account);
+    if (matches.length !== 1) throw fail();
+    const platform = String(matches[0].provider || "").trim().toLowerCase();
+    if (!Object.hasOwn(PLATFORMS, platform)) throw fail();
+    return { account: binding.account, platform };
   };
 
   const methods = [
@@ -465,7 +512,7 @@ function makeHooks(input, options = {}) {
         },
       ],
       methods,
-      async loader(getAuth) {
+      async loader(getAuth, provider) {
         let sc = null;
         try {
           sc = await getSidecar();
@@ -479,13 +526,28 @@ function makeHooks(input, options = {}) {
         } catch (err) {
           log(`[webai2api] account bind failed: ${err?.message || err}`);
         }
+        const requestPlatform = (model) => {
+          if (!isPlainObject(provider?.models)) return platformForModel(model);
+          const entry = provider.models[model] ?? Object.values(provider.models).find((m) => m?.api?.id === model);
+          // 编译后的目录是此 loader 的权威边界，已过滤/删除的模型不再按前缀固定。
+          return entry ? platformForModel(model, entry) : "";
+        };
         return {
           baseURL: sc ? `${sc.baseUrl}/v1` : "http://127.0.0.1:18321/v1",
           async fetch(url, init) {
-            if (!sc) throw new Error("webai2api sidecar 未就绪");
+            init?.signal?.throwIfAborted?.();
+            // 首次启动失败不会把 loader 永久锁死，后续请求可重新获取。
+            if (!sc) {
+              try {
+                sc = await getSidecar();
+              } catch (err) {
+                log(`[webai2api] sidecar unavailable: ${err?.message || err}`);
+                throw new Error(SIDECAR_DOWN_TEXT);
+              }
+            }
             // 没登录、且没开账号池：直接说清楚，别悄悄用 sidecar 里的旧账号
             //（Magpie 里移除账号后，sidecar 里的记录还在）。
-            if (!poolMode && !binding.account) {
+            if (!poolMode() && !binding.account) {
               throw new Error("webai2api: 还没有登录账号，请在 Magpie 里点登录");
             }
             const u = new URL(url);
@@ -505,17 +567,17 @@ function makeHooks(input, options = {}) {
             const rawModel = String(payload?.model || "");
             // 兼容 <provider>/<model> 形式（Magpie 有时会把前缀带上）。
             const model = rawModel.replace(/^[^/]+\//, "");
-            const modelPlatform = platformForModel(model);
+            const modelPlatform = requestPlatform(model);
 
-            // 账号固定只在「这个账号的平台 == 请求模型的平台」时生效；
-            // 换平台模型时交给 sidecar 的对应账号池，避免拿一个平台的号去跑另一个平台。
-            const account =
-              binding.account && modelPlatform && binding.platform === modelPlatform
-                ? binding.account
-                : "";
-
-            const send = (body) =>
-              sidecarFetch({
+            const send = async (body) => {
+              // 查询失败不缓存空平台，也不发送生成；与生成共享一次连接拒绝重试边界。
+              binding = await completeAccountBinding(sc, binding, init?.signal);
+              // 同平台固定原账号；换平台仍按既定策略落对应平台账号池。
+              const account =
+                !poolMode() && binding.account && modelPlatform && binding.platform === modelPlatform
+                  ? binding.account
+                  : "";
+              return sidecarFetch({
                 baseUrl: sc.baseUrl,
                 token: sc.token,
                 path: `${u.pathname}${u.search}`,
@@ -526,13 +588,14 @@ function makeHooks(input, options = {}) {
                 fetchImpl: options.fetchImpl,
                 signal: init?.signal,
               });
+            };
 
             let res;
             try {
               res = await send(init?.body);
             } catch (err) {
-              // sidecar 掉线：重启一次再重试，避免整个会话卡死到重启 Magpie。
-              if (!/ECONNREFUSED|Connection refused|fetch failed|Unable to connect/i.test(String(err?.message || err))) {
+              // 只重试明确未建立连接的请求；模糊断线可能已开始生成，不能重放。
+              if (init?.signal?.aborted || !isConnectionRefused(err)) {
                 throw err;
               }
               log(`[webai2api] sidecar 掉线，重启中：${err?.message || err}`);
@@ -544,8 +607,9 @@ function makeHooks(input, options = {}) {
             const chain = model ? fallbackChain[model] : null;
             if (!RETRYABLE.has(res.status) || !chain?.length) return res;
 
-            try { await res.body?.cancel?.(); } catch { /* ignore */ }
             for (const alt of chain) {
+              // 仅释放即将被替代的响应；最后一次失败的正文仍交给宿主读取。
+              try { await res.body?.cancel?.(); } catch { /* ignore */ }
               log(`[webai2api] ${model} → ${alt}（上游 ${res.status}）`);
               const altRes = await send(JSON.stringify({ ...payload, model: alt }));
               if (!RETRYABLE.has(altRes.status)) {
@@ -561,7 +625,6 @@ function makeHooks(input, options = {}) {
                   return altRes;
                 }
               }
-              try { await altRes.body?.cancel?.(); } catch { /* ignore */ }
               res = altRes;
             }
             return res;
@@ -627,29 +690,53 @@ function makeHooks(input, options = {}) {
             account: binding.account,
             fetchImpl: options.fetchImpl,
           });
-          if (!res.ok) return fallback();
+          if (!res.ok) {
+            try { await res.body?.cancel?.(); } catch { /* ignore */ }
+            return fallback();
+          }
           const data = await res.json();
+          if (!isPlainObject(data) || !Array.isArray(data.data) || data.data.some((m) =>
+            !isPlainObject(m) || typeof m.id !== "string" || !m.id.trim()
+          )) return fallback();
           // 只列 sidecar 真正能服务的模型（没有可用账号的平台 sidecar 不会返回；
           // 模型条数以前是「静态全量预置」，导致面板上摆着一堆选了必报错的死模型）。
           const out = {};
-          for (const m of data?.data || []) {
-            const id = String(m?.id || "").trim();
-            if (!id) continue;
-            // 只收五个内置平台的模型，别把自定义站点混进这个供应商。
-            if (!platformForModel(id)) continue;
+          for (const m of data.data) {
+            const id = m.id.trim();
+            // 明确归属优先于 ID / 前缀，只收五个内置平台，别混入自定义站点。
+            const platform = platformForModel(id, m);
+            if (!platform) continue;
             // 以 sidecar 元数据为准；静态定义只用来补显示名/档位。
             const known = staticModelEntry(id) || {};
+            const name = [m.name, m.display].find((value) => typeof value === "string" && value.trim());
+            const reasoning = typeof m.capabilities?.reasoning === "boolean"
+              ? m.capabilities.reasoning
+              : m.capabilities?.reasoning?.supported;
             const entry = {
               name: id,
               limit: { context: 131072, output: 32768 },
               tool_call: true,
               ...known,
+              ...(name !== undefined ? { name } : {}),
+              options: {
+                ...provider?.models?.[id]?.options,
+                webai2apiPlatform: platform,
+              },
+              api: {
+                id,
+                npm: provider?.npm || "@ai-sdk/openai-compatible",
+                ...provider?.models?.[id]?.api,
+                // 宿主可能带着静态默认端口的编译 API；请求地址必须以当前 sidecar 为准。
+                url: `${sc.baseUrl}/v1`,
+              },
               ...(m.limit ? { limit: m.limit } : {}),
-              ...(m.capabilities?.reasoning ? { reasoning: true } : {}),
+              ...(typeof reasoning === "boolean" ? { reasoning } : {}),
             };
             out[id] = entry;
+            // 显式禁用优先于静态档位和远端 variants；缺省能力才保留旧版本兜底。
+            if (entry.reasoning === false) delete entry.variants;
             // 档位/标签由 sidecar 的模型元数据驱动（data/models.json 的 meta）。
-            if (Array.isArray(m.variants) && m.variants.length) {
+            else if (Array.isArray(m.variants) && m.variants.length) {
               entry.reasoning = true;
               entry.variants = Object.fromEntries(m.variants.map((v) => [String(v), {}]));
             }
@@ -657,8 +744,7 @@ function makeHooks(input, options = {}) {
             if (typeof m.free === "boolean") entry.free = m.free;
             if (typeof m.rate === "number") entry.rate = m.rate;
           }
-          // 空清单（全部平台停用）交给宿主保留原配置，别把模型全清掉。
-          if (!Object.keys(out).length) return fallback();
+          // 合法空清单（或仅有自定义站点模型）同样是权威成功结果，不复活旧模型。
           return out;
         } catch {
           return fallback();

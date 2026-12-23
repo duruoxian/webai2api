@@ -59,13 +59,18 @@ def test_models_carry_capabilities(tmp_path):
         caps = m.get("capabilities")
         assert isinstance(caps, dict) and caps.get("output") == ["text"]
         assert isinstance(m.get("limit"), dict)
-    # 真实能力：deepseek/GLM 有图片，kimi/qwen 没有；deepseek-chat 无思考
-    assert data["deepseek-chat"]["capabilities"]["input"] == ["image", "text"]
+    # Match MAIN's authoritative defaults without re-advertising legacy IDs.
+    from webai2api.providers import PROVIDER_MODELS
+
+    deepseek_default = PROVIDER_MODELS["deepseek"][0]
+    assert data[deepseek_default]["capabilities"]["input"] == ["image", "text"]
     assert data["GLM-5.3"]["capabilities"]["input"] == ["image", "text"]
     assert data["kimi-k3"]["capabilities"]["input"] == ["text"]
     assert data["qwen3.7-plus"]["capabilities"]["input"] == ["text"]
-    assert data["deepseek-chat"]["capabilities"]["reasoning"]["supported"] is False
-    assert data["deepseek-reasoner"]["capabilities"]["reasoning"]["supported"] is True
+    assert data[deepseek_default]["capabilities"] == model_capabilities(deepseek_default)
+    # Legacy requests/snippets keep their capability contract, but need not be listed.
+    assert model_capabilities("deepseek-chat")["reasoning"]["supported"] is False
+    assert model_capabilities("deepseek-reasoner")["reasoning"]["supported"] is True
 
 
 def test_capabilities_source_shared_with_snippet(tmp_path):

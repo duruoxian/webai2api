@@ -52,7 +52,12 @@ def test_workflow_single_edition():
     yml = _read(".github/workflows/build-release.yml")
     assert "webai2api-lite" not in yml, "CI 不应再有 lite 分支"
     assert "EDITION" not in yml, "CI 不应再有版本选择变量"
-    assert '"$env:DIST/$env:APPNAME"' in yml, "打包步骤必须按变量取产物目录"
+    assert "python -B -m PyInstaller webai2api.spec --noconfirm --distpath dist --workpath build" in yml
+    assert "--dir dist/webai2api --archive-root webai2api" in yml
+    assert "Compress-Archive -Path dist/webai2api -DestinationPath dist/webai2api-win64.zip" in yml
+    assert '"release/webai2api-desktop-$version-win64.zip"' in yml
+    assert "webai2api-sidecar-" not in yml
+    assert "Compress-Archive -Path dist/webai2api/webai2api.exe" not in yml
 
 
 def test_main_spec_still_edition_free():

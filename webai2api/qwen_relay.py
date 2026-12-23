@@ -541,6 +541,29 @@ class _Handler(BaseHTTPRequestHandler):
         got = self.headers.get("x-relay-token") or ""
         return hmac.compare_digest(str(got), want)
 
+    def _drain_body(self) -> None:
+        """Consume a small control body before replying, bounded by size/time."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if not 0 <= length <= 2_000_000:
+            self.close_connection = True
+            return
+        if not length:
+            return
+        previous_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(
+                min(previous_timeout, 1.0) if previous_timeout is not None else 1.0)
+            if len(self.rfile.read(length)) != length:
+                self.close_connection = True
+        except (OSError, ValueError):
+            self.close_connection = True
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def _read_body(self, limit: int = 2_000_000):
         """读 JSON 请求体，带体积上限（防本机进程无限制打爆内存）。"""
         try:
@@ -576,9 +599,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._authorized():
+            self._drain_body()
             self._send_json({"error": "unauthorized"}, 403)
             return
         if self.path.startswith("/shutdown"):
+            self._drain_body()
             self._send_json({"ok": True})
             self.runtime.stop.set()
             return
@@ -690,14 +715,23 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def _run_webview(acc_id: str, quiet: bool = False) -> None:
+    store = Store(user_data_dir() / "webai2api.db")
+    try:
+        _run_webview_with_store(acc_id, store, quiet=quiet)
+    finally:
+        try:
+            store.checkpoint()
+        finally:
+            store.close()
+
+
+def _run_webview_with_store(acc_id: str, store, quiet: bool = False) -> None:
     global _RUNTIME
     import webview
 
     data_dir = user_data_dir()
-    store = Store(data_dir / "webai2api.db")
     acc = store.get_account(acc_id)
     if not acc or acc.get("provider") != "qwen":
-        clear_state(acc_id)
         return
 
     storage = data_dir / "browser_profiles" / acc_id
@@ -724,21 +758,16 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
     token = uuid.uuid4().hex + uuid.uuid4().hex
     server.relay_token = token
     port = server.server_port
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    write_state(acc_id, {
-        "pid": os.getpid(),
-        "port": port,
-        "provider": "qwen",
-        "started_at": time.time(),
-        "token": token,
-    })
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
 
     def _wait_ready(timeout: float) -> bool:
         """等页面重新加载完、pywebview 桥接与注入脚本都就位。"""
         runtime.ready = False
         deadline = time.time() + timeout
-        while time.time() < deadline and not runtime.stop.is_set():
-            time.sleep(0.5)
+        while time.time() < deadline:
+            if runtime.stop.wait(0.5):
+                return False
             try:
                 url = window.get_current_url() or ""
             except Exception:
@@ -766,8 +795,7 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
             last_check = 0.0
             last_sync = 0.0
             last_token = ""
-            while not runtime.stop.is_set():
-                time.sleep(1.0)
+            while not runtime.stop.wait(1.0):
                 # 请求侧发现过期会置位；这里统一整页重载换票
                 if runtime.reload_needed.is_set():
                     runtime.reload_needed.clear()
@@ -825,58 +853,69 @@ def _run_webview(acc_id: str, quiet: bool = False) -> None:
                     except Exception:
                         pass
         finally:
+            runtime.stop.set()
             try:
-                server.shutdown()
+                window.destroy()
             except Exception:
                 pass
-            clear_state(acc_id)
 
-    webview.start(worker, storage_path=str(storage), private_mode=False)
+    worker_done = threading.Event()
+    worker_started = threading.Event()
+
+    def managed_worker():
+        worker_started.set()
+        try:
+            worker()
+        finally:
+            worker_done.set()
+
+    try:
+        write_state(acc_id, {
+            "pid": os.getpid(), "port": port, "provider": "qwen",
+            "started_at": time.time(), "token": token,
+        })
+        webview.start(managed_worker, storage_path=str(storage), private_mode=False)
+    finally:
+        runtime.stop.set()
+        # pywebview's worker can still be syncing credentials; join its work
+        # before the caller checkpoints/closes this relay's original Store.
+        if worker_started.is_set():
+            worker_done.wait()
+        server.shutdown()
+        server.server_close()
+        server_thread.join()
+        _RUNTIME = None
+        # Parent/next bootstrap clears state only after confirming this process
+        # exited. Removing it here would hide a still-live helper from callers.
 
 
 def run_qwen_relay(acc_id: str, quiet: bool = False) -> None:
-    _run_webview(acc_id, quiet=quiet)
+    from .profile_lock import ProfileLock, valid_account_id
+
+    if not valid_account_id(acc_id):
+        raise ValueError("invalid account_id")
+    lock = ProfileLock(acc_id, "relay")
+    if not lock.acquire(reclaim_dead=True):
+        raise RuntimeError("profile_locked")
+    try:
+        _run_webview(acc_id, quiet=quiet)
+    finally:
+        lock.release()
 
 
 # ── 主程序侧：启动 / 复用 ──────────────────────────────────
 
-def stop_relay(acc_id: str, timeout: float = 5.0) -> None:
-    """停止指定账号的中继（登录前/退出时用）。"""
-    st = read_state(acc_id)
-    port = int(st.get("port") or 0)
-    pid = int(st.get("pid") or 0)
-    if port:
-        try:
-            import urllib.request
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    f"http://127.0.0.1:{port}/shutdown",
-                    data=b"{}",
-                    method="POST",
-                    headers={"X-Relay-Token": str(st.get("token") or "")}),
-                timeout=2)
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if pid:
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                               capture_output=True, timeout=timeout,
-                               creationflags=0x08000000)
-            else:
-                os.kill(pid, 15)
-        except Exception:
-            pass
-    clear_state(acc_id)
+def stop_relay(acc_id: str, timeout: float = 5.0) -> bool:
+    """兼容入口：统一走身份/退出确认门，不能凭状态文件 PID 强杀。"""
+    from .relay_control import stop_relay as confirmed_stop
+
+    return confirmed_stop("qwen", acc_id, timeout=timeout, wait_exit=True)
 
 
-def stop_all_relays() -> None:
-    try:
-        for p in _state_dir().glob("*.json"):
-            stop_relay(p.stem)
-    except Exception:
-        pass
+def stop_all_relays() -> dict[str, bool]:
+    from .relay_control import stop_all
+
+    return stop_all()
 
 
 _ENSURE_LOCKS: dict[str, threading.Lock] = {}
@@ -917,26 +956,42 @@ class RelayManager:
         except Exception:
             return {}
 
-    def ensure(self, timeout: float = 45.0, quiet: bool = False) -> int:
+    def ensure(self, timeout: float = 45.0, quiet: bool = False, *,
+               stop_event: threading.Event | None = None) -> int:
+        from .profile_lock import valid_account_id
+        from .relay_control import owned_child, register_child
+
+        if not valid_account_id(self.acc_id):
+            raise ValueError("invalid account_id")
+        stop = stop_event if stop_event is not None else threading.Event()
         with self._lock:
+            if stop.is_set():
+                raise RuntimeError("relay startup cancelled")
             st = read_state(self.acc_id)
-            port = int(st.get("port") or 0)
-            pid = int(st.get("pid") or 0)
+            try:
+                port = int(st.get("port") or 0)
+                pid = int(st.get("pid") or 0)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise RuntimeError("invalid relay state") from exc
+            if (pid < 0 or not 0 <= port <= 65535 or (st and not pid)
+                    or st.get("provider") not in (None, "", "qwen")):
+                raise RuntimeError("unverifiable relay state")
             started = False
-            if port and pid and self._alive(pid):
+            if owned_child(self.acc_id) is not None or (pid and self._alive(pid)):
                 # 已有中继进程：只等它就绪，绝不重复启动（会抢同一个 profile）
                 pass
             else:
-                if port:
-                    clear_state(self.acc_id)
+                if st and not stop_relay(self.acc_id, timeout=0):
+                    raise RuntimeError("relay exit not confirmed")
                 flags = 0x08000000 if os.name == "nt" else 0
                 try:
-                    subprocess.Popen(
+                    process = subprocess.Popen(
                         self._helper_cmd(self.acc_id, quiet=quiet),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         creationflags=flags,
                     )
+                    register_child(self.acc_id, process)
                 except Exception as exc:  # noqa: BLE001
                     raise RuntimeError(f"启动千问中继失败: {exc}") from exc
                 started = True
@@ -944,7 +999,12 @@ class RelayManager:
             deadline = time.time() + timeout
             last_err = ""
             while time.time() < deadline:
-                time.sleep(0.8)
+                if stop.wait(0.2):
+                    if started:
+                        stop_relay(self.acc_id, timeout=1.0)
+                    raise RuntimeError("relay startup cancelled")
+                if started and process.poll() is not None:
+                    break
                 st = read_state(self.acc_id)
                 port = int(st.get("port") or 0)
                 if not port:
@@ -955,27 +1015,16 @@ class RelayManager:
                 last_err = str(health.get("error") or "")
                 if started and not self._alive(int(st.get("pid") or 0)):
                     break
+            if started:
+                stop_relay(self.acc_id, timeout=1.0)
             raise RuntimeError(f"千问中继启动超时{('：' + last_err) if last_err else ''}")
 
     @staticmethod
     def _alive(pid: int) -> bool:
-        if pid <= 0:
-            return False
-        if os.name == "nt":
-            try:
-                out = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                    capture_output=True, text=True, timeout=5,
-                    creationflags=0x08000000,
-                ).stdout
-                return str(pid) in out
-            except Exception:
-                return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return False
+        from .profile_lock import pid_alive
+
+        return pid_alive(pid)
+
 
 def _health_payload(runtime: "_Runtime") -> dict:
     """中继 /health 应答体；active=是否有进行中的请求（内存看护的空闲依据）。"""
@@ -1090,30 +1139,25 @@ def relay_tree_rss_mb(pid: int) -> float:
 
 
 def _relay_alive(pid: int) -> bool:
-    try:
-        if os.name == "nt":
-            import ctypes
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # SYNCHRONIZE
-            if h:
-                ctypes.windll.kernel32.CloseHandle(h)
-                return True
-            return False
-        os.kill(pid, 0)
-        return True
-    except Exception:
-        return False
+    from .profile_lock import pid_alive
+
+    return pid_alive(pid)
 
 
 def _should_recycle(rss_mb: float, limit_mb: float, health: dict) -> bool:
     """回收判定（纯函数，供测试）：超阈值 且 中继空闲。"""
     return (limit_mb > 0 and rss_mb > limit_mb
-            and bool(health) and health.get("ok") and not health.get("active"))
+            and bool(health) and health.get("ok") is True
+            and health.get("active") is False)
 
 
 _GUARD_STARTED = threading.Event()
+_GUARD_THREAD: threading.Thread | None = None
+_GUARD_LOCK = threading.Lock()
 
 
-def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
+def start_memory_guard(store, logger=None, interval: float = 60.0, *,
+                       stop_event: threading.Event | None = None) -> threading.Thread | None:
     """启动中继内存看护（单例守护线程）。
 
     每轮扫描 relay_state/*.json：进程树内存超 qwen_relay_max_mb（默认
@@ -1121,18 +1165,24 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
     请求会自动冷启动（约 10~15 秒），登录态不受影响。测量失败/中继
     忙碌一律跳过，绝不打断进行中的流。
     """
-    if _GUARD_STARTED.is_set():
-        return
-    _GUARD_STARTED.set()
+    global _GUARD_THREAD
+    with _GUARD_LOCK:
+        if _GUARD_STARTED.is_set():
+            return None
+        _GUARD_STARTED.set()
+    stop = stop_event if stop_event is not None else threading.Event()
 
-    def _loop():
-        while True:
-            time.sleep(interval)
+    def _scan_loop():
+        while not stop.wait(interval):
             try:
                 limit = float(store.get_setting("qwen_relay_max_mb", "900") or 0)
                 for st_path in _state_dir().glob("*.json"):
                     try:
+                        if stop.is_set():
+                            return
                         st = read_state(st_path.stem)
+                        if st.get("provider") not in (None, "", "qwen"):
+                            continue
                         pid = int(st.get("pid") or 0)
                         port = int(st.get("port") or 0)
                         if not pid or not _relay_alive(pid):
@@ -1149,7 +1199,7 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
                                 recheck = RelayManager._health(port) if port else {}
                             except Exception:
                                 recheck = {"active": True}
-                            if recheck.get("active"):
+                            if recheck.get("ok") is not True or recheck.get("active") is not False:
                                 if logger:
                                     logger.info("千问中继 %s 回收前发现新请求，跳过",
                                                 st_path.stem)
@@ -1159,7 +1209,8 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
                                     "千问中继内存 %.0fMB 超限 %.0fMB 且空闲，回收 %s"
                                     "（下次请求自动冷启动）",
                                     rss, limit, st_path.stem)
-                            stop_relay(st_path.stem)
+                            if not stop.is_set() and not stop_relay(st_path.stem) and logger:
+                                logger.warning("千问中继 %s 未确认退出，保留状态", st_path.stem)
                         elif rss > limit and logger:
                             logger.info("千问中继内存 %.0fMB 超限但有进行中请求，"
                                         "暂不回收 %s", rss, st_path.stem)
@@ -1168,5 +1219,21 @@ def start_memory_guard(store, logger=None, interval: float = 60.0) -> None:
             except Exception:
                 pass
 
-    threading.Thread(target=_loop, daemon=True,
-                     name="qwen-relay-memguard").start()
+    def _loop():
+        global _GUARD_THREAD
+        try:
+            _scan_loop()
+        finally:
+            with _GUARD_LOCK:
+                _GUARD_THREAD = None
+                _GUARD_STARTED.clear()
+
+    thread = threading.Thread(target=_loop, daemon=True, name="qwen-relay-memguard")
+    _GUARD_THREAD = thread
+    try:
+        thread.start()
+    except BaseException:
+        _GUARD_THREAD = None
+        _GUARD_STARTED.clear()
+        raise
+    return thread

@@ -71,7 +71,7 @@ def test_parallel_tool_use_two_blocks():
     assert json.loads(args[1]) == {"y": 2}
 
 
-def test_args_interrupted_by_text_reopens_named():
+def test_args_interrupted_by_thinking_keep_one_named_complete_block():
     tr = AnthropicStreamTranslator("m")
     events: list[str] = []
     events += tr.feed(_chunk({"tool_calls": [
@@ -87,10 +87,15 @@ def test_args_interrupted_by_text_reopens_named():
     ev = _parse(events)
     starts = [d for t, d in ev if t == "content_block_start"]
     tool_blocks = [s for s in starts if s["content_block"]["type"] == "tool_use"]
-    assert len(tool_blocks) == 2, "打断后必须重开一个 tool_use 块"
-    reopened = tool_blocks[1]["content_block"]
-    assert reopened["name"] == "shell", f"重开块必须带 name: {reopened}"
-    assert reopened["id"] == "call_A", "重开块必须带原 id"
+    assert len(tool_blocks) == 1, "同一次工具调用不能拆为两个参数残缺的块"
+    block = tool_blocks[0]["content_block"]
+    assert block["name"] == "shell"
+    assert block["id"] == "call_A"
+    args = "".join(d["delta"]["partial_json"] for t, d in ev
+                   if t == "content_block_delta" and d["delta"]["type"] == "input_json_delta")
+    assert json.loads(args) == {"command": "ls -la"}
+    assert any(t == "content_block_delta" and d["delta"].get("thinking") == "想一想"
+               for t, d in ev), "交错思考必须保留，不能为了完整工具 JSON 丢掉它"
 
 
 def test_image_only_message_becomes_placeholder():

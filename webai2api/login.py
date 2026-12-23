@@ -1,69 +1,40 @@
-"""内置浏览器登录（管理端）。
-
-登录动作由一个**独立子进程**完成：子进程用内嵌 WebView2（pywebview）
-打开 DeepSeek，完全在 app 内运行、每账号独立 profile，
-**不调用系统 Edge / Chrome**，因此与用户日常浏览器零冲突。
-
-主进程只负责：启动子进程 + 读取子进程写入的状态文件（data/login_state/<id>.json）。
-"""
+"""内置浏览器登录管理：进程退出确认、精确账号清理与显式结果认领。"""
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from logging import Logger
 from pathlib import Path
 
-from .paths import resource_path, user_data_dir
+from .paths import is_link_or_junction, resource_path, user_data_dir, write_private_text
+from .profile_lock import ProfileLock, pid_alive, probe, valid_account_id
 from .store import Store
 
-
-def _hidden_kwargs() -> dict:
-    """Windows 下隐藏子进程控制台窗口（打包为 windowed exe 时会闪黑框）。
-
-    注意：只加 CREATE_NO_WINDOW，不要传 STARTUPINFO/SW_HIDE ——
-    登录助手是 GUI 程序，SW_HIDE 会把它自己的 WebView2 窗口一起隐藏。
-    """
-    if os.name != "nt":
-        return {}
-    return {"creationflags": 0x08000000}
-
-
-def _helper_kwargs() -> dict:
-    """登录窗口进程的启动参数：脱离父进程的生命周期。
-
-    Magpie 重启/自动更新时会结束插件宿主，宿主再带走 sidecar；如果登录
-    助手还挂在同一个 Windows Job 里，用户正在登录的窗口会瞬间消失。
-    DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP 让它独立存活；
-    能 breakaway 出 Job 时（Job 允许）优先 breakaway。
-    """
-    if os.name != "nt":
-        return {}
-    return {
-        "creationflags": 0x08000000   # CREATE_NO_WINDOW
-        | 0x00000008                  # DETACHED_PROCESS
-        | 0x00000200,                 # CREATE_NEW_PROCESS_GROUP
-        "close_fds": True,
-    }
-
-
+LOGIN_TTL = 30 * 60
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
-import re
+def _hidden_kwargs() -> dict:
+    return {"creationflags": 0x08000000} if os.name == "nt" else {}
 
-_SAFE_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
-
-def valid_account_id(acc_id: str) -> bool:
-    """登录状态文件只用安全 id，杜绝 Windows 路径穿越。"""
-    return bool(_SAFE_ACCOUNT_ID.fullmatch(str(acc_id or "")))
+def _helper_kwargs() -> dict:
+    if os.name != "nt":
+        return {"start_new_session": True}
+    return {"creationflags": 0x08000000 | 0x00000008 | 0x00000200, "close_fds": True}
 
 
 def _state_dir() -> Path:
     d = user_data_dir() / "login_state"
+    if is_link_or_junction(d):
+        raise ValueError("login state directory is a link")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -71,64 +42,155 @@ def _state_dir() -> Path:
 def state_path(acc_id: str) -> Path:
     if not valid_account_id(acc_id):
         raise ValueError("invalid account id")
-    return _state_dir() / f"{acc_id}.json"
+    path = _state_dir() / f"{acc_id}.json"
+    if is_link_or_junction(path):
+        raise ValueError("login state file is a link")
+    return path
 
 
 def read_state(acc_id: str) -> dict:
     try:
-        return json.loads(state_path(acc_id).read_text(encoding="utf-8"))
-    except Exception:
+        value = json.loads(state_path(acc_id).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {"status": "idle", "message": ""}
+    except (OSError, ValueError, TypeError):
         return {"status": "idle", "message": ""}
 
 
 def write_state(acc_id: str, status: str, message: str = "") -> None:
-    p = state_path(acc_id)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"status": status, "message": message}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp.replace(p)
+    write_private_text(state_path(acc_id), json.dumps({
+        "account_id": acc_id, "updated_at": time.time(),
+        "status": status, "message": message,
+    }, ensure_ascii=False))
+
+
+def _fresh_state(acc_id: str, state: dict) -> bool:
+    # Old unbound success files must not silently become newly claimable accounts.
+    if state.get("account_id") != acc_id:
+        return False
+    try:
+        age = time.time() - float(state["updated_at"])
+        return math.isfinite(age) and -30 <= age < LOGIN_TTL
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _cleanup_paths(acc_id: str) -> tuple[list[Path], list[Path]]:
+    if not valid_account_id(acc_id):
+        raise ValueError("invalid account id")
+    root = Path(user_data_dir()).resolve()
+
+    def checked(path: Path) -> Path:
+        current = root
+        for part in path.relative_to(root).parts:
+            current = current / part
+            if is_link_or_junction(current):
+                raise ValueError("account cleanup path is a link")
+        if path == root or not path.resolve().is_relative_to(root):
+            raise ValueError("account cleanup path escapes data directory")
+        return path
+
+    profiles = checked(root / "browser_profiles")
+    sessions = checked(profiles / "_session")
+    login_root = checked(root / "login_state")
+    relay_root = checked(root / "relay_state")
+    directories = [checked(profiles / acc_id)]
+    if sessions.exists():
+        for candidate in sessions.iterdir():
+            if re.fullmatch(re.escape(acc_id) + r"-[0-9a-f]{12}", candidate.name):
+                directories.append(checked(candidate))
+    files = [checked(login_root / f"{acc_id}{suffix}") for suffix in (".json", ".tmp", ".claimed")]
+    files.append(checked(relay_root / f"{acc_id}.json"))
+    checked(profiles / f"{acc_id}.lock")
+    if checked(profiles / f"{acc_id}.lock.takeover").exists():
+        raise ValueError("profile lock takeover is in progress")
+    return directories, files
+
+
+def _terminate_login_process(proc, timeout: float = 10.0) -> bool:
+    """Only a locally tracked Popen tree may be terminated, never an id substring."""
+    if proc.pid == os.getpid():
+        return False
+    try:
+        if os.name == "nt":
+            # Snapshot child ids before stopping the root; root exit alone is insufficient.
+            ps = ("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId "
+                  "| ConvertTo-Json -Compress")
+            result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                                    capture_output=True, text=True, timeout=timeout,
+                                    encoding="utf-8", errors="replace", **_hidden_kwargs())
+            if result.returncode != 0:
+                return False
+            rows = json.loads(result.stdout or "[]")
+            if isinstance(rows, dict):
+                rows = [rows]
+            targets = {int(proc.pid)}
+            while True:
+                children = {int(row["ProcessId"]) for row in rows
+                            if int(row.get("ParentProcessId") or 0) in targets}
+                if children <= targets:
+                    break
+                targets |= children
+            result = subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                    capture_output=True, timeout=timeout, **_hidden_kwargs())
+            if result.returncode != 0:
+                return False
+            proc.wait(timeout=timeout)
+            return proc.poll() is not None and all(not pid_alive(pid) for pid in targets)
+        import signal
+        if os.getpgid(proc.pid) != proc.pid:
+            return False
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=timeout)
+        try:
+            os.killpg(proc.pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        return False
 
 
 class LoginManager:
     def __init__(self, store: Store, registry, logger: Logger) -> None:
-        self.store = store
-        self.registry = registry
-        self.logger = logger
+        self.store, self.registry, self.logger = store, registry, logger
         self._lock = threading.Lock()
+        self._operation_lock = threading.RLock()
         self._procs: dict[str, subprocess.Popen] = {}
-        # 已把 success 信号「落地」为池刷新的账号：登录在子进程完成，主进程
-        # 只能靠状态文件感知——但 success 状态会一直留着，若每次轮询都刷新，
-        # state 接口（面板轮询 + 每次增删后必刷）会被 7 账号 × 全量池重建
-        # 拖到数秒（实测 3~5s）。这里保证每个账号的一次登录只触发一次刷新。
+        self._unconfirmed_login_trees: set[str] = set()
+        self._stopped_logins: set[str] = set()
         self._applied_success: set[str] = set()
 
     def state(self, acc_id: str) -> dict:
         st = read_state(acc_id)
         status = str(st.get("status") or "")
-        # 登录助手进程已经退出但状态还停在 opening/waiting：说明窗口被关掉
-        # 或崩了。立刻报错，不要让插件白等十分钟。
         if status in ("opening", "waiting"):
             with self._lock:
                 proc = self._procs.get(acc_id)
             if proc is not None and proc.poll() is not None:
                 write_state(acc_id, "error", "登录窗口已关闭，请重试")
-                st = read_state(acc_id)
-                status = str(st.get("status") or "")
-        if status == "success" and acc_id not in self._applied_success:
-            self._applied_success.add(acc_id)
+                st, status = read_state(acc_id), "error"
+        with self._lock:
+            refresh = status == "success" and acc_id not in self._applied_success
+            if refresh:
+                self._applied_success.add(acc_id)
+            elif status != "success":
+                self._applied_success.discard(acc_id)
+        if refresh:
             threading.Thread(target=self._refresh_async, daemon=True).start()
-        elif status != "success":
-            # 新一轮登录开始（opening/waiting/error）：重置，下次 success 再刷
-            self._applied_success.discard(acc_id)
-        return st
+        # Only display fields leave this API, never arbitrary helper-file contents.
+        message = "登录失败，请关闭登录窗口后重试" if status in ("error", "failed") else str(st.get("message") or "")[:200]
+        return {"status": status or "idle", "message": message}
 
     def _refresh_async(self) -> None:
         try:
-            self.registry.refresh()
-        except Exception as exc:  # noqa: BLE001
-            self.logger.warning("登录成功后刷新账号池失败: %s", exc)
+            if self.registry is not None:
+                self.registry.refresh()
+        except Exception as exc:
+            self.logger.warning("登录后刷新账号池失败（%s）", type(exc).__name__)
 
     def _helper_cmd(self, acc_id: str) -> list[str]:
         if getattr(sys, "frozen", False):
@@ -136,178 +198,200 @@ class LoginManager:
         return [sys.executable, str(resource_path("run.py")), "--login", acc_id]
 
     def _kill_leftover_browsers(self, acc_id: str) -> None:
-        """杀掉仍占用该账号 profile 的 WebView2 进程。
+        # Never enumerate/kill another host's helper by a bare --login/account id.
+        if sys.platform == "win32":
+            from .login_webview import _kill_webview_processes_for
+            directories, _files = _cleanup_paths(acc_id)
+            for directory in directories:
+                if directory.exists() and not _kill_webview_processes_for(directory):
+                    raise OSError("browser exit is unconfirmed")
 
-        WebView2 的浏览器进程会常驻；如果上一个登录窗口没完全退出，
-        新窗口会挂到同一个进程上，导致直接复用了旧的 cookie / 登录态。
-        """
-        if sys.platform != "win32":
-            return
-        marker = f"browser_profiles{os.sep}{acc_id}"
-        marker_alt = marker.replace("\\", "/")
-        # 1) 杀掉上一次同账号的登录助手进程（<exe> --login <acc_id>）
-        try:
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='webai2api.exe'\" | "
-                 "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
-                capture_output=True, text=True, timeout=20,
-                encoding="utf-8", errors="ignore", **_hidden_kwargs(),
-            ).stdout
-            procs = json.loads(out) if out.strip() else []
-            if isinstance(procs, dict):
-                procs = [procs]
-            for p in procs:
-                cmd = str(p.get("CommandLine") or "")
-                if "--login" in cmd and acc_id in cmd:
-                    pid = p.get("ProcessId")
-                    if pid:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                                       capture_output=True, timeout=10, **_hidden_kwargs())
-                        self.logger.info("已清理残留登录进程 pid=%s", pid)
-        except Exception:
-            pass
-        # 2) 杀掉占用该 profile 的 msedgewebview2 进程
-        try:
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | "
-                 "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
-                capture_output=True, text=True, timeout=20,
-                encoding="utf-8", errors="ignore", **_hidden_kwargs(),
-            ).stdout
-            procs = json.loads(out) if out.strip() else []
-            if isinstance(procs, dict):
-                procs = [procs]
-            for p in procs:
-                cmd = str(p.get("CommandLine") or "")
-                if marker not in cmd and marker_alt not in cmd:
-                    continue
-                pid = p.get("ProcessId")
-                if pid:
-                    try:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                                       capture_output=True, timeout=10, **_hidden_kwargs())
-                        self.logger.info("已清理残留浏览器进程 pid=%s", pid)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+    @staticmethod
+    def _has_credentials(account: dict) -> bool:
+        return any(str(account.get(key) or "").strip() for key in
+                   ("auth_token", "cookie", "device_id", "settings_token"))
+
+    def _ready_account(self, acc_id: str) -> bool:
+        account = self.store.get_account(acc_id)
+        return bool(account and (str(account.get("auth_token") or "").strip()
+                                 or str(account.get("cookie") or "").strip()))
+
+    def claim(self, acc_id: str) -> bool:
+        if not valid_account_id(acc_id):
+            return False
+        with self._operation_lock:
+            st = read_state(acc_id)
+            if not (_fresh_state(acc_id, st) and st.get("status") == "success"
+                    and self._ready_account(acc_id)):
+                return False
+            try:
+                write_private_text(state_path(acc_id).with_suffix(".claimed"),
+                                   json.dumps({"account_id": acc_id, "updated_at": st["updated_at"]}))
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def is_pending(self, acc_id: str) -> bool:
+        if not valid_account_id(acc_id):
+            return False
+        st = read_state(acc_id)
+        if not _fresh_state(acc_id, st):
+            return False
+        if st.get("status") == "success":
+            return self._ready_account(acc_id) and not state_path(acc_id).with_suffix(".claimed").exists()
+        if st.get("status") not in ("opening", "waiting"):
+            return False
+        with self._lock:
+            proc = self._procs.get(acc_id)
+        return proc is None or proc.poll() is None
 
     def pending(self, platform: str) -> str:
-        """已经登录成功、但还没被 Magpie 认领的账号。
-
-        Magpie 的等待窗口提前关闭时，登录窗口仍然开着、凭证照样入库；
-        用户完成后再次点登录，直接把这次登录的结果交回去，不必重登。
-        """
-        for acc in self.store.list_accounts(platform):
-            acc_id = str(acc.get("id") or "")
-            if not acc_id:
-                continue
-            if not (str(acc.get("auth_token") or "").strip()
-                    or str(acc.get("cookie") or "").strip()):
-                continue
-            if read_state(acc_id).get("status") != "success":
-                continue
-            marker = state_path(acc_id).with_suffix(".claimed")
-            if marker.exists():
-                continue
-            try:
-                marker.write_text("1", encoding="utf-8")
-            except Exception:  # noqa: BLE001
-                continue
-            return acc_id
+        with self._operation_lock:
+            for account in self.store.list_accounts(platform):
+                aid = str(account.get("id") or "")
+                if (str(account.get("provider") or "") == platform
+                        and self.is_pending(aid) and read_state(aid).get("status") == "success"
+                        and self.claim(aid)):
+                    return aid
         return ""
 
     def active(self, platform: str) -> str:
-        """同平台已有登录窗口时返回它的账号 id，避免每次点击都新开一个窗口。"""
         with self._lock:
             items = list(self._procs.items())
-        for acc_id, proc in items:
-            try:
-                if proc.poll() is not None:
-                    continue
-            except Exception:  # noqa: BLE001
-                continue
-            acc = self.store.get_account(acc_id)
-            if not acc or str(acc.get("provider") or "") != platform:
-                continue
-            if read_state(acc_id).get("status") in ("opening", "waiting"):
-                return acc_id
+        for aid, proc in items:
+            account = self.store.get_account_metadata(aid)
+            if (proc.poll() is None and account and account.get("provider") == platform
+                    and read_state(aid).get("status") in ("opening", "waiting")):
+                return aid
         return ""
 
     def start(self, acc_id: str) -> dict:
-        acc = self.store.get_account(acc_id)
-        if not acc:
-            return {"ok": False, "error": "账号不存在"}
+        if not valid_account_id(acc_id):
+            return {"ok": False, "error": "invalid account id"}
+        with self._operation_lock:
+            account = self.store.get_account_metadata(acc_id)
+            if not account:
+                return {"ok": False, "error": "账号不存在"}
+            with self._lock:
+                proc = self._procs.get(acc_id)
+            if proc is not None and proc.poll() is None:
+                return {"ok": False, "error": "该账号的登录窗口尚未退出"}
+            if acc_id in self._unconfirmed_login_trees:
+                return {"ok": False, "error": "登录窗口退出未确认，请稍后重试"}
+            try:
+                _cleanup_paths(acc_id)
+                from .relay_control import stop_relay
+                if not stop_relay(str(account.get("provider") or ""), acc_id, timeout=10.0, wait_exit=True):
+                    return {"ok": False, "error": "该账号的中继未退出，请稍后重试"}
+                if probe(acc_id, "login")["busy"]:
+                    return {"ok": False, "error": "该账号的浏览器配置正被占用，请稍后重试"}
+                # Detached old helpers without the new lock cannot safely be killed by id.
+                if (proc is None and read_state(acc_id).get("status") in ("opening", "waiting")
+                        and self.is_pending(acc_id)):
+                    return {"ok": False, "error": "该账号正在登录中，请先关闭原登录窗口"}
+                # Profile cleanup runs only inside the helper's acquired lock.
+                self._stopped_logins.discard(acc_id)
+                state_path(acc_id).with_suffix(".claimed").unlink(missing_ok=True)
+                write_state(acc_id, "opening", "正在打开内置浏览器…")
+                cmd, kwargs = self._helper_cmd(acc_id), _helper_kwargs()
+                if kwargs.get("creationflags"):
+                    try:
+                        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                **{**kwargs, "creationflags": kwargs["creationflags"] | CREATE_BREAKAWAY_FROM_JOB})
+                    except (OSError, ValueError):
+                        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+                else:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+            except Exception as exc:
+                self.logger.warning("启动登录失败（%s）", type(exc).__name__)
+                write_state(acc_id, "error", "启动内置浏览器失败，请稍后重试")
+                return {"ok": False, "error": "启动内置浏览器失败，请稍后重试"}
+            with self._lock:
+                self._procs[acc_id] = proc
+            self.logger.info("账号 %s 已启动登录助手（pid=%s）", acc_id, proc.pid)
+            return {"ok": True}
 
-        cur = read_state(acc_id)
+    def _stop_login(self, acc_id: str, *, timeout: float = 10.0) -> bool:
         with self._lock:
             proc = self._procs.get(acc_id)
-            alive = proc is not None and proc.poll() is None
-        if alive and cur.get("status") in ("opening", "waiting"):
-            return {"ok": False, "error": "该账号正在登录中"}
-
-        # 千问中继也占着同一个 profile；登录前先停掉，避免互相杀进程
-        if str(acc.get("provider") or "") == "qwen":
-            try:
-                from .qwen_relay import stop_relay
-                stop_relay(acc_id)
-            except Exception:
-                pass
-
-        # 清掉该账号残留的 WebView2 进程，否则新开的窗口会复用旧会话
-        self._kill_leftover_browsers(acc_id)
-
-        write_state(acc_id, "opening", "正在打开内置浏览器…")
-        cmd = self._helper_cmd(acc_id)
-        helper_kw = _helper_kwargs()
-        flags = helper_kw.get("creationflags", 0)
-        try:
-            # 先尝试脱离 Magpie 的 Windows Job（Job 不允许时会拒绝），
-            # 不行就退回普通的独立进程。
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=flags | CREATE_BREAKAWAY_FROM_JOB if flags else 0,
-                    close_fds=True,
-                )
-            except (OSError, ValueError):
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    **helper_kw,
-                )
-        except Exception as exc:  # noqa: BLE001
-            write_state(acc_id, "error", f"启动内置浏览器失败: {exc}")
-            return {"ok": False, "error": f"启动内置浏览器失败: {exc}"}
-
+        if acc_id in self._unconfirmed_login_trees:
+            return False
+        if proc is None:
+            return (acc_id in self._stopped_logins
+                    or read_state(acc_id).get("status") not in ("opening", "waiting"))
+        if proc.poll() is None and not _terminate_login_process(proc, timeout):
+            self._unconfirmed_login_trees.add(acc_id)
+            return False
+        if proc.poll() is None:
+            return False
         with self._lock:
-            self._procs[acc_id] = proc
-        self.logger.info("账号 %s 已启动内置浏览器登录（pid=%s）", acc.get("name"), proc.pid)
-        return {"ok": True}
+            if self._procs.get(acc_id) is proc:
+                self._procs.pop(acc_id, None)
+        self._stopped_logins.add(acc_id)
+        return True
+
+    def delete_account(self, acc_id: str) -> dict:
+        if not valid_account_id(acc_id):
+            return {"ok": False, "error": "invalid account id"}
+        with self._operation_lock:
+            account = self.store.get_account_metadata(acc_id)
+            if not account:
+                return {"ok": True, "deleted": False}
+            return self._purge_profile_state(acc_id, account, delete_row=True)
 
     def cancel(self, acc_id: str) -> dict:
-        """取消一次进行中的登录；占位账号没有凭证时一并删除。"""
-        with self._lock:
-            proc = self._procs.pop(acc_id, None)
-        if proc is not None and proc.poll() is None:
+        if not valid_account_id(acc_id):
+            return {"ok": False, "error": "invalid account id"}
+        with self._operation_lock:
+            account = self.store.get_account(acc_id)
+            if not account:
+                return {"ok": True}
+            # Neither a refresh/device-only account nor a saved successful profile
+            # is an empty login placeholder. Cancellation must not delete it.
+            status = read_state(acc_id).get("status")
             try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
-        write_state(acc_id, "error", "已取消登录")
-        acc = self.store.get_account(acc_id)
-        if acc and not (str(acc.get("auth_token") or "").strip()
-                        or str(acc.get("cookie") or "").strip()):
+                directories, _files = _cleanup_paths(acc_id)
+            except (OSError, ValueError):
+                return {"ok": False, "error": "账号登录态路径无法安全清理"}
+            remove = (not self._has_credentials(account) and status != "success"
+                      and not any(path.exists() for path in directories))
+            result = self._purge_profile_state(acc_id, account, delete_row=remove,
+                                              purge=remove, cancelled=status != "success")
+            if not result.get("ok"):
+                return result
+            return {"ok": True, "removed": True} if remove else {"ok": True}
+
+    def _purge_profile_state(self, acc_id: str, account: dict, *, delete_row: bool,
+                             purge: bool = True, cancelled: bool = False) -> dict:
+        try:
+            _cleanup_paths(acc_id)
+            if not self._stop_login(acc_id):
+                return {"ok": False, "error": "登录窗口退出未确认，请关闭窗口后重试"}
+            from .relay_control import stop_relay
+            if not stop_relay(str(account.get("provider") or ""), acc_id, timeout=10.0, wait_exit=True):
+                return {"ok": False, "error": "账号中继尚未退出，请稍后重试"}
+            profile = ProfileLock(acc_id, "login")
+            if not profile.acquire(reclaim_dead=True):
+                return {"ok": False, "error": "账号浏览器配置仍被占用，请稍后重试"}
             try:
-                self.store.delete_account(acc_id)
-            except Exception:  # noqa: BLE001
-                pass
-            return {"ok": True, "removed": True}
-        return {"ok": True}
-
-
+                directories, files = _cleanup_paths(acc_id)
+                if purge:
+                    self._kill_leftover_browsers(acc_id)
+                    for path in directories:
+                        if path.exists():
+                            shutil.rmtree(path)
+                    for path in files:
+                        path.unlink(missing_ok=True)
+                if delete_row:
+                    self.store.delete_account(acc_id)
+                elif cancelled:
+                    write_state(acc_id, "error", "已取消登录")
+            finally:
+                profile.release()
+        except Exception as exc:
+            self.logger.warning("账号清理未完成（%s）", type(exc).__name__)
+            return {"ok": False, "error": "账号登录态清理失败，请关闭登录窗口后重试"}
+        if delete_row:
+            self._applied_success.discard(acc_id)
+            self._refresh_async()
+        return {"ok": True, "deleted": delete_row}

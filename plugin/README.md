@@ -15,12 +15,19 @@ on `127.0.0.1`.
 
 ```bash
 magpie plugin add https://github.com/duruoxian/webai2api
-magpie plugin                      # webai2api ... signed in
+magpie plugin                      # checks installation; does not imply signed in
 ```
 
-The first request downloads the ~39 MB sidecar once from the plugin's GitHub release and caches it
-under Magpie's plugin data directory; later starts reuse it. To use a local build instead, set
-`WEBAI2API_BIN` to `webai2api.exe` (or `WEBAI2API_PYTHON` for a source checkout).
+This desktop branch retains **legacy plugin 0.2.11 / core 0.2.0 / protocol 1** for local
+compatibility development. The desktop v0.2.0 release does not publish a legacy plugin tgz or
+sidecar. Its manifest is explicitly `unpublished` with no assets: the core pin is synchronized
+for the source contract, not a claim that `plugin-v0.2.0` or its downloads exist.
+Automatic installation is unavailable. Set `WEBAI2API_BIN` to the verified rebuilt
+`webai2api.exe` (`WEBAI2API_PYTHON` selects a source checkout); never reuse historical archive pins.
+
+The sidecar cache verifies archive size/SHA-256, the complete runtime file set and `bundle.json`
+before installation and on reuse. It never treats an old executable with the same version as
+interchangeable with a newly pinned archive.
 
 Then, in Magpie:
 
@@ -103,7 +110,7 @@ Web protocols, sessions and tool calling stay in the Python sidecar.
 ## Security
 
 - The sidecar binds only to `127.0.0.1` and every internal call uses a random Bearer token stored
-  under the plugin data directory (`webai2api/internal-token`, relative to Magpie's plugin `input.directory`).
+  under the plugin data directory (`webai2api/data/internal-token`, relative to Magpie's plugin `input.directory`).
 - Website credentials live in the sidecar's SQLite database; the plugin stores only the account id.
 - The plugin never reads or forwards Magpie API keys upstream.
 
@@ -112,12 +119,18 @@ Web protocols, sessions and tool calling stay in the Python sidecar.
 The repository does not ship the 80 MB sidecar binary. Build it locally before installing from source:
 
 ```bash
-bash plugin/scripts/build-sidecar.sh      # writes plugin/bin/webai2api.exe
-cd plugin && node --test                  # plugin unit tests
-cd .. && .venv/Scripts/python.exe -m pytest tests/test_headless_mode.py tests/test_internal_api.py
+bash plugin/scripts/build-sidecar.sh      # creates a new private artifact directory; no publication
+node --test "plugin/test/*.test.mjs"      # plugin unit tests
+python -m pytest tests/test_headless_mode.py tests/test_internal_api.py
 ```
 
-Then install the checkout directly:
+Package a release only after putting the newly verified `release-manifest.json` in `plugin/`;
+root and nested `npm pack` both require real asset pins. On Windows, use the same normalized
+absolute plugin path for installation, configuration and enabling to avoid duplicate entries.
+A short-lived, signed-out CLI can report an empty cached model list; actual host initialization
+and a provider refresh are the discovery check, not a fabricated login or cache.
+
+For local development, install the checkout directly:
 
 ```bash
 magpie plugin add ./plugin

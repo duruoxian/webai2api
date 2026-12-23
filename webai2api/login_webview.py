@@ -21,7 +21,9 @@ import time
 import uuid
 from pathlib import Path
 
+from .login import write_state as _write_login_state
 from .paths import user_data_dir
+from .profile_lock import ProfileLock, valid_account_id
 from .store import Store
 
 # 同一时刻只允许一个登录窗口（WebView2 代理参数是进程级环境变量）
@@ -256,56 +258,57 @@ def _login_state_dir() -> Path:
 
 
 def write_state(acc_id: str, status: str, message: str = "") -> None:
-    safe = str(acc_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_\-]+", safe):
-        # 拼进状态文件路径：含 ../ 或路径分隔符会写到 login_state 之外
-        #（--login 参数一路传到这里，2026-11-02 审查）
-        raise ValueError(f"非法账号 id: {acc_id!r}")
-    p = _login_state_dir() / f"{safe}.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"status": status, "message": message}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp.replace(p)
+    # 登录管理器和助手必须使用同一绑定、有效期与原子写合同。
+    _write_login_state(acc_id, status, message)
 
 
-def _kill_webview_processes_for(storage: Path) -> None:
-    r"""杀掉命令行里带本账号 storage 路径的 msedgewebview2 进程。
+def _kill_webview_processes_for(storage: Path) -> bool:
+    """只匹配完整 --user-data-dir 参数；相似账号前缀或其它主机目录绝不匹配。"""
+    if sys.platform != "win32":
+        return True
+    from .profile_lock import pid_alive
 
-    残留进程会锁住 Cookies / Local Storage，导致 rmtree 失败、旧登录态被复用。
-    只杀 cmdline 命中给定路径的进程：主面板（data/panel_profile）、
-    千问中继（browser_profiles/<acc>）等其它目录不受影响。
-    """
+    def normalized(value: str) -> str:
+        return os.path.normcase(os.path.abspath(value)).replace("\\", "/").rstrip("/").lower()
+
+    wanted = normalized(str(storage))
+    argument = re.compile(r'''(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))''', re.I)
     try:
-        needle = str(storage).lower().replace("\\", "/")
         ps = (
             "Get-CimInstance Win32_Process -Filter \"name='msedgewebview2.exe'\" "
             "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
         )
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, timeout=8,
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout or "[]"
-        data = json.loads(out) if out.strip() else []
+        )
+        if getattr(result, "returncode", 0) != 0:
+            return False
+        data = json.loads(result.stdout or "[]")
         if isinstance(data, dict):
             data = [data]
-        killed = False
-        for p in data:
-            cl = str(p.get("CommandLine") or "").lower().replace("\\", "/")
-            pid = p.get("ProcessId")
-            if pid and needle in cl:
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True, timeout=8,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                killed = True
+        killed = []
+        for process in data:
+            match = argument.search(str(process.get("CommandLine") or ""))
+            if not match:
+                continue
+            directory = normalized(next(value for value in match.groups() if value is not None))
+            pid = int(process.get("ProcessId") or 0)
+            if pid <= 0 or pid == os.getpid() or directory not in (wanted, wanted + "/ebwebview"):
+                continue
+            result = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if getattr(result, "returncode", 0) != 0:
+                return False
+            killed.append(pid)
         if killed:
-            time.sleep(0.6)  # 等进程真正退出、释放文件锁
+            time.sleep(0.6)
+        return all(not pid_alive(pid) for pid in killed)
     except Exception:
-        pass
+        return False
 
 
 def _purge_login_state(storage: Path) -> None:
@@ -405,6 +408,22 @@ def cleanup_browser_residue(logger=None) -> dict:
 
 
 def run_webview_login(acc_id: str) -> None:
+    """整个登录/清理周期与中继互斥，未拿锁不触碰 profile 或凭据。"""
+    if not valid_account_id(acc_id):
+        raise ValueError("invalid account id")
+    from .login import _cleanup_paths
+    _cleanup_paths(acc_id)
+    profile = ProfileLock(acc_id, "login")
+    if not profile.acquire(reclaim_dead=True):
+        return
+    try:
+        _cleanup_paths(acc_id)
+        _run_webview_login_locked(acc_id)
+    finally:
+        profile.release()
+
+
+def _run_webview_login_locked(acc_id: str) -> None:
     """在子进程里跑：打开内嵌浏览器，抓凭证，写状态。"""
     import webview
 
@@ -436,6 +455,9 @@ def run_webview_login(acc_id: str) -> None:
         pass
     _log(f"helper start acc={acc_id}")
     provider = acc.get("provider", "deepseek")
+    if provider not in ("deepseek", "chatglm", "kimi", "qwen"):
+        write_state(acc_id, "error", "该平台请使用 API Key 添加账号")
+        return
     if provider == "chatglm":
         start_url, extract_js, title = CHATGLM_URL, CHATGLM_EXTRACT_JS, "登录 智谱清言"
     elif provider == "kimi":
@@ -458,15 +480,24 @@ def run_webview_login(acc_id: str) -> None:
     base = data_dir / "browser_profiles"
     session_root = base / "_session"
     if session_root.exists():
-        for stale in session_root.glob(f"{acc_id}-*"):
-            _kill_webview_processes_for(stale)
+        for stale in session_root.iterdir():
+            if not re.fullmatch(re.escape(acc_id) + r"-[0-9a-f]{12}", stale.name):
+                continue
+            if not _kill_webview_processes_for(stale):
+                write_state(acc_id, "error", "旧登录窗口尚未退出，请关闭后重试")
+                return
             shutil.rmtree(stale, ignore_errors=True)
+            if stale.exists():
+                write_state(acc_id, "error", "旧登录目录无法清理，请关闭窗口后重试")
+                return
     if provider == "qwen":
         storage = base / acc_id
     else:
         storage = session_root / f"{acc_id}-{uuid.uuid4().hex[:12]}"
     if storage.exists():
-        _kill_webview_processes_for(storage)
+        if not _kill_webview_processes_for(storage):
+            write_state(acc_id, "error", "旧浏览器进程尚未退出，请关闭后重试")
+            return
         cleared = False
         for _ in range(10):
             shutil.rmtree(storage, ignore_errors=True)
@@ -475,9 +506,9 @@ def run_webview_login(acc_id: str) -> None:
                 break
             time.sleep(0.3)
         if not cleared:
-            # 极端情况删不掉：精准清登录态文件（含 WebView2 真实 cookie 路径），
-            # 绝不允许旧 cookie/localStorage 残留导致登录页带出旧账号。
-            _purge_login_state(storage)
+            # 无法证明旧会话清空时停止，而不是复用可能残留登录态的目录。
+            write_state(acc_id, "error", "旧浏览器目录无法清理，请关闭窗口后重试")
+            return
     storage.mkdir(parents=True, exist_ok=True)
     from .egress import normalize_egress
     egress_mode = normalize_egress(str(acc.get("egress") or "system"))
@@ -674,7 +705,8 @@ def run_webview_login(acc_id: str) -> None:
                 webview.start(private_mode=False, storage_path=str(storage))
                 _log("webview.start returned")
             except Exception as exc:  # noqa: BLE001
-                write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
+                _log(f"webview start failed ({type(exc).__name__})")
+                write_state(acc_id, "error", "内置浏览器启动失败，请稍后重试")
             # webview.start 返回后 WebView2 可能仍有残留子进程拖着窗口不放，
             # 导致本进程永不退出、profile 也没机会落盘。这里主动收尾。
             if done["v"]:

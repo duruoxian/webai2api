@@ -34,22 +34,21 @@ WINDOW_TITLE = "webai2api 控制台"
 APP_ICON_NAME = "webai2api.ico"
 
 
-def _graceful_exit() -> None:
-    """退出前把 WAL 落盘，停掉千问中继，再结束进程。"""
-    try:
-        from webai2api.qwen_relay import stop_all_relays
-        stop_all_relays()
-    except Exception:
-        pass
-    try:
-        from webai2api.paths import user_data_dir
-        from webai2api.store import Store
-        _st = Store(user_data_dir() / "webai2api.db")
-        _st.checkpoint()
-        _st.close()
-    except Exception:
-        pass
-    os._exit(0)
+def _graceful_exit(server=None, worker=None, app=None) -> bool:
+    """Signal the existing server, join it, then close its original resources."""
+    if app is not None:
+        app.state.stop_event.set()
+    if server is not None:
+        server.should_exit = True
+    if worker is not None and worker is not threading.current_thread():
+        worker.join()
+        if worker.is_alive():
+            return False
+    if app is not None:
+        from webai2api.app import shutdown_app
+
+        shutdown_app(app)
+    return True
 
 
 def _find_free_port(preferred: int) -> int:
@@ -68,19 +67,34 @@ def _find_free_port(preferred: int) -> int:
 
 
 def _wait_port(port: "int | dict", timeout: float = 20.0) -> bool:
-    """轮询等待服务端口可连接。
+    """Require HTTP readiness from this app instance, not just an open TCP port."""
+    import http.client
+    import json
 
-    port 可传 dict（如 main 里的 port_holder）：每轮重读最新端口——
-    绑定失败换端口重试后，主线程不能在死端口上白等满 timeout
-    （2026-11-02 复审）。
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        p = port["port"] if isinstance(port, dict) else port
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            if s.connect_ex((HOST, p)) == 0:
+    if not isinstance(port, dict) or not port.get("instance_id"):
+        return False  # Without an expected identity, readiness cannot be proven.
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        stopped = port.get("stopped")
+        if port.get("failed") or (stopped is not None and stopped.is_set()):
+            return False
+        connection = http.client.HTTPConnection(HOST, port["port"], timeout=0.5)
+        try:
+            connection.request("GET", "/health")
+            response = connection.getresponse()
+            raw = response.read(65537)
+            health = json.loads(raw) if len(raw) <= 65536 else {}
+            if (response.status == 200 and isinstance(health, dict)
+                    and health.get("ready") is True
+                    and health.get("instance_id") == port["instance_id"]
+                    and not port.get("failed")
+                    and not (stopped is not None and stopped.is_set())):
+                port["ready"] = True
                 return True
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            connection.close()
         time.sleep(0.2)
     return False
 
@@ -111,6 +125,86 @@ def _open_log(log_dir: str):
         except OSError as exc:
             last_exc = exc
     raise last_exc  # type: ignore[misc]
+
+
+def _run_server(app, holder: dict, fixed_port: int, logger) -> None:
+    import asyncio
+    import uvicorn
+
+    port = holder["port"]
+    try:
+        for attempt in range(4):
+            if holder["stop"].is_set():
+                return
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                # Bind before ASGI lifespan starts: a port race must not shut
+                # down the app's Store/background lifecycle before a retry.
+                listener.bind((HOST, port))
+                listener.listen(2048)
+                listener.setblocking(False)
+            except OSError as exc:
+                listener.close()
+                if fixed_port or attempt == 3:
+                    holder["failed"] = f"端口 {port} 绑定失败: {type(exc).__name__}"
+                    return
+                port = _find_free_port(port + 1)
+                holder["port"] = port
+                continue
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                server = uvicorn.Server(uvicorn.Config(
+                    app, host=HOST, port=port, log_level="info", loop="asyncio",
+                    timeout_graceful_shutdown=30,
+                ))
+                holder["server"] = server
+                if holder["stop"].is_set():
+                    server.should_exit = True
+                loop.run_until_complete(server.serve(sockets=[listener]))
+                if not server.started:
+                    holder["failed"] = "HTTP 服务未完成启动"
+                return
+            finally:
+                listener.close()
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+                loop.close()
+    except BaseException as exc:
+        logger.error("服务启动/运行异常: %s", type(exc).__name__, exc_info=True)
+        holder["failed"] = f"服务异常: {type(exc).__name__}"
+    finally:
+        holder["stop"].set()
+        holder["stopped"].set()
+
+
+def _desktop_tray(app, admin_url: str, base_url: str, holder: dict, logger) -> bool:
+    """Keep the Windows tray on the main thread, with an explicit stop hook."""
+    if os.name != "nt":
+        return False
+    if str(app.state.store.get_setting("tray_enabled", "true")).strip().lower() in (
+            "0", "false", "no", "off"):
+        return False
+    from webai2api.tray import _build_icon
+
+    icon = _build_icon(admin_url, base_url, logger)
+
+    def _stop_icon():
+        holder["stop"].wait()
+        try:
+            icon.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    watcher = threading.Thread(target=_stop_icon, name="tray-stop", daemon=True)
+    watcher.start()
+    try:
+        icon.run()
+        return True
+    finally:
+        holder["stop"].set()
+        icon.stop()
+        watcher.join()
 
 
 def main() -> None:
@@ -209,178 +303,107 @@ def main() -> None:
         return
 
     logger = logging.getLogger("webai2api")
+    from webai2api.app import create_default_app
+    from webai2api.bootstrap import ensure_ready, shutdown_ready
+    from webai2api.paths import user_data_dir
 
-    # 单实例锁：同一个 data 目录只允许一个进程写库
-    # （exe 装在 Program Files 时 log_dir 可能回退成数据目录，
-    #   锁必须永远落在 user_data_dir，不能跟着 log_dir 走）
-    from webai2api.paths import user_data_dir as _udd
-    data_dir = str(_udd())
-    os.makedirs(data_dir, exist_ok=True)
-    lock_path = os.path.join(data_dir, "webai2api.lock")
-    lock_file = open(lock_path, "a+", encoding="utf-8")
+    app = None
+    worker = None
+    holder = {"port": FIXED_PORT or _find_free_port(DEFAULT_PORT),
+              "ready": False, "failed": "", "stop": threading.Event(),
+              "stopped": threading.Event()}
+    published = None
+    old_sigterm = None
     try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        logger.warning("检测到已有实例在运行，本进程退出")
+        store = ensure_ready(logger=logger)
+        if not INTERNAL_TOKEN:
+            from webai2api.internal_token import resolve
+
+            INTERNAL_TOKEN = resolve()
+        port_path = user_data_dir() / "current_port.txt"
+        # The startup gate owns this data directory; stale publication must not
+        # survive a failed restart. Never touch another data directory's file.
+        port_path.unlink(missing_ok=True)
+        app = create_default_app(headless=HEADLESS, internal_token=INTERNAL_TOKEN, store=store)
+        app.state.prewarm_relays = not HEADLESS
+
+        def _request_stop():
+            holder["shutdown_requested"] = True
+            holder["stop"].set()
+            server = holder.get("server")
+            if server is not None:
+                server.should_exit = True
+
+        app.state.shutdown_callback = _request_stop
+        holder["instance_id"] = app.state.instance_id
+        worker = threading.Thread(target=_run_server,
+            args=(app, holder, FIXED_PORT, logger), name="uvicorn", daemon=True)
+        worker.start()
+        http_ready = _wait_port(holder)
+        # Authenticated HTTP stop may beat our private readiness poll. It is a
+        # normal cancellation, not a startup failure or permission to publish.
+        if holder.get("shutdown_requested") and not holder.get("failed"):
+            logger.info("收到已验证退出请求，服务关闭")
+            return
+        if not http_ready or holder.get("failed"):
+            logger.error("服务未就绪: %s", holder.get("failed") or "HTTP 就绪超时")
+            raise SystemExit(1)
+        port = holder["port"]
+        base_url = f"http://{HOST}:{port}/v1"
+        admin_url = f"http://{HOST}:{port}/admin"
+        text = f"{port}\n{base_url}\n"
+        port_path.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(port_path, 0o600)
+        except OSError:
+            pass
+        published = (port_path, text)
+        logger.info("服务地址 %s", base_url)
+
+        import signal
+
+        def _term(signum, frame):
+            raise SystemExit(0)
+
+        if threading.current_thread() is threading.main_thread():
+            old_sigterm = signal.signal(signal.SIGTERM, _term)
         if not HEADLESS:
             try:
-                import ctypes
-                # 5 秒自动消失，避免阻塞第二个进程
-                ctypes.windll.user32.MessageBoxTimeoutW(
-                    0, "webai2api 已经在运行了。\n请从任务栏/托盘打开，或先退出旧实例。",
-                    "webai2api", 0x40, 0, 5000,
-                )
-            except Exception:
-                pass
-        return
+                if not BACKGROUND:
+                    import webbrowser
 
-    port = FIXED_PORT or _find_free_port(DEFAULT_PORT)
-    logger.info("启动 webai2api (frozen=%s) 端口=%s", getattr(sys, "frozen", False), port)
-
-    from webai2api.app import create_default_app
-    app = create_default_app(headless=HEADLESS, internal_token=INTERNAL_TOKEN)
-
-    # 每日自动备份 + 启动时 WAL checkpoint
-    try:
-        from webai2api.store import Store
-        from webai2api.paths import user_data_dir
-        _st = Store(user_data_dir() / "webai2api.db")
-        _st.checkpoint()
-        _st.auto_backup()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("启动备份失败: %s", exc)
-
-    if not HEADLESS:
-        # 千问中继预热：启动即拉起已登录账号的隐藏中继，消掉首次请求约 15 秒冷启动。
-        # headless 模式下不做预热——避免为每个账号拉起 WebView2 进程。
-        try:
-            import threading as _threading
-
-            from webai2api.paths import user_data_dir
-            from webai2api.qwen_relay import RelayManager
-            from webai2api.store import Store
-
-            def _prewarm_qwen_relays() -> None:
-                try:
-                    st = Store(user_data_dir() / "webai2api.db")
-                    for acc in st.list_accounts("qwen"):
-                        if not (acc.get("enabled")
-                                and (acc.get("auth_token") or "").strip()):
-                            continue
-                        try:
-                            RelayManager(str(acc["id"]), logger).ensure(
-                                timeout=90, quiet=True)
-                            logger.info("千问中继预热完成: %s", acc.get("name") or acc["id"])
-                        except Exception as exc:  # noqa: BLE001
-                            logger.info("千问中继预热失败(%s): %s",
-                                        acc.get("name") or acc.get("id"), exc)
-                except Exception as exc:  # noqa: BLE001
-                    logger.info("千问中继预热跳过: %s", exc)
-
-            _threading.Thread(target=_prewarm_qwen_relays,
-                              name="qwen-prewarm", daemon=True).start()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("千问中继预热初始化失败: %s", exc)
-
-    import asyncio
-
-    import uvicorn
-
-    # 端口可能因绑定竞态被 _run_server 换掉：URL/端口文件统一在服务就绪后写
-    port_holder = {"port": port, "ready": False, "failed": ""}
-
-    def _run_server() -> None:
-        # TOCTOU 兜底：_find_free_port 探测与真正绑定之间端口可能被抢；
-        # uvicorn 绑定失败会在事件循环里 SystemExit(1)，一并捕获换端口重试
-        p = port_holder["port"]
-        for _ in range(4):
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                loop.run_until_complete(
-                    uvicorn.Server(
-                        uvicorn.Config(app, host=HOST, port=p,
-                                       log_level="info", loop="asyncio")
-                    ).serve()
-                )
-                return
-            except (OSError, SystemExit) as exc:
-                logger.error("端口 %s 绑定失败(%s)", p, exc)
-                if FIXED_PORT:
-                    # 插件模式端口是约定值，不能换端口让 Magpie 找不到；必须报错退出。
-                    port_holder["failed"] = f"端口 {p} 绑定失败: {exc}"
+                    try:
+                        webbrowser.open(admin_url)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if _desktop_tray(app, admin_url, base_url, holder, logger):
                     return
-                logger.error("尝试换端口")
-                p = _find_free_port(p + 1)
-                port_holder["port"] = p
             except Exception as exc:  # noqa: BLE001
-                logger.error("服务启动异常: %s", exc, exc_info=True)
-                port_holder["failed"] = str(exc)
-                return
-            finally:
-                loop.close()
+                logger.warning("托盘未启用/不可用: %s", type(exc).__name__)
+        # No tray/headless: keep alive only while our server is actually alive.
+        while not holder["stopped"].wait(1.0):
+            pass
+        if holder.get("failed"):
+            raise SystemExit(1)
+    except KeyboardInterrupt:
+        logger.info("收到退出信号，服务关闭")
+    finally:
+        holder["stop"].set()
+        if old_sigterm is not None:
+            import signal
 
-    threading.Thread(target=_run_server, name="uvicorn", daemon=True).start()
-
-    if port_holder.get("failed"):
-        logger.error("服务无法启动: %s", port_holder["failed"])
-        if HEADLESS:
-            os._exit(1)
-        return
-    if not _wait_port(port_holder):
-        logger.error("服务在超时时间内未就绪")
-        if HEADLESS:
-            os._exit(1)
-
-    port = port_holder["port"]
-    base_url = f"http://{HOST}:{port}/v1"
-    admin_url = f"http://{HOST}:{port}/admin"
-    logger.info("服务地址 %s", base_url)
-
-    # 端口文件写进隔离的数据目录，避免多个 WAPI_DATA_DIR 实例互相覆盖。
-    try:
-        with open(os.path.join(data_dir, "current_port.txt"), "w", encoding="utf-8") as f:
-            f.write(f"{port}\n{base_url}\n")
-    except Exception:
-        pass
-
-    # 纯后台常驻：面板用系统浏览器打开（不再创建 pywebview/WebView2 主窗口），
-    # 主线程跑托盘。--background 静默启动时连浏览器都不弹。
-    if HEADLESS:
-        # 插件模式：没有面板/托盘/浏览器，主线程只负责保活。
-        logger.info("headless 模式运行（Magpie 插件 sidecar），无面板、无托盘")
-        while True:
-            time.sleep(3600)
-
-    try:
-        from webai2api.tray import run_tray
-
-        if not BACKGROUND:
-            import webbrowser
-
-            try:
-                webbrowser.open(admin_url)
-            except Exception:  # noqa: BLE001
-                pass
-        quit_requested = run_tray(admin_url, base_url, logger)
-        if not quit_requested:
-            # 托盘被禁用或不可用：服务必须继续常驻，不能被误退出
-            logger.info("托盘未启用/不可用，服务后台常驻")
-            while True:
-                time.sleep(3600)
-    except Exception as exc:  # noqa: BLE001
-        logger.error("托盘主循环异常: %s", exc, exc_info=True)
-        while True:
-            time.sleep(3600)
-
-    # 用户点托盘「退出」→ 落盘退出
-    logger.info("托盘退出，服务关闭")
-    _graceful_exit()
+            signal.signal(signal.SIGTERM, old_sigterm)
+        try:
+            if published is not None:
+                path, expected = published
+                try:
+                    if path.exists() and path.read_text(encoding="utf-8") == expected:
+                        path.unlink()
+                except OSError as exc:
+                    logger.warning("清理端口发布失败: %s", type(exc).__name__)
+            _graceful_exit(holder.get("server"), worker, app)
+        finally:
+            shutdown_ready(logger=logger)
 
 
 if __name__ == "__main__":

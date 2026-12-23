@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -66,6 +67,45 @@ def user_data_dir() -> Path:
     alt = _fallback_data_dir()
     alt.mkdir(parents=True, exist_ok=True)
     return alt
+
+
+def is_link_or_junction(path: Path) -> bool:
+    p = Path(path)
+    return p.is_symlink() or bool(getattr(p, "is_junction", lambda: False)())
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """创建应用私密目录，不接受把状态写到链接指向的其它位置。"""
+    p = Path(path)
+    if is_link_or_junction(p):
+        raise ValueError("private directory is a link")
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    return p
+
+
+def write_private_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """独立临时文件 + fsync + replace；失败保留旧内容并清理临时文件。"""
+    p = Path(path)
+    if is_link_or_junction(p) or is_link_or_junction(p.parent):
+        raise ValueError("private state path is a link")
+    ensure_private_dir(p.parent)
+    fd, name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=p.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.chmod(tmp, mode)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if is_link_or_junction(p):
+            raise ValueError("private state path is a link")
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def default_wasm_path() -> str:

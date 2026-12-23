@@ -1,4 +1,4 @@
-name: Plugin & tool tests
+name: Plugin and sidecar offline tests
 
 on:
   push:
@@ -6,9 +6,11 @@ on:
   pull_request:
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
   plugin:
-    name: Plugin JS (Bun/Node host contract)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,25 +18,29 @@ jobs:
         with:
           node-version: "22"
       - name: Unit tests
-        working-directory: plugin
-        run: node --test
+        run: node --test "plugin/test/*.test.mjs"
       - name: Host contract check
-        working-directory: plugin
-        run: node scripts/check-plugin.mjs
-
+        run: node plugin/scripts/check-plugin.mjs
   sidecar:
-    name: Sidecar Python (tool / auth / anthropic subset)
     runs-on: windows-latest
+    env:
+      WAPI_DATA_DIR: ${{ runner.temp }}/webai2api-unit-test-data
+      WAPI_SECRET_BACKEND: file
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e .
           pip install pytest httpx
-      - name: Tests
-        run: |
-          python -m pytest -q tests/test_tool_bridge.py tests/test_tool_layer_matrix.py tests/test_anthropic_api.py tests/test_anthropic_nightfix_1101.py tests/test_internal_api.py tests/test_headless_mode.py tests/test_ua_consistency.py tests/test_deepseek_waf.py tests/test_login_cookie_merge.py tests/test_rate_cooldown_decay.py tests/test_tool_prompt_trim.py tests/test_cantrust_message_cap.py tests/test_model_catalog_healthy_1203.py
+      - name: Source version gate
+        run: python scripts/check_versions.py --strict
+      - name: Offline Python regressions
+        run: python -B -m pytest -p no:cacheprovider tests -q --ignore=tests/test_deepseek_pow_robust.py -k "not pow"

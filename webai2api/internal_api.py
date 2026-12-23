@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hmac
 import html
+import ipaddress
+import threading
 import time
 from logging import Logger
 
@@ -28,8 +30,21 @@ def create_internal_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/internal")
     want = str(token or "").encode("utf-8")
+    start_lock = threading.Lock()
 
     def _authorized(request: Request) -> bool:
+        host = request.client.host if request.client else ""
+        try:
+            ip = ipaddress.ip_address(host)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            local = ip.is_loopback
+        except ValueError:
+            local = host == "localhost"
+        if not local or any(request.headers.get(h) for h in (
+            "forwarded", "x-forwarded-for", "cf-connecting-ip", "cf-ray"
+        )):
+            return False
         raw = request.headers.get("authorization", "")
         if not raw.lower().startswith("bearer "):
             return False
@@ -67,6 +82,7 @@ def create_internal_router(
                 # API Key 类平台的末四位，二者都不泄露完整凭证。
                 "note": a.get("note", "") or "",
                 "created_at": float(a.get("created_at") or 0),
+                "login_pending": await run_in_threadpool(login_mgr.is_pending, a["id"]),
                 "hint": (
                     str(a.get("auth_token") or "")[-4:]
                     if a.get("provider") == "cantrust"
@@ -129,15 +145,10 @@ def create_internal_router(
         """Magpie 里已删掉的账号，插件对账时把 sidecar 的副本一并清掉。"""
         if not _authorized(request):
             return _deny()
-        acc = await run_in_threadpool(store.get_account, account_id)
-        if not acc:
-            return {"ok": True, "deleted": False}
-        await run_in_threadpool(store.delete_account, account_id)
-        try:
-            await run_in_threadpool(registry.refresh, acc.get("provider") or "")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("刷新账号池失败（不影响账号删除）: %s", exc)
-        return {"ok": True, "deleted": True}
+        if not valid_account_id(account_id):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid account id"})
+        result = await run_in_threadpool(login_mgr.delete_account, account_id)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     @router.get("/usage")
     async def usage(request: Request, account: str = "", platform: str = ""):
@@ -175,20 +186,25 @@ def create_internal_router(
                 status_code=400, content={"ok": False, "error": "该平台暂未开放"}
             )
         name = str(body.get("name") or "登录中").strip() or "登录中"
-        # 同平台已有登录窗口时复用，重复点击不会再堆出多个 WebView2 窗口。
-        existing = await run_in_threadpool(login_mgr.active, platform)
-        if existing:
-            return {"ok": True, "session": existing, "account_id": existing, "reused": True}
-        # 上次登录已完成但 Magpie 没等到结果：直接认领，不重开窗口。
-        ready = await run_in_threadpool(login_mgr.pending, platform)
-        if ready:
-            return {"ok": True, "session": ready, "account_id": ready, "reused": True}
-        acc = await run_in_threadpool(store.add_account, platform, name, {}, "")
-        res = await run_in_threadpool(login_mgr.start, acc["id"])
-        if not res.get("ok"):
-            return {"ok": False, "error": res.get("error", "登录启动失败")}
-        logger.info("插件登录开始: %s (%s)", acc["id"], platform)
-        return {"ok": True, "session": acc["id"], "account_id": acc["id"]}
+
+        def _start():
+            # 探测、占位和启动为一个管理器操作，双击不能并发创建多个窗口。
+            with start_lock:
+                existing = login_mgr.active(platform)
+                if existing:
+                    return {"ok": True, "session": existing, "account_id": existing, "reused": True}
+                ready = login_mgr.pending(platform)
+                if ready:
+                    return {"ok": True, "session": ready, "account_id": ready, "reused": True}
+                acc = store.add_account(platform, name, {}, "")
+                res = login_mgr.start(acc["id"])
+                if not res.get("ok"):
+                    login_mgr.cancel(acc["id"])
+                    return {"ok": False, "error": "登录启动失败，请关闭登录窗口后重试"}
+                logger.info("插件登录开始: %s (%s)", acc["id"], platform)
+                return {"ok": True, "session": acc["id"], "account_id": acc["id"]}
+
+        return await run_in_threadpool(_start)
 
     @router.get("/login/status/{session}")
     async def login_status(session: str, request: Request):
@@ -206,6 +222,19 @@ def create_internal_router(
             # 服务重启检测：值变化说明会话状态文件已不可信（见 STARTED_AT）
             "started_at": STARTED_AT,
         }
+
+    @router.post("/login/claim/{session}")
+    async def login_claim(session: str, request: Request):
+        """轮询不消费，显式确认精确账号且未过期的成功结果。"""
+        if not _authorized(request):
+            return _deny()
+        if not valid_account_id(session):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
+        if not await run_in_threadpool(store.get_account_metadata, session):
+            return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
+        if not await run_in_threadpool(login_mgr.claim, session):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "登录尚未完成、已过期或无法认领"})
+        return {"ok": True, "account_id": session}
 
     @router.get("/login/pending/{platform}")
     async def login_pending(platform: str, request: Request):
@@ -231,7 +260,8 @@ def create_internal_router(
             return _deny()
         if not valid_account_id(session):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
-        return await run_in_threadpool(login_mgr.cancel, session)
+        result = await run_in_threadpool(login_mgr.cancel, session)
+        return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     @router.get("/login/{session}", response_class=HTMLResponse)
     async def login_page(session: str):
