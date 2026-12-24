@@ -1,6 +1,6 @@
-"""设计书 `path[:line]` 引用机器校验器（P0 交付，P7 进 CI）。
+"""项目说明书 `path[:line]` 引用机器校验器（CI 门禁）。
 
-规则（设计书 §0.3）：
+规则：
 - R-1 每个反引号内的 ``path[:line]`` 必须解析到 ``git ls-files`` 中恰好 1 个文件
   （exact 优先，否则 ``/<ref>`` 后缀匹配且命中数必须为 1）。
 - R-2 裸写歧义 basename（client.py / config.py / pool.py / __init__.py）算缺陷。
@@ -14,7 +14,7 @@
 
 用法::
 
-    .venv-p0/Scripts/python.exe scripts/check_doc_refs.py [设计书路径]
+    .venv-p0/Scripts/python.exe scripts/check_doc_refs.py [说明书路径]
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DOC = ROOT / "docs" / "refactor" / "webai2api-refactor-design-v1.1.md"
+DEFAULT_DOC = ROOT / "docs" / "项目说明书.md"
 
 # R-4：允许命中 0 个（本期新建或运行时产物）
 EXEMPT_PREFIXES = (

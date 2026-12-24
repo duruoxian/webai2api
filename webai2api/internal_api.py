@@ -84,6 +84,7 @@ def create_internal_router(
             "adapter_kinds": {p: "web" for p in PUBLIC_PROVIDERS},
             # 网关拥有规范降级链；插件只透传 x-webai2api-fallback。
             "model_fallback": "gateway",
+            "model_discovery": {"supported": True, "structured": True},
             "legacyDeepSeek": {
                 "supported": True,
                 "request_only": True,
@@ -191,19 +192,19 @@ def create_internal_router(
             if not acc:
                 return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
             n = int(store.get_stat(account, today, "requests") or 0)
+            # 同步把 sidecar 侧的过期/停用状态透给 Magpie 面板，
+            # 避免 plugin-auth.json 仍显示「已登录」但模型静默消失。
             return {
                 "ok": True,
-                "usage": {
-                    "windows": [{"name": "今日请求", "display": f"{n} 次", "aside": True}]
-                },
+                "usage": _account_usage_payload(acc, n),
             }
         accs = await run_in_threadpool(store.list_accounts, platform or None)
         n = sum(int(store.get_stat(a.get("id", ""), today, "requests") or 0) for a in accs)
+        # 账号池模式：若该范围下已有账号且全部过期/停用，给出明确提示，
+        # 其余情况保持原有「今日请求」展示不变。
         return {
             "ok": True,
-            "usage": {
-                "windows": [{"name": "今日请求", "display": f"{n} 次", "aside": True}]
-            },
+            "usage": _pool_usage_payload(accs, n),
         }
 
     @router.post("/login/start")
@@ -327,4 +328,76 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
             return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
         return {"ok": True, "state": login_mgr.state(account)}
 
+    @router.post("/models/discover")
+    async def discover_models(request: Request):
+        if not _authorized(request):
+            return _deny()
+        from . import catalog_sync
+
+        body = await _body(request)
+        provider = str(body.get("provider") or "").strip().lower() or None
+        if provider and provider not in PUBLIC_PROVIDERS:
+            return JSONResponse(
+                status_code=400, content={"ok": False, "error": "未知平台"}
+            )
+        force = bool(body.get("force", False))
+        include_remote = bool(body.get("include_remote_rules", True))
+        result = await run_in_threadpool(
+            lambda: catalog_sync.sync(
+                store,
+                registry,
+                provider=provider,
+                force=force,
+                include_remote_rules=include_remote,
+                use_default_remote_rules=bool(getattr(request.app.state, "remote_rules_default", False)),
+            )
+        )
+        models = await run_in_threadpool(registry.model_catalog)
+        return {"ok": bool(result.get("ok")), **result, "models": models}
+
     return router
+
+
+def _account_usage_payload(acc: dict, requests_today: int) -> dict:
+    """Build /internal/usage payload, surfacing expired/disabled sidecar state."""
+    base_window = {"name": "今日请求", "display": f"{requests_today} 次", "aside": True}
+    health = str(acc.get("health") or "").strip().lower()
+    enabled = int(acc.get("enabled", 1) or 0) != 0
+    if health == "expired":
+        return {
+            "error": "登录已过期，请在 Magpie 删除此账号后重新登录",
+            "windows": [{"name": "状态", "display": "已过期", "aside": True}, base_window],
+        }
+    if health == "keys_lost":
+        return {
+            "error": "本地凭据密钥失效，请重新登录",
+            "windows": [{"name": "状态", "display": "密钥失效", "aside": True}, base_window],
+        }
+    if not enabled:
+        return {
+            "error": "账号已停用，请重新登录或重新启用",
+            "windows": [{"name": "状态", "display": "已停用", "aside": True}, base_window],
+        }
+    return {"windows": [base_window]}
+
+
+def _pool_usage_payload(accs: list[dict], requests_today: int) -> dict:
+    """Build pool-level /internal/usage payload; warn only if all accounts unusable."""
+    base_window = {"name": "今日请求", "display": f"{requests_today} 次", "aside": True}
+    if accs:
+        usable = any(
+            int(a.get("enabled", 1) or 0) != 0
+            and str(a.get("health") or "").strip().lower() not in ("expired", "keys_lost")
+            for a in accs
+        )
+        if not usable:
+            if any(str(a.get("health") or "").strip().lower() == "expired" for a in accs):
+                return {
+                    "error": "当前账号均已过期，请删除后重新登录",
+                    "windows": [{"name": "状态", "display": "已过期", "aside": True}, base_window],
+                }
+            return {
+                "error": "当前账号均已停用，请重新登录或启用",
+                "windows": [{"name": "状态", "display": "已停用", "aside": True}, base_window],
+            }
+    return {"windows": [base_window]}

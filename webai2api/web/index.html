@@ -573,16 +573,16 @@
       <label class="fld"><span>名称</span><input id="accName" placeholder="例如：我的 DeepSeek"></label>
       <label class="fld"><span id="accProviderLabel">平台</span>
         <div class="sel" id="sel-accProvider">
-          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="deepseek">DeepSeek 网页版</option><option value="chatglm">智谱清言（chatglm.cn）</option><option value="kimi">Kimi 网页版（kimi.com）</option><option value="qwen">通义千问（chat.qwen.ai）</option><option value="yuanbao">腾讯元宝（yuanbao.tencent.com）</option><option value="__custom__">＋ 自定义站点（OpenAI 兼容）</option></select>
+          <select id="accProvider" class="sel-native" onchange="onProviderChange()"><option value="chatglm">GLM（chatglm.cn）</option><option value="kimi">Kimi（kimi.com）</option><option value="qwen">Qwen（chat.qwen.ai）</option><option value="yuanbao">Yuanbao（yuanbao.tencent.com）</option><option value="deepseek">DeepSeek（chat.deepseek.com）</option><option value="__custom__">＋ 自定义站点（OpenAI 兼容）</option></select>
           <button type="button" class="sel-btn" onclick="selToggle('accProvider')">
-            <span id="lbl-accProvider">DeepSeek 网页版</span>
+            <span id="lbl-accProvider">GLM（chatglm.cn）</span>
             <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
           </button>
           <div class="sel-menu" id="menu-accProvider"></div>
         </div>
       </label>
     </div>
-    <div class="hint" id="accCredHint" style="margin:0 0 14px">DeepSeek：浏览器登录后会自动抓取，下面的凭证可以留空。</div>
+    <div class="hint" id="accCredHint" style="margin:0 0 14px">GLM：浏览器登录后会自动抓取，下面的凭证可以留空。</div>
     <div id="accCustomWrap" style="display:none">
       <div class="fld-row">
         <label class="fld"><span>站点标识</span><input id="accSiteId" placeholder="小写英文，如 myapi（用作模型前缀）"></label>
@@ -1141,10 +1141,10 @@ async function discoverModels(){
   try{
     const j=await api('/models/discover','POST',{});
     if(!j||!j.ok){ toast('刷新失败'); return; }
-    const added=j.added||{};
-    const total=Object.values(added).reduce((a,b)=>a+(b||[]).length,0);
+    const added=Object.values(j.added||{}).reduce((a,b)=>a+(b||[]).length,0);
+    const updated=Object.values(j.updated||{}).reduce((a,b)=>a+(b||[]).length,0);
     await loadModelsConfig();
-    toast(total? ('已补齐 '+total+' 个模型'):'未发现新模型（当前已是最全）');
+    toast((added||updated)? ('已新增 '+added+' / 更新 '+updated+' 个模型'):'未发现新模型（当前已是最全）');
   }catch(e){}
 }
 function egressTag(mode){
@@ -1530,7 +1530,7 @@ function renderOverview(s){
       if(a.health==='expired'||a.health==='error') by[pr].bad++;
       else if(a.health==='ok') by[pr].ok++;
     });
-    const names={deepseek:'DeepSeek',chatglm:'GLM',kimi:'Kimi',qwen:'千问'};
+    const names={chatglm:'GLM',kimi:'Kimi',qwen:'Qwen',yuanbao:'Yuanbao',deepseek:'DeepSeek'};
     const entries=Object.entries(by);
     pc.style.display=entries.length?'':'none';
     pc.innerHTML=entries.map(([pr,v])=>{
@@ -1797,11 +1797,11 @@ function renderHeatmap(s){
 let DETAIL_PROV='';
 let LAST_PROVIDER_NAMES={};
 const BUILTIN_PROVS=[
-  {id:'deepseek',name:'DeepSeek',url:'https://chat.deepseek.com'},
-  {id:'chatglm',name:'智谱清言',url:'https://chatglm.cn'},
+  {id:'chatglm',name:'GLM',url:'https://chatglm.cn'},
   {id:'kimi',name:'Kimi',url:'https://www.kimi.com'},
-  {id:'qwen',name:'通义千问',url:'https://chat.qwen.ai'},
-  {id:'yuanbao',name:'腾讯元宝',url:'https://yuanbao.tencent.com'},
+  {id:'qwen',name:'Qwen',url:'https://chat.qwen.ai'},
+  {id:'yuanbao',name:'Yuanbao',url:'https://yuanbao.tencent.com'},
+  {id:'deepseek',name:'DeepSeek',url:'https://chat.deepseek.com'},
 ];
 /* 品牌图标（@lobehub/icons-static-svg 单色 currentColor，kimi 用前景色
    token 自适应明暗主题）；自定义站点回退字母牌（显示名首字母）。 */

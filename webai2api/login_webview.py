@@ -529,7 +529,7 @@ def _kill_webview_processes_for(storage: Path) -> None:
                 )
                 killed = True
         if killed:
-            time.sleep(0.6)  # 等进程真正退出、释放文件锁
+            time.sleep(0.3)  # 等进程真正退出、释放文件锁
     except Exception:
         pass
 
@@ -667,14 +667,14 @@ def run_webview_login(acc_id: str) -> None:
     probe_js = (build_login_probe_js(load_login_probe_config(provider))
                 if state_only else "")
     if provider == "chatglm":
-        start_url, extract_js, title = CHATGLM_URL, CHATGLM_EXTRACT_JS, "登录 智谱清言"
+        start_url, extract_js, title = CHATGLM_URL, CHATGLM_EXTRACT_JS, "登录 GLM"
     elif provider == "kimi":
         start_url, extract_js, title = KIMI_URL, KIMI_EXTRACT_JS, "登录 Kimi"
     elif provider == "qwen":
-        start_url, extract_js, title = QWEN_URL, QWEN_EXTRACT_JS, "登录 通义千问"
+        start_url, extract_js, title = QWEN_URL, QWEN_EXTRACT_JS, "登录 Qwen"
     elif provider == "yuanbao":
         # state-only：不抽取任何凭证，extract_js 留空，由登录探针判定
-        start_url, extract_js, title = YUANBAO_URL, "", "登录 腾讯元宝"
+        start_url, extract_js, title = YUANBAO_URL, "", "登录 Yuanbao"
     else:
         start_url, extract_js, title = DEEPSEEK_URL, DEEPSEEK_EXTRACT_JS, "登录 DeepSeek"
 
@@ -733,7 +733,7 @@ def run_webview_login(acc_id: str) -> None:
         # finally 释放 profile 锁（此前在锁外创建，异常路径永远不释放）。
         try:
             window = webview.create_window(
-                f"{title} · {acc.get('name', '')}",
+                title,
                 start_url,
                 width=1000,
                 height=760,
@@ -769,7 +769,7 @@ def run_webview_login(acc_id: str) -> None:
             guest_noted = False
             badge_injected = 0.0
             while time.time() < deadline and not done["v"]:
-                time.sleep(1.5)
+                time.sleep(0.5)
                 # 右下角只读角标：只在需要时注入（页面导航后重新补），
                 # 不再每秒反复操作 DOM——Kimi 这类重页面会被持续重排拖到卡死。
                 now = time.time()
@@ -786,13 +786,16 @@ def run_webview_login(acc_id: str) -> None:
                                     f"请在内置浏览器里完成 {provider} 登录…")
                     if _state_only_tick(store, acc_id, acc, window, probe_js):
                         done["v"] = True
-                        time.sleep(0.6)
+                        try:
+                            window.hide()
+                        except Exception:
+                            pass
+                        time.sleep(0.25)
                         try:
                             window.destroy()
                         except Exception:
                             pass
                         return
-                    time.sleep(0.4)
                     continue
                 try:
                     val = window.evaluate_js(extract_js)
@@ -837,10 +840,11 @@ def run_webview_login(acc_id: str) -> None:
                     time.sleep(1.5)
                     continue
                 # 登录后站点可能立刻轮换一次 token（页面初始化/刷新会话时），
-                # 多读几次取稳定后的最新值，避免存到马上失效的旧 token。
+                # 快速确认是否稳定，避免无谓等待 6 秒。
                 stable = token
-                for _ in range(4):
-                    time.sleep(1.5)
+                same_count = 0
+                for _ in range(3):
+                    time.sleep(0.45)
                     try:
                         _again = json.loads(window.evaluate_js(extract_js) or "{}")
                     except Exception:
@@ -848,9 +852,14 @@ def run_webview_login(acc_id: str) -> None:
                     _cand = (_again.get("auth_token") or "").strip()
                     if _cand and _cand != stable:
                         stable = _cand
+                        same_count = 0
+                    else:
+                        same_count += 1
+                        if same_count >= 1:
+                            break
                 token = stable
-                # 给 WebView2 一点时间把 cookie 落盘
-                time.sleep(1.2)
+                # 给 WebView2 短暂时间把 cookie 落盘
+                time.sleep(0.2)
                 fields: dict = {
                     "auth_token": token,
                     "device_id": creds.get("device_id", ""),
@@ -895,21 +904,22 @@ def run_webview_login(acc_id: str) -> None:
                 _log(f"credentials saved for {provider}")
                 done["v"] = True
                 write_state(acc_id, "success", "登录成功，凭证已保存")
-                # 千问要把整个 profile 搬给常驻中继，必须先让 WebView2 把
-                # localStorage/cookie 刷盘（IndexedDB/LevelDB 有延迟写），
-                # 否则搬过去的是空壳，中继会一直认为未登录。
+                # 立即隐藏窗口，用户无需等待后台刷盘/进程收尾。
+                try:
+                    window.hide()
+                except Exception:
+                    pass
+                # 千问要把整个 profile 搬给常驻中继，在隐藏状态下让 WebView2
+                # 把 localStorage/cookie 刷盘，避免中继读到空壳。
                 if caps.persist_profile:
                     try:
-                        # 主动触发一次存储落盘，再多等几秒
                         window.evaluate_js(
                             "try{localStorage.setItem('__flush__',Date.now());"
                             "localStorage.removeItem('__flush__');}catch(e){}"
                         )
                     except Exception:
                         pass
-                    time.sleep(4.0)
-                else:
-                    time.sleep(0.6)
+                    time.sleep(1.5)
                 try:
                     window.destroy()
                 except Exception:
@@ -943,20 +953,16 @@ def run_webview_login(acc_id: str) -> None:
                     _log("webview.start returned")
                 except Exception as exc:  # noqa: BLE001
                     write_state(acc_id, "error", f"内置浏览器启动失败: {exc}")
-                # webview.start 返回后 WebView2 可能仍有残留子进程拖着窗口不放，
-                # 导致本进程永不退出、profile 也没机会落盘。这里主动收尾。
-                if done["v"]:
-                    _kill_webview_processes_for(storage)
-                    time.sleep(1.5)
             finally:
                 if extra:
                     if prev_args:
                         os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = prev_args
                     else:
                         os.environ.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
-                # 先确保 WebView2 把 localStorage / cookie 落盘，再释放文件锁
+                # 单次收尾清理残留 WebView2 子进程，释放文件锁。
                 _kill_webview_processes_for(storage)
-                time.sleep(1.0)
+                if caps.persist_profile and done["v"]:
+                    time.sleep(0.2)
                 final_status = str(read_state(acc_id).get("status") or "")
                 if caps.persist_profile:
                     # 平台要求保留 profile（中继复用）：成功保留，失败一律删掉

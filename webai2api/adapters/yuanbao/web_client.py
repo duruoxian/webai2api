@@ -253,6 +253,68 @@ class YuanbaoWebClient:
         with self._relay_lock:
             self._relay_port = 0
 
+    def fetch_model_catalog(
+        self, *, start_relay: bool = False, timeout_s: float = 15.0
+    ) -> dict:
+        """Read the sanitized model catalog from the Yuanbao browser relay."""
+        port = 0
+        with self._relay_lock:
+            port = int(self._relay_port or 0)
+        if not port and start_relay:
+            port = self._ensure_relay()
+        elif not port:
+            try:
+                from ...browser_session import state as relay_state
+
+                st = relay_state.read_state(self.config.account_id)
+                port = int(st.get("port") or 0)
+            except Exception:  # noqa: BLE001
+                port = 0
+        if not port:
+            raise YuanbaoWebError(
+                "元宝中继未运行，无法读取模型目录",
+                status_code=503,
+                code="relay_unavailable",
+            )
+        token = self._relay_token()
+        if not token:
+            raise YuanbaoWebError(
+                "元宝中继鉴权令牌缺失，请重试",
+                status_code=503,
+                code="relay_token_missing",
+            )
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/models",
+            headers={"Accept": "application/json", "X-Relay-Token": token},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise YuanbaoWebError(
+                f"元宝模型目录读取失败 (HTTP {exc.code})",
+                status_code=exc.code,
+                code="model_catalog_unavailable",
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            raise YuanbaoWebError(
+                f"元宝模型目录读取失败: {type(exc).__name__}",
+                status_code=503,
+                code="model_catalog_unavailable",
+            ) from None
+        if not isinstance(data, dict):
+            raise YuanbaoWebError(
+                "元宝模型目录结构不可用",
+                status_code=502,
+                code="model_catalog_unavailable",
+            )
+        return data
+
     # ── 请求体 ───────────────────────────────────────────
     def _relay_body(self, payload: dict) -> dict:
         if self._closed:

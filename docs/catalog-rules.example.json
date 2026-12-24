@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24",
+  "models": {
+    "GLM-5.4": {
+      "provider": "chatglm",
+      "display": "GLM-5.4",
+      "internal": {
+        "selected_model": "glm-5.4"
+      },
+      "limits": {
+        "context": 1048576,
+        "output": 131072
+      },
+      "capabilities": {
+        "input": ["image", "text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "hy4-flash": {
+      "provider": "yuanbao",
+      "display": "hy4-flash",
+      "internal": {
+        "chat_model_id": "hunyuan_gpt_175B_0404",
+        "parent_model_id": "hunyuan_gpt_175B_0404",
+        "model_literal": "gpt_175B_0404",
+        "support_functions": [],
+        "mode_type": 1,
+        "modes": {
+          "low": { "chat_model_id": "hunyuan_gpt_175B_0404", "mode_type": 1, "support_functions": [] },
+          "high": { "chat_model_id": "hunyuan_t1", "mode_type": 2, "support_functions": [] }
+        }
+      },
+      "variants": ["low", "high"],
+      "usable": true
+    }
+  },
+  "aliases": {
+    "yb-hunyuan": "hy4-flash",
+    "yb-deepseek-v3": "ds"
+  },
+  "retired": ["GLM-5.3"]
+}

@@ -182,3 +182,24 @@ def test_acl_helper_is_noop_on_non_windows(monkeypatch, tmp_path):
     f = tmp_path / "x"
     f.write_text("x", encoding="utf-8")
     chmod_private_file(f)
+
+
+def test_apply_windows_acl_hides_console_window(monkeypatch, tmp_path):
+    import subprocess
+    from webai2api.platform import paths as platform_paths
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr("os.name", "nt")
+    monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setattr(platform_paths, "_acl_done", set())
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    platform_paths.apply_windows_acl(tmp_path)
+    assert captured["cmd"][0] == "icacls"
+    assert captured["kwargs"]["creationflags"] == 0x08000000

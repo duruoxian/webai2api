@@ -15,7 +15,7 @@
 6. `proxy.proxy_args` 非法 egress 字符串抛 `EgressUnsupported`（§6.1.4）；
 7. `platform.paths.log_dir()/app_support_dir()` 存在且 `WAPI_DATA_DIR` 优先，
    `platform.logging.log_dir()` 跟随 paths，`platform/__init__` docstring 列全模块；
-8. `docs/refactor/09-errata.md` 登记项齐全。
+8. 唯一项目说明书 `docs/项目说明书.md` 与 `AGENTS.md` 齐全且包含核心契约标记。
 """
 from __future__ import annotations
 
@@ -448,12 +448,11 @@ def test_platform_init_docstring_lists_all_modules():
         assert mod in doc, f"platform/__init__ docstring 缺 {mod}"
 
 
-# ── 8) 勘误文档 ──────────────────────────────────────────────────
+# ── 8) 唯一项目说明书 ────────────────────────────────────────────
 
-def test_errata_doc_registers_required_items():
-    text = (ROOT / "docs" / "refactor" / "09-errata.md").read_text(encoding="utf-8")
-    for marker in ("§7.8", "§7.12", "§7.13", "§5.1.2", "Q-2", "Phase 0"):
-        assert marker in text, f"09-errata.md 缺 {marker}"
-    assert "955" in text and "959" in text  # §7.8 行号对
-    # 设计书本体不被本任务修改（只登记，不改正文）
-    assert "本文件登记" in text
+def test_project_manual_registers_required_items():
+    manual = (ROOT / "docs" / "项目说明书.md").read_text(encoding="utf-8")
+    for marker in ("0.3.0", "0.5.0", "FAILURE_ORDER", "catalog/rules.json", "WAPI_CATALOG_RULES_ENABLED"):
+        assert marker in manual, f"项目说明书.md 缺 {marker}"
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "docs/项目说明书.md" in agents

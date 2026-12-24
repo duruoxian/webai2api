@@ -38,9 +38,16 @@ test("Yuanbao advertises ds and Hy4 without yb prefixes", () => {
 });
 
 test("Yuanbao names route to its account pool rather than standalone DeepSeek", () => {
-  for (const model of ["ds", "hy4", "hy4-flash", "webai2api/ds", "webai2api/hy4"]) {
+  for (const model of ["ds", "hy4", "hy4-flash", "yuanbao-deepseek", "hunyuan-4", "hunyuan-4-flash", "webai2api/ds", "webai2api/hy4", "webai2api/yuanbao-deepseek"]) {
     assert.equal(platformForModel(model), "yuanbao", model);
   }
+  const combined = combinedConfigEntry().models;
+  assert.equal(combined["hunyuan-4-flash"].name, "Hunyuan 4 Flash");
+  assert.equal(combined["hunyuan-4-flash"].api.id, "hy4-flash");
+  assert.equal(combined["hunyuan-4"].name, "Hunyuan 4");
+  assert.equal(combined["hunyuan-4"].api.id, "hy4");
+  assert.equal(combined["yuanbao-deepseek"].name, "Yuanbao DeepSeek");
+  assert.equal(combined["yuanbao-deepseek"].api.id, "ds");
   assert.equal(platformForModel("deepseek-v4.1-flash"), "deepseek");
   assert.equal(platformForModel("yb-hunyuan"), "yuanbao");
   assert.equal(platformForModel("yb-deepseek-v3"), "yuanbao");

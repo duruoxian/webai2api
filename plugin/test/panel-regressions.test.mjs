@@ -268,7 +268,7 @@ if (process.argv.includes('--panel-probe')) {
     const h = panel();
     h.context.openAccModal(null, 'yuanbao');
     assert.equal(h.elements.accProvider.value, 'yuanbao');
-    assert.match(h.elements['lbl-accProvider'].textContent, /元宝/);
+    assert.match(h.elements['lbl-accProvider'].textContent, /Yuanbao/);
     assert.equal(h.elements.accCustomWrap.style.display, 'none');
     assert.match(h.elements.accCredHint.textContent, /元宝.*浏览器.*登录态/);
     assert.match(h.elements.accCredHint.textContent, /不.*(?:提取|填写).*token/i);
@@ -301,7 +301,7 @@ if (process.argv.includes('--panel-probe')) {
     const card = clone(h.context.deriveProviders({ accounts: [] })).find(item => item.id === 'yuanbao');
     assert.ok(card);
     assert.equal(card.custom, false);
-    assert.match(card.name, /元宝/);
+    assert.match(card.name, /Yuanbao/);
   });
   test('existing Yuanbao accounts keep their enum and browser login endpoint', async () => {
     const h = panel();

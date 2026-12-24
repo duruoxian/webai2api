@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { WebAI2API } from "../index.mjs";
-import { combinedModels, platformForModel } from "../src/providers.mjs";
+import { magpieCombinedModels, platformForModel } from "../src/providers.mjs";
 
 const directories = [];
 const fellBack = Symbol.for("magpie.fellBack");
@@ -193,7 +193,7 @@ for (const [label, body] of [
     const original = { ds: { name: "keep existing model" } };
     assert.equal(await discover(hooks, original), original);
     const cold = await discover(hooks);
-    assert.deepEqual(Object.keys(cold), Object.keys(combinedModels()));
+    assert.deepEqual(Object.keys(cold), Object.keys(magpieCombinedModels()));
     assert.equal(cold[fellBack], true);
     assert.equal(Object.getOwnPropertyDescriptor(cold, fellBack).enumerable, false);
   });
@@ -210,7 +210,7 @@ for (const [label, respond] of [
     assert.equal(await discover(hooks, original), original);
     const cold = await discover(hooks);
     assert.equal(cold[fellBack], true);
-    assert.deepEqual(Object.keys(cold), Object.keys(combinedModels()));
+    assert.deepEqual(Object.keys(cold), Object.keys(magpieCombinedModels()));
   });
 }
 
@@ -226,7 +226,7 @@ test("explicit catalog ownership wins over static ids and prefixes", async () =>
     { id: "qwen3.7-plus", owned_by: "qwen-web" },
   ] }));
   const models = await discover(hooks);
-  assert.deepEqual(Object.keys(models), ["deepseek-reasoner", "my-yuanbao-alias", "qwen3.7-plus"]);
+  assert.deepEqual(Object.keys(models), ["qwen3.7-plus", "deepseek-reasoner", "my-yuanbao-alias"]);
   assert.equal(models[fellBack], undefined);
 });
 
@@ -244,7 +244,9 @@ test("a valid custom-only catalog is an empty built-in catalog, not a refresh fa
 test("catalog records without ownership keep legacy prefix compatibility", async () => {
   const ids = ["ds", "hy4", "hy4-flash", "yb-hunyuan", "GLM-5.5", "deepseek-chat"];
   const hooks = hooksWith(async () => json({ data: ids.map((id) => ({ id })) }));
-  assert.deepEqual(Object.keys(await discover(hooks)), ids);
+  assert.deepEqual(Object.keys(await discover(hooks)), [
+    "GLM-5.5", "yuanbao-deepseek", "hunyuan-4", "hunyuan-4-flash", "yb-hunyuan", "deepseek-chat",
+  ]);
 });
 
 test("remote name and display override static names without reviving disabled reasoning", async () => {
@@ -255,13 +257,16 @@ test("remote name and display override static names without reviving disabled re
     { id: "GLM-5.4" },
   ] }));
   const models = await discover(hooks);
-  assert.equal(models.ds.name, "我的深度模型 · DS");
-  assert.equal(models.hy4.name, "元宝专家 · 自定义");
-  assert.equal(models["hy4-flash"].name, "远端名称");
+  assert.equal(models["yuanbao-deepseek"].name, "我的深度模型 · DS");
+  assert.equal(models["yuanbao-deepseek"].api.id, "ds");
+  assert.equal(models["hunyuan-4"].name, "元宝专家 · 自定义");
+  assert.equal(models["hunyuan-4"].api.id, "hy4");
+  assert.equal(models["hunyuan-4-flash"].name, "远端名称");
+  assert.equal(models["hunyuan-4-flash"].api.id, "hy4-flash");
   assert.equal(models["GLM-5.4"].name, "GLM-5.4");
-  assert.equal(models.ds.reasoning, false);
-  assert.equal(models.ds.variants, undefined);
-  assert.deepEqual(models["hy4-flash"].variants, { low: {}, high: {} });
+  assert.equal(models["yuanbao-deepseek"].reasoning, false);
+  assert.equal(models["yuanbao-deepseek"].variants, undefined);
+  assert.deepEqual(models["hunyuan-4-flash"].variants, { low: {}, high: {} });
 });
 
 test("platform lookup uses explicit metadata and only infers unowned models", () => {

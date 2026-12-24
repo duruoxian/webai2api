@@ -44,7 +44,7 @@ def test_single_ordered_table(exc, status, reason, legacy):
 
 def test_exact_thirteen_rows_and_document_triples():
     assert len(FAILURE_ORDER) == 13
-    text = (Path(__file__).parents[1] / "docs/refactor/05-error-matrix.md").read_text(encoding="utf-8")
+    text = (Path(__file__).parents[1] / "docs/项目说明书.md").read_text(encoding="utf-8")
     rows = [line.split("|") for line in text.splitlines()
             if line.startswith("| ") and line.split("|")[1].strip().isdigit()]
     triples = [(int(row[3].strip()), row[4].strip(), row[5].strip()) for row in rows]

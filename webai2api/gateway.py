@@ -888,6 +888,7 @@ def create_gateway_router(
             return _error(401, "缺少或无效的 API Key", "authentication_error", reason="api_key_invalid")
         if not row.get("enabled"):
             return _error(403, "该 API Key 已被禁用", "permission_error", reason="key_forbidden")
+        if getattr(request.app.state, "auto_discover_models", False): await run_in_threadpool(_maybe_sync_models, store, registry, request)
         catalog = await run_in_threadpool(registry.model_catalog)
         _, allowed_models = _key_scope(row)
         if allowed_models:
@@ -1196,6 +1197,13 @@ def create_gateway_router(
                 # 对话已成功、token 已消耗：记账失败绝不能把 200 变成 500
                 #（客户端会重试导致双倍消耗；2026-11-02 审查）
                 logger.warning("非流式记账失败（响应正常返回）: %s", exc)
+            if not empty_hit:
+                try:
+                    from . import catalog_sync
+
+                    await run_in_threadpool(catalog_sync.mark_model_smoke_passed, effective)
+                except Exception:  # noqa: BLE001
+                    pass
             return JSONResponse(resp, headers=_model_headers(model, effective))
 
         # ── 流式 ──
@@ -1467,6 +1475,13 @@ def create_gateway_router(
                         await run_in_threadpool(store.log_usage, **_log)
                     except Exception:
                         pass
+                    if status == "ok" and err == "":
+                        try:
+                            from . import catalog_sync
+
+                            await run_in_threadpool(catalog_sync.mark_model_smoke_passed, effective)
+                        except Exception:  # noqa: BLE001
+                            pass
 
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers=_model_headers(model, effective))
@@ -1829,3 +1844,25 @@ class _ChainPrefix:
         close = getattr(self._rest, "close", None)
         if callable(close):
             close()
+
+
+def _maybe_sync_models(store: Store, registry: ProviderRegistry, request: Request | None = None) -> None:
+    """Best-effort TTL-cached model sync; ``?refresh=1`` forces immediate refresh."""
+    try:
+        from . import catalog_sync
+
+        force = bool(
+            request is not None
+            and request.query_params.get("refresh", "").strip().lower() in ("1", "true", "yes")
+        )
+        use_default_remote = bool(
+            request is not None and getattr(request.app.state, "remote_rules_default", False)
+        )
+        catalog_sync.sync(
+            store,
+            registry,
+            force=force,
+            use_default_remote_rules=use_default_remote,
+        )
+    except Exception:  # noqa: BLE001
+        pass

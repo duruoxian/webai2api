@@ -22,6 +22,7 @@ from . import models_config
 log = logging.getLogger("webai2api.model_discovery")
 
 _store_ref: object | None = None
+_registry_ref: object | None = None
 
 # 站点自报的模型探测：provider → () -> list[str]
 _TRANSPORT_PROBES: dict[str, Callable[[], list[str]]] = {}
@@ -36,8 +37,18 @@ def bind_store(store: object) -> None:
     _store_ref = store
 
 
+def bind_registry(registry: object) -> None:
+    """由 build_app 注入 ProviderRegistry 实例（供结构化探测复用现有客户端）。"""
+    global _registry_ref
+    _registry_ref = registry
+
+
 def _store() -> object | None:
     return _store_ref
+
+
+def _registry() -> object | None:
+    return _registry_ref
 
 
 def _from_usage(provider: str) -> list[str]:
@@ -103,7 +114,7 @@ _EXTRA_SOURCES.update({"deepseek": _deepseek_extras, "kimi": _kimi_extras})
 
 
 def discover(provider: str) -> list[str]:
-    """单个平台的完整发现：站点自报 → 本机用量 → 账号 → 代码候选表。"""
+    """单个平台的完整发现：站点自报 → 结构化探测 → 本机用量 → 账号 → 代码候选表。"""
     extra: list[str] = []
     probe = _TRANSPORT_PROBES.get(provider)
     if probe is not None:
@@ -111,6 +122,18 @@ def discover(provider: str) -> list[str]:
             extra.extend(str(x) for x in (probe() or []))
         except Exception as exc:  # noqa: BLE001
             log.warning("站点模型探测失败 %s: %s", provider, exc)
+    if _registry_ref is not None:
+        try:
+            from . import catalog_sync
+
+            res = catalog_sync.sync(
+                _store(), _registry_ref, provider=provider, force=False, include_remote_rules=False
+            )
+            prov_info = (res.get("providers") or {}).get(provider) or {}
+            extra.extend(str(x) for x in (prov_info.get("added") or []))
+            extra.extend(str(x) for x in (prov_info.get("updated") or []))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("结构化模型探测跳过 %s: %s", provider, exc)
     src = _EXTRA_SOURCES.get(provider)
     if src is not None:
         try:
@@ -146,7 +169,7 @@ def register_transport(provider: str, list_models: Callable[[], list[str]]) -> N
 def register_all() -> None:
     """把内置平台的发现器注册进 models_config（应用启动时调一次）。"""
     providers = set(_EXTRA_SOURCES) | set(_TRANSPORT_PROBES)
-    providers.update(("chatglm", "qwen"))
+    providers.update(("deepseek", "chatglm", "kimi", "qwen", "yuanbao"))
     for prov in sorted(providers):
         models_config.register_discoverer(prov, lambda p=prov: discover(p))
 

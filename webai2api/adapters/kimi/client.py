@@ -293,18 +293,26 @@ def _internal_models(
     # 外置配置优先：data/models.json 的 internal_map 可为新模型指定内部 ID，
     # 无需改代码/重打包。scenario 按已知内部 ID 集合推断。
     configured = ""
+    configured_scenario = ""
     try:
         from ... import models_config
 
-        mapped = models_config.internal_id(model or "")
+        spec = models_config.internal_spec(model or "")
+        mapped = spec.id or models_config.internal_id(model or "")
         if mapped and mapped != (model or "").strip():
             configured = mapped
+            configured_scenario = str(spec.scenario or "").strip()
+        elif spec.scenario:
+            configured = (model or "").strip()
+            configured_scenario = str(spec.scenario).strip()
     except Exception:  # noqa: BLE001
         pass
     if configured:
         lo = configured.lower()
-        scenario = (_SCENARIO_AGENT if lo in _INTERNAL_AGENT_IDS
-                    else _SCENARIO_CHAT)
+        scenario = (
+            configured_scenario
+            or (_SCENARIO_AGENT if lo in _INTERNAL_AGENT_IDS else _SCENARIO_CHAT)
+        )
         cands = [(configured, scenario)]
         if m in _MODEL_CANDIDATES:
             cands += [c for c in _MODEL_CANDIDATES[m] if c[0] != configured]

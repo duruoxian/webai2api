@@ -773,3 +773,22 @@ def test_module_entry_uses_same_server_shutdown_and_store(monkeypatch):
     factory.assert_called_once_with(headless=True, internal_token="offline-token", store=store)
     closed.assert_called_once_with(app)
     release.assert_called_once()
+
+
+def test_acquire_or_exit_headless_lock_busy_exits_cleanly(run_module):
+    def busy(**_kw):
+        raise RuntimeError("另一个 webai2api 实例正在使用同一数据目录")
+
+    with pytest.raises(SystemExit) as exc:
+        run_module._acquire_or_exit(busy, True, False, LOGGER)
+    assert exc.value.code == 2
+
+
+def test_acquire_or_exit_desktop_lock_busy_opens_existing_panel(run_module, monkeypatch):
+    def busy(**_kw):
+        raise RuntimeError("另一个 webai2api 实例正在使用同一数据目录")
+
+    opened = Mock(return_value=True)
+    monkeypatch.setattr(run_module, "_open_existing_panel", opened)
+    assert run_module._acquire_or_exit(busy, False, False, LOGGER) is None
+    opened.assert_called_once()

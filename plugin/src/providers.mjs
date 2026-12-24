@@ -3,7 +3,7 @@
 export const PLATFORMS = {
   deepseek: {
     id: "webai-deepseek",
-    name: "DeepSeek 网页版",
+    name: "DeepSeek",
     platform: "deepseek",
     models: {
       "deepseek-v4.1-flash": {
@@ -16,7 +16,7 @@ export const PLATFORMS = {
   },
   chatglm: {
     id: "webai-glm",
-    name: "智谱清言",
+    name: "GLM",
     platform: "chatglm",
     models: {
       "GLM-5.4": {
@@ -56,7 +56,7 @@ export const PLATFORMS = {
   },
   qwen: {
     id: "webai-qwen",
-    name: "通义千问",
+    name: "Qwen",
     platform: "qwen",
     models: {
       "qwen3.7-plus": {
@@ -78,7 +78,7 @@ export const PLATFORMS = {
   },
   yuanbao: {
     id: "webai-yuanbao",
-    name: "腾讯元宝",
+    name: "Yuanbao",
     platform: "yuanbao",
     models: {
       "hy4-flash": {
@@ -129,7 +129,7 @@ export function providerConfigEntry(platform) {
 // 登录时按平台选一个方式；ds / hy4* 属于元宝，deepseek* 属于独立 DeepSeek。
 export const COMBINED_ID = "webai2api";
 export const COMBINED_NAME = "webai2api";
-export const PLATFORM_ORDER = ["deepseek", "chatglm", "kimi", "qwen", "yuanbao"];
+export const PLATFORM_ORDER = ["chatglm", "kimi", "qwen", "yuanbao", "deepseek"];
 
 export function combinedModels() {
   const out = {};
@@ -148,12 +148,52 @@ export function staticModelEntry(id) {
   return null;
 }
 
+// Magpie 显示名与展示 ID 对齐表：Magpie rawId() 在 idKey(name) 包含 idKey(id) 时
+// 不再追加灰色原始 ID；对外展示 hunyuan-4-flash / hunyuan-4 / yuanbao-deepseek，
+// 请求上游仍通过 api.id 发送 hy4-flash / hy4 / ds（后端亦有同名别名兜底）。
+export const MAGPIE_MODEL_DISPLAY = {
+  "hy4-flash": { id: "hunyuan-4-flash", name: "Hunyuan 4 Flash" },
+  "hy4": { id: "hunyuan-4", name: "Hunyuan 4" },
+  "ds": { id: "yuanbao-deepseek", name: "Yuanbao DeepSeek" },
+};
+export const MAGPIE_DISPLAY_TO_CANONICAL = Object.fromEntries(
+  Object.entries(MAGPIE_MODEL_DISPLAY).map(([canonical, v]) => [v.id, canonical])
+);
+export function canonicalModelId(id) {
+  const raw = String(id || "").trim();
+  return MAGPIE_DISPLAY_TO_CANONICAL[raw.toLowerCase()] || raw;
+}
+export function magpieDisplayFor(id, platform) {
+  if (platform !== "yuanbao") return null;
+  const raw = String(id || "").trim();
+  return MAGPIE_MODEL_DISPLAY[raw] || null;
+}
+
+export function magpieCombinedModels() {
+  const out = {};
+  for (const platform of PLATFORM_ORDER) {
+    for (const [id, entry] of Object.entries(PLATFORMS[platform].models)) {
+      const mapped = magpieDisplayFor(id, platform);
+      if (mapped) {
+        out[mapped.id] = {
+          ...entry,
+          name: mapped.name,
+          api: { id },
+        };
+      } else {
+        out[id] = entry;
+      }
+    }
+  }
+  return out;
+}
+
 export function combinedConfigEntry() {
   return {
     name: COMBINED_NAME,
     npm: "@ai-sdk/openai-compatible",
     api: "http://127.0.0.1:18321/v1",
-    models: combinedModels(),
+    models: magpieCombinedModels(),
   };
 }
 
@@ -198,10 +238,11 @@ export function platformForModel(model, metadata) {
     ?? (typeof compiled === "string" ? compiled : undefined)
     ?? ownerOf(metadata?.options);
   if (declared !== undefined) return Object.hasOwn(PLATFORMS, declared) ? declared : "";
-  const id = String(model || "")
-    .replace(/^[^/]+\//, "")
-    .replace(/^webai-[^/]+\//, "")
-    .toLowerCase();
+  const id = canonicalModelId(
+    String(model || "")
+      .replace(/^[^/]+\//, "")
+      .replace(/^webai-[^/]+\//, "")
+  ).toLowerCase();
   if (!id) return "";
   for (const platform of PLATFORM_ORDER) {
     if (Object.keys(PLATFORMS[platform].models).some((mid) => mid.toLowerCase() === id)) return platform;

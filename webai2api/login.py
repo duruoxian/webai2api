@@ -49,7 +49,6 @@ def _helper_kwargs() -> dict:
         return {}
     return {
         "creationflags": 0x08000000   # CREATE_NO_WINDOW
-        | 0x00000008                  # DETACHED_PROCESS
         | 0x00000200,                 # CREATE_NEW_PROCESS_GROUP
         "close_fds": True,
     }
@@ -128,10 +127,18 @@ def _cleanup_paths(acc_id: str) -> tuple[list[Path], list[Path]]:
 
 
 class LoginManager:
-    def __init__(self, store: Store, registry, logger: Logger) -> None:
+    def __init__(
+        self,
+        store: Store,
+        registry,
+        logger: Logger,
+        *,
+        auto_discover: bool = False,
+    ) -> None:
         self.store = store
         self.registry = registry
         self.logger = logger
+        self.auto_discover = bool(auto_discover)
         self._lock = threading.Lock()
         # 串行化同一管理器里的启动/删除，防止清理期间又拉起助手。
         self._operation_lock = threading.RLock()
@@ -158,17 +165,28 @@ class LoginManager:
                 status = str(st.get("status") or "")
         if status == "success" and acc_id not in self._applied_success:
             self._applied_success.add(acc_id)
-            threading.Thread(target=self._refresh_async, daemon=True).start()
+            threading.Thread(target=self._refresh_async, args=(acc_id,), daemon=True).start()
         elif status != "success":
             # 新一轮登录开始（opening/waiting/error）：重置，下次 success 再刷
             self._applied_success.discard(acc_id)
         return st
 
-    def _refresh_async(self) -> None:
+    def _refresh_async(self, acc_id: str = "") -> None:
         try:
             self.registry.refresh()
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("登录成功后刷新账号池失败: %s", exc)
+        if not self.auto_discover or not acc_id:
+            return
+        try:
+            acc = self.store.get_account_metadata(acc_id)
+            provider = str((acc or {}).get("provider") or "").strip().lower()
+            if provider:
+                from . import catalog_sync
+
+                catalog_sync.sync(self.store, self.registry, provider=provider, force=True)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("登录后自动发现模型失败（不影响账号可用）: %s", exc)
 
     def _helper_cmd(self, acc_id: str) -> list[str]:
         if getattr(sys, "frozen", False):
@@ -176,21 +194,27 @@ class LoginManager:
         return [sys.executable, str(resource_path("run.py")), "--login", acc_id]
 
     def _kill_leftover_browsers(self, acc_id: str) -> None:
-        """杀掉仍占用该账号 profile 的 WebView2 进程。
-
-        WebView2 的浏览器进程会常驻；如果上一个登录窗口没完全退出，
-        新窗口会挂到同一个进程上，导致直接复用了旧的 cookie / 登录态。
-        """
+        """杀掉仍占用该账号 profile 的 WebView2/登录助手进程。"""
         if sys.platform != "win32":
+            return
+        with self._lock:
+            tracked = acc_id in self._procs
+        base = user_data_dir() / "browser_profiles"
+        session_root = base / "_session"
+        has_dir = (base / acc_id).exists()
+        has_session = session_root.exists() and any(session_root.glob(f"{acc_id}-*"))
+        if not tracked and not has_dir and not has_session:
             return
         marker = f"browser_profiles{os.sep}{acc_id}"
         marker_alt = marker.replace("\\", "/")
-        # 1) 杀掉上一次同账号的登录助手进程（<exe> --login <acc_id>）
         try:
+            ps = (
+                "Get-CimInstance Win32_Process "
+                "-Filter \"Name='webai2api.exe' OR Name='msedgewebview2.exe'\" | "
+                "Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress"
+            )
             out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='webai2api.exe'\" | "
-                 "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True, text=True, timeout=20,
                 encoding="utf-8", errors="ignore", **_hidden_kwargs(),
             ).stdout
@@ -198,39 +222,21 @@ class LoginManager:
             if isinstance(procs, dict):
                 procs = [procs]
             for p in procs:
+                name = str(p.get("Name") or "").lower()
                 cmd = str(p.get("CommandLine") or "")
-                if "--login" in cmd and acc_id in cmd:
-                    pid = p.get("ProcessId")
-                    if pid:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                                       capture_output=True, timeout=10, **_hidden_kwargs())
-                        self.logger.info("已清理残留登录进程 pid=%s", pid)
-        except Exception:
-            pass
-        # 2) 杀掉占用该 profile 的 msedgewebview2 进程
-        try:
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | "
-                 "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
-                capture_output=True, text=True, timeout=20,
-                encoding="utf-8", errors="ignore", **_hidden_kwargs(),
-            ).stdout
-            procs = json.loads(out) if out.strip() else []
-            if isinstance(procs, dict):
-                procs = [procs]
-            for p in procs:
-                cmd = str(p.get("CommandLine") or "")
-                if marker not in cmd and marker_alt not in cmd:
-                    continue
                 pid = p.get("ProcessId")
-                if pid:
-                    try:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                                       capture_output=True, timeout=10, **_hidden_kwargs())
-                        self.logger.info("已清理残留浏览器进程 pid=%s", pid)
-                    except Exception:
-                        pass
+                if not pid:
+                    continue
+                is_helper = name == "webai2api.exe" and "--login" in cmd and acc_id in cmd
+                is_webview = name == "msedgewebview2.exe" and (marker in cmd or marker_alt in cmd)
+                if not is_helper and not is_webview:
+                    continue
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                   capture_output=True, timeout=10, **_hidden_kwargs())
+                    self.logger.info("已清理残留%s进程 pid=%s", "登录" if is_helper else "浏览器", pid)
+                except Exception:
+                    pass
         except Exception:
             pass
 

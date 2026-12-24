@@ -1,0 +1,232 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24",
+  "models": {
+    "GLM-5.4": {
+      "provider": "chatglm",
+      "display": "GLM-5.4",
+      "internal": {
+        "selected_model": "glm-5.4"
+      },
+      "limits": {
+        "context": 1048576,
+        "output": 131072
+      },
+      "capabilities": {
+        "input": ["image", "text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "GLM-5.3-Flash": {
+      "provider": "chatglm",
+      "display": "GLM-5.3-Flash",
+      "internal": {
+        "selected_model": "glm-5.3-flash"
+      },
+      "limits": {
+        "context": 1048576,
+        "output": 131072
+      },
+      "capabilities": {
+        "input": ["image", "text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "kimi-k3": {
+      "provider": "kimi",
+      "display": "kimi-k3",
+      "limits": {
+        "context": 262144,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "usable": true
+    },
+    "kimi-k2.8": {
+      "provider": "kimi",
+      "display": "kimi-k2.8",
+      "limits": {
+        "context": 262144,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "usable": true
+    },
+    "kimi-k2.6": {
+      "provider": "kimi",
+      "display": "kimi-k2.6",
+      "limits": {
+        "context": 262144,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "usable": true
+    },
+    "qwen3.7-plus": {
+      "provider": "qwen",
+      "display": "qwen3.7-plus",
+      "limits": {
+        "context": 262144,
+        "output": 65536
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "qwen3.8-max": {
+      "provider": "qwen",
+      "display": "qwen3.8-max",
+      "limits": {
+        "context": 262144,
+        "output": 65536
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "qwen3.8-omni-flash": {
+      "provider": "qwen",
+      "display": "qwen3.8-omni-flash",
+      "limits": {
+        "context": 262144,
+        "output": 65536
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "medium", "high"],
+      "usable": true
+    },
+    "hy4-flash": {
+      "provider": "yuanbao",
+      "display": "hy4-flash",
+      "internal": {
+        "chat_model_id": "hunyuan_gpt_175B_0404",
+        "model_literal": "gpt_175B_0404",
+        "parent_model_id": "hunyuan_gpt_175B_0404",
+        "mode_type": 1,
+        "support_functions": [],
+        "modes": {
+          "low": {
+            "chat_model_id": "hunyuan_gpt_175B_0404",
+            "mode_type": 1,
+            "support_functions": []
+          },
+          "high": {
+            "chat_model_id": "hunyuan_t1",
+            "mode_type": 2,
+            "support_functions": []
+          }
+        }
+      },
+      "limits": {
+        "context": 131072,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "high"],
+      "usable": true
+    },
+    "hy4": {
+      "provider": "yuanbao",
+      "display": "hy4",
+      "internal": {
+        "chat_model_id": "hunyuan_omnipotent",
+        "model_literal": "gpt_175B_0404",
+        "parent_model_id": "hunyuan_gpt_175B_0404",
+        "mode_type": 3,
+        "support_functions": []
+      },
+      "limits": {
+        "context": 131072,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "usable": true
+    },
+    "ds": {
+      "provider": "yuanbao",
+      "display": "ds",
+      "internal": {
+        "chat_model_id": "deep_seek_v3",
+        "model_literal": "gpt_175B_0404",
+        "parent_model_id": "deep_seek_v3",
+        "mode_type": 1,
+        "support_functions": [],
+        "modes": {
+          "low": {
+            "chat_model_id": "deep_seek_v3",
+            "mode_type": 1,
+            "support_functions": []
+          },
+          "high": {
+            "chat_model_id": "deep_seek",
+            "mode_type": 2,
+            "support_functions": []
+          }
+        }
+      },
+      "limits": {
+        "context": 131072,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "variants": ["low", "high"],
+      "usable": true
+    },
+    "deepseek-v4.1-flash": {
+      "provider": "deepseek",
+      "display": "deepseek-v4.1-flash",
+      "limits": {
+        "context": 131072,
+        "output": 32768
+      },
+      "capabilities": {
+        "input": ["image", "text"],
+        "output": ["text"],
+        "reasoning": { "supported": true }
+      },
+      "usable": true
+    }
+  }
+}

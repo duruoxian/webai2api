@@ -117,7 +117,7 @@ test("unknown host boolean keys do not replace runtime defaults with false", asy
   const input = healthyRuntimeInput(t, { option: () => false });
   const runtime = _internal.makeRuntime(input, { port: 52932, token: "host-option-fixture-token" });
   await runtime.getSidecar();
-  assert.equal(runtime.pollIntervalMs, 1500);
+  assert.equal(runtime.pollIntervalMs, 500);
   assert.equal(runtime.loginTimeoutMs, 600000);
   assert.equal(runtime.opt("bin", "fallback-bin"), "fallback-bin");
   assert.equal(runtime.opt("download", true), true);

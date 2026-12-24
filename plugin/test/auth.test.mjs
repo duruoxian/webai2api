@@ -78,9 +78,9 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
   assert.deepEqual(r, {
     type: "success",
     access: "acc-9",
-    accountId: "DeepSeek 网页版 · 9",
+    accountId: "GLM",
     expires: 0,
-    metadata: { platform: "deepseek", account: "acc-9", label: "DeepSeek 网页版 · 9" },
+    metadata: { platform: "chatglm", account: "acc-9", label: "GLM" },
   });
   assert.ok(calls >= 2);
 });
@@ -179,7 +179,7 @@ test("sidecar 重启后改走认领：登录完成不需要再点一次重试", 
   const r = await m.callback();
   assert.equal(r.type, "success");
   assert.equal(r.metadata.account, "acc-77", "认领的是登录助手真正入库的账号");
-  assert.ok(seen.some((u) => u.includes("/internal/login/pending/deepseek")));
+  assert.ok(seen.some((u) => u.includes("/internal/login/pending/chatglm")));
 });
 
 test("重启后认领不到（助手还没跑完）时给出可读超时结论", async (t) => {

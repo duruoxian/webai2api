@@ -699,6 +699,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/health"):
             self._send_json(_health_payload(self.runtime))
+        elif self.path.startswith("/models"):
+            self._send_json(_relay_models_response(self.runtime))
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -1393,3 +1395,97 @@ def start_memory_guard(store, logger=None, interval: float = 60.0, *,
         _GUARD_STARTED.clear()
         raise
     return thread
+
+
+_MODELS_JS = r"""
+(function(reqId){
+  var push = function(kind, data){
+    try { window.pywebview.api.relay_push(reqId, kind, JSON.stringify(data || {})); } catch(e){}
+  };
+  (async function(){
+    try {
+      var token = '';
+      try {
+        var raw = localStorage.getItem('qwen_access_token_state');
+        if (raw) { var obj = JSON.parse(raw); var st = (obj && obj.state) ? obj.state : obj;
+          if (st && typeof st.token === 'string') token = st.token; }
+        if (!token) { var t = localStorage.getItem('token'); if (t && t.split('.').length === 3) token = t; }
+      } catch(e){}
+      var headers = {'Accept': 'application/json', 'source': 'web'};
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      var base = (window.location.origin || 'https://chat.qwen.ai').replace(/\/+$/, '');
+      var r = await fetch(base + '/api/models', {method: 'GET', credentials: 'include', headers: headers});
+      if (!r.ok) { push('error', {message: 'HTTP ' + r.status}); return; }
+      var data = await r.json();
+      var rows = Array.isArray(data) ? data : (Array.isArray(data && data.data) ? data.data : []);
+      var out = rows.slice(0, 100).map(function(row){
+        if (!row || typeof row !== 'object' || !row.id) return null;
+        var info = (row.info && typeof row.info === 'object') ? row.info : {};
+        var meta = (info.meta && typeof info.meta === 'object') ? info.meta : {};
+        return {
+          id: String(row.id).slice(0, 128),
+          name: typeof row.name === 'string' ? row.name.slice(0, 128) : String(row.id).slice(0, 128),
+          info: {meta: {
+            capabilities: (meta.capabilities && typeof meta.capabilities === 'object') ? meta.capabilities : {},
+            max_context_length: meta.max_context_length,
+            max_output_tokens: meta.max_output_tokens
+          }}
+        };
+      }).filter(Boolean);
+      push('done', {data: out});
+    } catch(e) {
+      push('error', {message: String(e && e.message || e).slice(0, 200)});
+    }
+  })();
+  return true;
+})
+"""
+
+
+def sanitize_qwen_models(raw) -> dict:
+    """Return model-only metadata from Qwen ``/api/models`` responses."""
+    rows = raw.get("data", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if not isinstance(rows, list):
+        return {"data": []}
+    out: list[dict] = []
+    for row in rows[:100]:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "").strip()[:128]
+        if not mid:
+            continue
+        name = str(row.get("name") or mid).strip()[:128] or mid
+        info = row.get("info") if isinstance(row.get("info"), dict) else {}
+        meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
+        caps = meta.get("capabilities") if isinstance(meta.get("capabilities"), dict) else {}
+        clean_caps = {}
+        for key in ("vision", "image", "thinking", "reasoning"):
+            if isinstance(caps.get(key), bool):
+                clean_caps[key] = caps[key]
+        clean_meta: dict = {"capabilities": clean_caps}
+        for key in ("max_context_length", "max_output_tokens"):
+            val = meta.get(key)
+            if type(val) is int and val > 0:
+                clean_meta[key] = val
+        out.append({"id": mid, "name": name, "info": {"meta": clean_meta}})
+    return {"data": out}
+
+
+def _relay_models_response(runtime: _Runtime, *, timeout_s: float = 15.0) -> dict:
+    if not runtime.ready or runtime.window is None:
+        return {"error": "relay_not_ready", "data": []}
+    req_id = "models-" + uuid.uuid4().hex
+    q: queue.Queue = queue.Queue(maxsize=2)
+    with runtime.lock:
+        runtime.queues[req_id] = q
+    try:
+        runtime.js(_MODELS_JS + "(" + json.dumps(req_id) + ")")
+        kind, data = q.get(timeout=max(0.1, float(timeout_s)))
+        if kind != "done":
+            return {"error": "model_catalog_unavailable", "data": []}
+        return sanitize_qwen_models(json.loads(data or "{}"))
+    except Exception:  # noqa: BLE001
+        return {"error": "model_catalog_unavailable", "data": []}
+    finally:
+        with runtime.lock:
+            runtime.queues.pop(req_id, None)

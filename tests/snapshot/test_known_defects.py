@@ -395,7 +395,14 @@ def test_05_deepseek_pool_stale_and_leak(tmp_path, monkeypatch):
 
 
 def test_snapshot_inventory_is_five():
-    """XFAIL.md 与用例数量必须一致（防止静默增删）。"""
-    md = (Path(__file__).parent / "XFAIL.md").read_text(encoding="utf-8")
-    rows = [line for line in md.splitlines() if line.startswith("| ") and "test_0" in line]
-    assert len(rows) == 5, json.dumps(rows, ensure_ascii=False)
+    """五个历史已知缺陷均已升级为本文件内的契约测试（防止静默删减）。"""
+    src = Path(__file__).read_text(encoding="utf-8")
+    names = [
+        "def test_01_",
+        "def test_02_",
+        "def test_03_",
+        "def test_04_",
+        "def test_05_",
+    ]
+    missing = [n for n in names if n not in src]
+    assert not missing, f"缺失历史缺陷契约测试: {missing}"

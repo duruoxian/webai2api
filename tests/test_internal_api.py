@@ -328,3 +328,46 @@ def test_accounts_without_active_or_completed_credentials_not_pending(tmp_path, 
     login_mod.write_state(acc["id"], status)
     row = client.get("/internal/accounts", headers=_auth()).json()["accounts"][0]
     assert row["login_pending"] is False
+
+
+def test_usage_surfaces_expired_and_disabled_account_status(tmp_path):
+    store, client = _client(tmp_path)
+    expired = store.add_account("kimi", "过期号", {"auth_token": "tok"}, "")
+    store.update_account(expired["id"], enabled=0, health="expired")
+    keys_lost = store.add_account("deepseek", "密钥失效号", {}, "")
+    store.update_account(keys_lost["id"], enabled=1, health="keys_lost")
+    disabled = store.add_account("chatglm", "停用号", {"auth_token": "tok"}, "")
+    store.update_account(disabled["id"], enabled=0, health="")
+
+    r_exp = client.get("/internal/usage", params={"account": expired["id"]}, headers=_auth())
+    assert r_exp.status_code == 200 and r_exp.json()["ok"] is True
+    u_exp = r_exp.json()["usage"]
+    assert "已过期" in u_exp["error"]
+    assert u_exp["windows"][0]["name"] == "状态"
+    assert u_exp["windows"][0]["display"] == "已过期"
+    assert u_exp["windows"][1]["name"] == "今日请求"
+    assert all("used" not in w for w in u_exp["windows"])
+
+    r_kl = client.get("/internal/usage", params={"account": keys_lost["id"]}, headers=_auth())
+    assert r_kl.status_code == 200 and r_kl.json()["ok"] is True
+    u_kl = r_kl.json()["usage"]
+    assert "密钥失效" in u_kl["error"]
+    assert u_kl["windows"][0]["display"] == "密钥失效"
+    assert u_kl["windows"][1]["name"] == "今日请求"
+    assert all("used" not in w for w in u_kl["windows"])
+
+    r_dis = client.get("/internal/usage", params={"account": disabled["id"]}, headers=_auth())
+    assert r_dis.status_code == 200 and r_dis.json()["ok"] is True
+    u_dis = r_dis.json()["usage"]
+    assert "已停用" in u_dis["error"]
+    assert u_dis["windows"][0]["display"] == "已停用"
+    assert u_dis["windows"][1]["name"] == "今日请求"
+    assert all("used" not in w for w in u_dis["windows"])
+
+    # Pool query when only expired accounts exist also surfaces error.
+    r_pool = client.get("/internal/usage", params={"platform": "kimi"}, headers=_auth())
+    assert r_pool.status_code == 200 and r_pool.json()["ok"] is True
+    u_pool = r_pool.json()["usage"]
+    assert "已过期" in u_pool["error"]
+    assert u_pool["windows"][0]["display"] == "已过期"
+    assert all("used" not in w for w in u_pool["windows"])

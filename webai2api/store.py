@@ -251,7 +251,12 @@ class Store:
 
     def backup_to(self, dest: Path) -> None:
         """用 SQLite 在线备份 API 导出一致性快照（含 WAL 内容）。"""
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        from .platform.paths import chmod_private_file, ensure_private_dir
+
+        try:
+            ensure_private_dir(dest.parent)
+        except Exception:  # noqa: BLE001
+            dest.parent.mkdir(parents=True, exist_ok=True)
         src = sqlite3.connect(self.db_path, timeout=15)
         try:
             dst = sqlite3.connect(dest)
@@ -261,12 +266,21 @@ class Store:
                 dst.close()
         finally:
             src.close()
+        try:
+            chmod_private_file(dest)
+        except Exception:  # noqa: BLE001
+            pass
 
     def auto_backup(self, keep: int = 7) -> Path | None:
         """每天自动备份一次，保留最近 keep 份。"""
         import datetime as _dt
         bdir = self.db_path.parent / "backups"
-        bdir.mkdir(parents=True, exist_ok=True)
+        try:
+            from .platform.paths import ensure_private_dir
+
+            ensure_private_dir(bdir)
+        except Exception:  # noqa: BLE001
+            bdir.mkdir(parents=True, exist_ok=True)
         stamp = _dt.datetime.now().strftime("%Y%m%d")
         dest = bdir / f"webai2api-{stamp}.db"
         if not dest.exists():

@@ -64,6 +64,8 @@ wt_bins = wt_bins + wv_bins
 hiddenimports = [
     "webai2api",
     "webai2api.transport",   # 新站点接入契约（供自定义 Transport 继承）
+    "webai2api.catalog_sync",
+    "webai2api.remote_catalog",
     "uvicorn.logging",
     "uvicorn.loops.auto",
     "uvicorn.protocols.http.auto",

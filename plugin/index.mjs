@@ -5,8 +5,10 @@ import {
   PLATFORM_ORDER,
   COMBINED_ID,
   combinedConfigEntry,
-  combinedModels,
   combinedFallbacks,
+  magpieCombinedModels,
+  canonicalModelId,
+  magpieDisplayFor,
   platformForModel,
   staticModelEntry,
   isRetiredBuiltinModel,
@@ -109,7 +111,7 @@ function makeRuntime(input, options = {}) {
     log,
     getSidecar,
     resetSidecar,
-    pollIntervalMs: clampInt(opt("pollIntervalMs", 1500), 1500, 0, 60000),
+    pollIntervalMs: clampInt(opt("pollIntervalMs", 500), 500, 0, 60000),
     // 插件等待登录的上限；sidecar 的登录窗能独立存活 30 分钟，超时也不会被杀。
     loginTimeoutMs: clampInt(opt("loginTimeoutMs", 600000), 600000, 10000, 600000),
   };
@@ -267,8 +269,8 @@ function makeHooks(input, options = {}) {
     let claimMode = false;
 
     const successResult = (accountId) => {
-      // 面板上直接显示可读名称：平台 + 账号 id 尾四位（同平台多号也能区分）。
-      const label = `${PLATFORMS[platform].name} · ${accountId.replace(/^acc-/, "").slice(-4)}`;
+      // 面板上直接显示统一的英文平台名，不拼随机四位 ID 后缀。
+      const label = PLATFORMS[platform].name;
       return {
         type: "success",
         access: accountId,
@@ -429,7 +431,7 @@ function makeHooks(input, options = {}) {
       // 给 Magpie 一个可展示的地址，让它保留等待窗口；opened:true 表示
       // 页面已由 sidecar 的内嵌 WebView2 打开，宿主不要再开浏览器标签页。
       url: `${sc.baseUrl}/internal/login/${encodeURIComponent(session)}`,
-      instructions: `已打开「${PLATFORMS[platform].name}」登录窗口，完成登录后回到 Magpie。`,
+      instructions: `已打开 ${PLATFORMS[platform].name} 登录窗口，完成登录后回到 Magpie。`,
       method: "auto",
       opened: true,
       async callback(_code, { signal: cbSignal } = {}) {
@@ -478,7 +480,7 @@ function makeHooks(input, options = {}) {
 
   const methods = PLATFORM_ORDER.map((platform) => ({
     type: "oauth",
-    label: `登录 ${PLATFORMS[platform].name}`,
+    label: PLATFORMS[platform].name,
     authorize: (_inputs, { signal } = {}) => startLogin(platform, signal),
   }));
 
@@ -554,9 +556,10 @@ function makeHooks(input, options = {}) {
               payload = null;
             }
             const rawModel = String(payload?.model || "");
-            // 兼容 <provider>/<model> 形式（Magpie 有时会把前缀带上）。
-            const model = rawModel.replace(/^[^/]+\//, "");
-            const modelPlatform = requestPlatform(model);
+            // 兼容 <provider>/<model> 形式（Magpie 有时会把前缀带上）及元宝展示 ID。
+            const strippedModel = rawModel.replace(/^[^/]+\//, "");
+            const model = canonicalModelId(strippedModel);
+            const modelPlatform = requestPlatform(strippedModel) || requestPlatform(model);
 
             const send = async (body) => {
               // 查询失败不缓存空平台，也不发送生成；下次请求仍可补齐。连接拒绝
@@ -665,7 +668,7 @@ function makeHooks(input, options = {}) {
 
     provider: {
       id: COMBINED_ID,
-      async models(provider, { auth } = {}) {
+      async models(provider, { auth, refresh } = {}) {
         const fallback = () => {
           // 未受影响的旧目录保持对象同一性；仅移除退役内置模型时才复制，绝不突变宿主输入。
           const original = provider?.models;
@@ -678,7 +681,7 @@ function makeHooks(input, options = {}) {
             }
             if (out === original) return original;
           } else {
-            out = combinedModels();
+            out = magpieCombinedModels();
           }
           // 复制后的目录（即使已过滤为空）仍标记为刷新失败，供宿主识别。
           Object.defineProperty(out, Symbol.for("magpie.fellBack"), { value: true });
@@ -691,7 +694,7 @@ function makeHooks(input, options = {}) {
           const res = await sidecarFetch({
             baseUrl: sc.baseUrl,
             token: sc.token,
-            path: "/v1/models",
+            path: refresh ? "/v1/models?refresh=1" : "/v1/models",
             account: binding.account,
             fetchImpl: options.fetchImpl,
           });
@@ -705,31 +708,40 @@ function makeHooks(input, options = {}) {
           )) return fallback();
           // 只列 sidecar 真正能服务的模型（没有可用账号的平台 sidecar 不会返回；
           // 模型条数以前是「静态全量预置」，导致面板上摆着一堆选了必报错的死模型）。
-          const out = {};
+          const entries = [];
           for (const m of data.data) {
             const id = m.id.trim();
             // 明确归属优先于 ID / 前缀，只收五个内置平台，别混入自定义站点。
             const platform = platformForModel(id, m);
             if (!platform || isRetiredBuiltinModel(id, m)) continue;
+            // 元宝对外展示 hunyuan-4-flash / hunyuan-4 / yuanbao-deepseek，消除灰色 hy4/ds 后缀；
+            // 实际发送上游仍通过 api.id 传真实 id（hy4-flash / hy4 / ds）。
+            const mapped = magpieDisplayFor(id, platform);
+            const displayId = mapped ? mapped.id : id;
             // 以 sidecar 元数据为准；静态定义只用来补显示名/档位。
             const known = staticModelEntry(id) || {};
-            const name = [m.name, m.display].find((value) => typeof value === "string" && value.trim());
+            const serverName = [m.name, m.display].find((value) => typeof value === "string" && value.trim());
+            const name = serverName && serverName.toLowerCase() !== id.toLowerCase()
+              ? serverName
+              : (mapped ? mapped.name : serverName);
             const reasoning = typeof m.capabilities?.reasoning === "boolean"
               ? m.capabilities.reasoning
               : m.capabilities?.reasoning?.supported;
             const entry = {
-              name: id,
+              name: displayId,
               limit: { context: 131072, output: 32768 },
               tool_call: true,
               ...known,
               ...(name !== undefined ? { name } : {}),
               options: {
+                ...provider?.models?.[displayId]?.options,
                 ...provider?.models?.[id]?.options,
                 webai2apiPlatform: platform,
               },
               api: {
                 id,
                 npm: provider?.npm || "@ai-sdk/openai-compatible",
+                ...provider?.models?.[displayId]?.api,
                 ...provider?.models?.[id]?.api,
                 // 宿主可能带着静态默认端口的编译 API；请求地址必须以当前 sidecar 为准。
                 url: `${sc.baseUrl}/v1`,
@@ -737,7 +749,6 @@ function makeHooks(input, options = {}) {
               ...(m.limit ? { limit: m.limit } : {}),
               ...(typeof reasoning === "boolean" ? { reasoning } : {}),
             };
-            out[id] = entry;
             // 显式禁用优先于静态档位和远端 variants；缺省能力才保留旧版本兜底。
             if (entry.reasoning === false) delete entry.variants;
             // 档位/标签由 sidecar 的模型元数据驱动（data/models.json 的 meta）。
@@ -746,9 +757,19 @@ function makeHooks(input, options = {}) {
               entry.variants = Object.fromEntries(m.variants.map((v) => [String(v), {}]));
             }
             if (m.tag) entry.tag = String(m.tag);
+            else if (m.discovery?.status === "discovered") entry.tag = "新发现";
             if (typeof m.free === "boolean") entry.free = m.free;
             if (typeof m.rate === "number") entry.rate = m.rate;
+            entries.push([displayId, platform, entry]);
           }
+          // 按 PLATFORM_ORDER 排序（GLM 置顶、DeepSeek 置底），同平台内保持原序。
+          const rank = (p) => {
+            const idx = PLATFORM_ORDER.indexOf(p);
+            return idx === -1 ? PLATFORM_ORDER.length : idx;
+          };
+          entries.sort((a, b) => rank(a[1]) - rank(b[1]));
+          const out = {};
+          for (const [id, , entry] of entries) out[id] = entry;
           // 合法空清单（或仅有自定义站点模型）同样是权威成功结果，不复活旧模型。
           return out;
         } catch {

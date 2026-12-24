@@ -355,7 +355,7 @@ def main() -> None:
     published = None
     old_sigterm = None
     try:
-        store = ensure_ready(logger=logger)
+        if (store := _acquire_or_exit(ensure_ready, HEADLESS, BACKGROUND, logger)) is None: return
         if not INTERNAL_TOKEN:
             from webai2api.internal_token import resolve
 
@@ -443,7 +443,56 @@ def main() -> None:
                     logger.warning("清理端口发布失败: %s", type(exc).__name__)
             _graceful_exit(holder.get("server"), worker, app)
         finally:
-            shutdown_ready(logger=logger)
+            if published is not None or app is not None:
+                shutdown_ready(logger=logger)
+
+
+def _open_existing_panel(data_dir, logger) -> bool:
+    """尝试探测已在运行的同数据目录实例，若就绪则打开其网页管理面板。"""
+    import http.client
+    import json
+    import webbrowser
+
+    port_file = data_dir / "current_port.txt"
+    try:
+        first_line = port_file.read_text(encoding="utf-8").splitlines()[0].strip()
+        port = int(first_line)
+    except Exception:  # noqa: BLE001
+        return False
+    conn = http.client.HTTPConnection(HOST, port, timeout=1.0)
+    try:
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        raw = resp.read(65537)
+        health = json.loads(raw) if len(raw) <= 65536 else {}
+        if resp.status == 200 and isinstance(health, dict) and health.get("ready") is True:
+            webbrowser.open(f"http://{HOST}:{port}/admin")
+            return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("探测已有实例失败: %s", type(exc).__name__)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _acquire_or_exit(ensure_ready_fn, headless: bool, background: bool, logger):
+    """处理同数据目录单实例冲突：桌面重复双击时拉起已有面板，否则安静退出码 2。"""
+    try:
+        return ensure_ready_fn(logger=logger)
+    except RuntimeError as exc:
+        if "同一数据目录" not in str(exc):
+            raise
+        if not headless and not background:
+            from webai2api.paths import user_data_dir
+
+            if _open_existing_panel(user_data_dir(), logger):
+                logger.info("检测到已有运行实例，已打开现有网页管理面板")
+                return None
+        logger.warning("启动跳过（已有实例运行）: %s", exc)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

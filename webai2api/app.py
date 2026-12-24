@@ -207,15 +207,18 @@ def build_app(
     app.state.background_threads = []
     app.state.start_background = False
     app.state.manage_store = False
+    app.state.auto_discover_models = False; app.state.remote_rules_default = False
     app.state.shutdown_callback = None
     # 模型发现器：绑定 Store 并注册（外置清单的「刷新模型」用）
     try:
-        from .model_discovery import bind_store, register_all
+        from .model_discovery import bind_registry, bind_store, register_all
         bind_store(store)
+        bind_registry(registry)
         register_all()
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型发现器注册失败（不影响主流程）: %s", exc)
     login_mgr = LoginManager(store, registry, logger)
+    app.state.login_mgr = login_mgr
     if internal_token:
         # Magpie 插件通过这个 key 访问 /v1；随机 token，仅存本地 DB。
         store.ensure_internal_key(internal_token)
@@ -463,9 +466,21 @@ def create_default_app(*, headless: bool = False, internal_token: str = "",
                 store.prune_usage(retain)
         except Exception as exc:  # noqa: BLE001
             logger.warning("用量清理失败: %s", type(exc).__name__)
+        import os
+
         app = build_app(store, registry, logger, headless=headless, internal_token=internal_token)
         app.state.start_background = True
         app.state.manage_store = True
+        app.state.auto_discover_models = (
+            os.environ.get("WAPI_AUTO_DISCOVER", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        app.state.remote_rules_default = (
+            os.environ.get("WAPI_CATALOG_RULES_ENABLED", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        if hasattr(app.state, "login_mgr"):
+            app.state.login_mgr.auto_discover = True
         logger.info("webai2api %s 初始化完成，数据库: %s", __version__, store.db_path)
         return app
     except BaseException:

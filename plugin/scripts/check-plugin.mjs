@@ -119,9 +119,16 @@ await ok("combined provider config and model hook use the mock sidecar", async (
     await hooks.config(cfg);
     assert.deepEqual(Object.keys(cfg.provider), ["webai2api"]);
     assert.equal(cfg.provider.webai2api.npm, "@ai-sdk/openai-compatible");
-    for (const model of [id, "GLM-5.4", "GLM-5.3-Flash", "kimi-k3", "qwen3.7-plus", "hy4-flash", "hy4", "ds"]) {
+    for (const model of [id, "GLM-5.4", "GLM-5.3-Flash", "kimi-k3", "qwen3.7-plus", "hunyuan-4-flash", "hunyuan-4", "yuanbao-deepseek"]) {
       assert.ok(cfg.provider.webai2api.models[model], `missing combined model: ${model}`);
     }
+    const idKey = (v) => String(v || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    for (const [mid, m] of Object.entries(cfg.provider.webai2api.models)) {
+      assert.ok(idKey(m.name).includes(idKey(mid)), `model ${mid} name=${m.name} would show grey id suffix`);
+    }
+    assert.equal(cfg.provider.webai2api.models["hunyuan-4-flash"].api.id, "hy4-flash");
+    assert.equal(cfg.provider.webai2api.models["hunyuan-4"].api.id, "hy4");
+    assert.equal(cfg.provider.webai2api.models["yuanbao-deepseek"].api.id, "ds");
     const glmIds = ["GLM-5.4", "GLM-5.3-Flash"];
     assert.deepEqual(Object.keys(cfg.provider.webai2api.models).filter((model) => /^glm/i.test(model)), glmIds);
     for (const model of glmIds) assert.equal(cfg.provider.webai2api.models[model].name, model);

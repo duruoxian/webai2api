@@ -267,8 +267,7 @@ def test_default_catalog_matches_plugin_static_tables_in_clean_checkout():
 
 
 def test_contract_d17_lists_quality_and_fallback_fields():
-    contract = (
-        Path(__file__).resolve().parents[1] / "docs" / "refactor" / "01-contract.md"
+    manual = (
+        Path(__file__).resolve().parents[1] / "docs" / "项目说明书.md"
     ).read_text(encoding="utf-8")
-    d17 = next(line for line in contract.splitlines() if "| D17 |" in line)
-    assert "quality" in d17 and "fallback" in d17
+    assert "quality" in manual and "fallback_chains" in manual and "fallback_policy" in manual

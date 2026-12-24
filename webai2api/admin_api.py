@@ -1373,10 +1373,36 @@ def create_admin_router(
         g = _guard(request)
         if g:
             return g
-        from . import models_config
+        from . import catalog_sync, models_config
 
-        result = await run_in_threadpool(models_config.discover_all)
-        return {"ok": True, **result}
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:  # noqa: BLE001
+            body = {}
+        provider = str(body.get("provider") or "").strip().lower() or None
+        force = _to_bool(body.get("force", True))
+        sync_res = await run_in_threadpool(
+            lambda: catalog_sync.sync(store, registry, provider=provider, force=force, use_default_remote_rules=bool(getattr(request.app.state, "remote_rules_default", False)))
+        )
+        legacy = await run_in_threadpool(models_config.discover_all)
+        added: dict[str, list[str]] = {}
+        for src in (sync_res.get("added") or {}, legacy.get("added") or {}):
+            for prov, items in src.items():
+                bucket = added.setdefault(prov, [])
+                for mid in items:
+                    if mid not in bucket:
+                        bucket.append(mid)
+        errors = dict(legacy.get("errors") or {})
+        errors.update(sync_res.get("errors") or {})
+        return {
+            "ok": not errors,
+            "added": added,
+            "updated": sync_res.get("updated") or {},
+            "errors": errors,
+            "providers": sync_res.get("providers") or {},
+        }
 
     return router
 

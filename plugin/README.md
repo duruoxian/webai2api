@@ -2,52 +2,28 @@
 
 # webai2api for Magpie
 
-<p align="center">Use DeepSeek, GLM, Kimi, Qwen and Tencent Yuanbao web accounts in [Magpie](https://usemagpie.ai) — one local headless sidecar, no separate panel.</p>
+Use DeepSeek, GLM, Kimi, Qwen and Tencent Yuanbao web accounts in [Magpie](https://usemagpie.ai), under one provider: `webai2api`. No separate panel is needed.
 
-> Community project. Not affiliated with Magpie or the upstream AI websites, and not reviewed by Magpie. Use at your own risk and for personal use only.
-
-This plugin turns the web versions of five AI services into one Magpie provider, `webai2api`.
-Sign in to each website from the provider's **Sign in** menu; models, accounts and usage appear in
-Magpie's native UI. The sidecar that speaks to each website starts automatically and listens only
-on `127.0.0.1`.
+> Community project, not affiliated with or reviewed by Magpie or the upstream websites. For personal use only.
 
 ## Install & sign in
 
-Release versions are **plugin 0.5.0 / sidecar 0.3.0 / protocol 1**.
-The target [GitHub Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0)
-contains `magpie-webai2api-0.5.0.tgz`, the complete Windows x64 sidecar and its pinned manifest.
-A release is available only when those assets have actually been published; a prepared local
-manifest alone does not prove availability. The default branch supplies this plugin line.
-No npm-registry publication is implied by the package name; install through Magpie's GitHub
-entry below or the verified local archive. macOS/Linux binary downloads are not yet validated.
+**Published: plugin 0.5.0 / sidecar 0.3.0 / protocol 1.**
+Available from [GitHub Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) and [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.0). Complete sidecar downloads currently cover **Windows x64** only; macOS/Linux binaries are not validated.
 
-```bash
-magpie plugin add https://github.com/duruoxian/webai2api
-magpie plugin                      # inspect registration; sign in below
-```
+1. Install [Magpie](https://usemagpie.ai), then add the plugin:
+   ```bash
+   magpie plugin add https://github.com/duruoxian/webai2api
+   ```
+   Or add `github:duruoxian/webai2api` from Magpie's Plugins page.
+2. Open **Providers → webai2api → Sign in**, choose a website, and finish signing in through its embedded WebView2 window.
+3. In **Agent**, select `webai2api/<model>`, for example `webai2api/GLM-5.4`, and start chatting.
 
-The first request downloads the sidecar pinned by the plugin's packaged `release-manifest.json`.
-The plugin verifies the archive's exact size and SHA-256, then checks the complete `bundle.json`
-file set before atomically caching the full runtime, including `_internal/`. Cache reuse checks
-all pinned files again. An unprepared manifest fails explicitly rather than using an unverified
-executable. An incompatible sidecar already on the selected port must be stopped before retrying;
-the plugin does not terminate an instance it does not own.
+The matching sidecar downloads and starts automatically. The plugin verifies its size, SHA-256 and complete runtime file set on installation and cache reuse. No Python install or manually managed proxy is needed.
 
-To use a local build, set `WEBAI2API_BIN` to its `webai2api.exe` (or `WEBAI2API_PYTHON`
-for a source checkout). Explicit local executable/interpreter overrides are user-trusted development
-paths, not authenticated release downloads.
+**Upgrading:** back up Magpie configuration and plugin data, update the existing entry, then refresh or restart Magpie. Do not add duplicate local-path entries. Source updates, published packages and the version actually loaded in your daily Magpie are separate states.
 
-Then, in Magpie:
-
-1. Open the `webai2api` provider and pick **Sign in → 登录 DeepSeek / 智谱清言 / Kimi / 通义千问 / 腾讯元宝**.
-   A local login window (embedded WebView2, not your daily browser) opens for that website; when
-   it finishes, Magpie creates the account and refreshes the model list.
-2. Call models as `webai2api/<model>`, e.g. `webai2api/deepseek-v4.1-flash`.
-
-No separate reverse-proxy process, tray icon or admin panel is needed. The plugin starts the
-sidecar on demand and reuses one instance for all five websites. A finished sign-in survives
-Magpie restarts; if the wait panel closes early, finish the login window and click **Sign in**
-once more — the account is claimed without signing in again.
+Sign-ins survive restarts. If the waiting panel closes early, finish the login window and click **Sign in** again to claim the account without repeating the website login. An incompatible sidecar on the selected port must be stopped by its owner; the plugin never terminates an instance it does not own.
 
 ## Providers and models
 
@@ -61,7 +37,11 @@ The plugin registers a single provider, `webai2api`, whose model list covers all
 | 通义千问 | `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` |
 | 腾讯元宝 | `ds` (DeepSeek V4.1 Flash), `hy4-flash`, `hy4` |
 
-GLM's catalogue default is `GLM-5.4`; the built-in `GLM-5.3` entry is retired.
+GLM defaults to `GLM-5.4`; only `GLM-5.4` and `GLM-5.3-Flash` remain built in. Website selectors and basic short-text requests were checked for both models; advanced reasoning, tools and images are not fully validated.
+
+<details>
+<summary>GLM selection and validation details</summary>
+
 The sidecar now defaults `internal.selected_model` to `glm-5.4` for `GLM-5.4` and
 `glm-5.3-flash` for `GLM-5.3-Flash`. These values were observed in two user-authorized,
 fresh official-website chats on **2026-12-23**, one per model in quick mode; both replied `OK`.
@@ -81,19 +61,17 @@ The adapter passes through the configured selector; other IDs are not guessed fr
 and retired GLM-5.3 selectors or verification evidence are never inherited.
 Catalogue IDs and echoed response model names alone do not prove which upstream version answered.
 
+</details>
+
 Yuanbao keeps the same `webai2api` provider: use `webai2api/ds`, `webai2api/hy4-flash`
 or `webai2api/hy4`. `ds` and `hy4-flash` expose only `low` (快速会话 / 快速回答)
 and `high` (思考 / 深度思考); `hy4` is the fixed expert mode. Existing `yb-hunyuan`
 and `yb-deepseek-v3` request IDs and stored model records migrate compatibly, but are no longer
 advertised. A custom explicitly registered ID takes priority over a compatibility alias.
-Names follow the current product requirement; registration does not prove upstream availability
-or limits. A local clean-install check is distinct from a published GitHub download check.
+Availability and limits depend on the website and account. The sidecar supplies the model catalogue; see the [project manual](https://github.com/duruoxian/webai2api/blob/main/docs/项目说明书.md) for custom entries. Adding a name alone does not implement upstream support.
 
-The **Sign in** menu offers one entry per website, so one
-provider row holds accounts from different websites; each account is routed to its own website.
-New upstream models come from the sidecar catalogue (`data/models.json`), so adding a model does
-not require a plugin change. `variants` / `tag` in that file become Magpie reasoning levels and
-model tags.
+<details>
+<summary>Account behavior and advanced options</summary>
 
 ## Behavior
 
@@ -145,6 +123,8 @@ Agent ─► Magpie gateway ─► webai2api plugin (Bun) ─► headless sideca
 The plugin only declares providers, orchestrates sign-in, forwards requests and reports usage.
 Web protocols, sessions and tool calling stay in the Python sidecar.
 
+</details>
+
 ## Security
 
 - The sidecar binds only to `127.0.0.1` and every internal call uses a random Bearer token stored
@@ -182,7 +162,10 @@ magpie plugin add ./plugin
 ```
 
 Without a bundled binary, set `WEBAI2API_BIN` (path to `webai2api.exe`) or `WEBAI2API_PYTHON`
-(Python interpreter; the plugin runs `python -m webai2api --headless`).
+(Python interpreter; the plugin runs `python -m webai2api --headless`). These are trusted local development overrides, not verified release downloads.
+
+<details>
+<summary>Local host acceptance checks (developers)</summary>
 
 For a clean local-host check without touching existing Magpie configuration:
 
@@ -205,6 +188,10 @@ For a clean local-host check without touching existing Magpie configuration:
   the provider's model list; neither is an offline registration-only check.
 
 A local install or mock test does not validate the GitHub asset URL or a signed release.
+
+</details>
+
+CI produces review artifacts only; it does not publish or replace Release assets. Later source fixes are not automatically included in an existing published sidecar.
 
 ## License
 

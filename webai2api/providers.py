@@ -398,6 +398,15 @@ class ProviderRegistry:
         chain = models_config.fallback_chain(mid)
         if policy.get("enabled") and chain:
             entry["fallback"] = chain
+        display = str(record.get("display") or "").strip()
+        if display and display != mid:
+            entry["name"] = display
+        discovery = record.get("discovery")
+        if isinstance(discovery, dict):
+            entry["discovery"] = {
+                "source": str(discovery.get("source") or ""),
+                "status": str(discovery.get("status") or ""),
+            }
         return entry
 
     def pool_for_model(self, model: str | None) -> GenericClientPool:

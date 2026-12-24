@@ -158,6 +158,9 @@ DEFAULT_CONFIG: dict = {
     "aliases": {
         "yb-hunyuan": "hy4-flash",
         "yb-deepseek-v3": "ds",
+        "hunyuan-4-flash": "hy4-flash",
+        "hunyuan-4": "hy4",
+        "yuanbao-deepseek": "ds",
     },
     # Compatibility meaning: provider default model only; never a degradation chain.
     "fallbacks": {
@@ -1353,3 +1356,245 @@ def discover_all() -> dict:
             errors[provider] = str(exc)
             log.warning("上游模型发现失败 %s: %s", provider, exc)
     return {"ok": not errors, "added": added, "errors": errors}
+
+
+# ── 结构化模型发现与安全合并（4 级优先级） ────────────────────────────────
+_DISCOVERY_SOURCE_RANK = {"builtin": 0, "remote_rule": 1, "discovered": 2}
+
+
+def _merge_internal_fields(existing: dict, incoming: dict, *, overwrite: bool) -> bool:
+    """Merge internal selector dicts; never clobber user-authored values."""
+    changed = False
+    for key, val in incoming.items():
+        if val is None or val == "" or (key == "modes" and not isinstance(val, dict)):
+            continue
+        cur = existing.get(key)
+        if overwrite:
+            if cur != val:
+                existing[key] = _copy(val)
+                changed = True
+        else:
+            if cur is None or cur == "" or (key == "modes" and not cur):
+                existing[key] = _copy(val)
+                changed = True
+            elif key == "modes" and isinstance(cur, dict) and isinstance(val, dict):
+                for mode_name, mode_spec in val.items():
+                    if mode_name not in cur and isinstance(mode_spec, dict):
+                        cur[mode_name] = _copy(mode_spec)
+                        changed = True
+    return changed
+
+
+def upsert_discovered_models(provider: str, entries: list[dict | object]) -> dict:
+    """Safely upsert structured discovered/remote-rule models into v2 catalog.
+
+    Precedence: user-authored (no ``discovery`` key) > ``discovered`` >
+    ``remote_rule`` > ``builtin``. Never hijacks another provider's ID, never
+    resurrects ``catalog_empty: true`` or retired ``GLM-5.3``, and never
+    auto-promotes discovered models to ``default_model`` or ``fallback_chains``.
+    """
+    import time as _time
+
+    prov = str(provider or "").strip().lower()
+    if not prov or not entries:
+        return {"added": [], "updated": [], "skipped": []}
+
+    raw_items: list[dict] = []
+    for item in entries:
+        if hasattr(item, "to_upsert_dict"):
+            data = item.to_upsert_dict()
+        elif isinstance(item, dict):
+            data = dict(item)
+        else:
+            continue
+        mid = str(data.get("id") or "").strip()
+        if not mid:
+            continue
+        raw_items.append(data)
+    if not raw_items:
+        return {"added": [], "updated": [], "skipped": []}
+
+    with _lock:
+        current = load(force=True)
+        if current.get("catalog_empty"):
+            return {
+                "added": [],
+                "updated": [],
+                "skipped": [str(item["id"]) for item in raw_items],
+            }
+        allowed_ids = set(_registration_ids(prov, [str(item["id"]) for item in raw_items]))
+        cfg = _copy(current)
+        records = cfg.setdefault("models", {})
+        meta = cfg.setdefault("meta", {})
+        platforms = cfg.setdefault("platforms", {})
+        platform = platforms.setdefault(prov, {
+            "kind": "web" if prov in _DEFAULT_PREFIXES else "custom",
+            "prefixes": list(_DEFAULT_PREFIXES.get(prov, [prov])),
+            "cookie_hosts": [],
+        })
+
+        added: list[str] = []
+        updated: list[str] = []
+        skipped: list[str] = []
+        dirty = False
+        now_ts = int(_time.time())
+
+        for item in raw_items:
+            mid = str(item["id"]).strip()
+            if mid not in allowed_ids:
+                skipped.append(mid)
+                continue
+            source = str(item.get("source") or "discovered").strip().lower()
+            if source not in _DISCOVERY_SOURCE_RANK:
+                source = "discovered"
+            display = str(item.get("display") or "").strip()[:128]
+            internal_in = item.get("internal") if isinstance(item.get("internal"), dict) else {}
+            caps_in = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+            limits_in = item.get("limits") if isinstance(item.get("limits"), dict) else {}
+            variants_in = item.get("variants") if isinstance(item.get("variants"), (list, tuple)) else ()
+            usable = bool(item.get("usable", True))
+
+            existing_key = next(
+                (k for k in records if str(k).lower() == mid.lower()),
+                None,
+            )
+            if existing_key is not None:
+                rec = records[existing_key]
+                if not isinstance(rec, dict):
+                    skipped.append(mid)
+                    continue
+                owner = str(rec.get("provider") or "").strip().lower()
+                if owner and owner != prov:
+                    skipped.append(mid)
+                    continue
+                rec_disc = rec.get("discovery") if isinstance(rec.get("discovery"), dict) else None
+                rec_internal = rec.setdefault("internal", {})
+                if not isinstance(rec_internal, dict):
+                    rec_internal = {}
+                    rec["internal"] = rec_internal
+
+                if rec_disc is None:
+                    # User-authored or built-in record: never overwrite explicit values.
+                    entry_changed = _merge_internal_fields(rec_internal, internal_in, overwrite=False)
+                    cur_display = str(rec.get("display") or "").strip()
+                    if display and display != existing_key and (not cur_display or cur_display == existing_key):
+                        if source == "discovered":
+                            rec["display"] = display
+                            entry_changed = True
+                    if entry_changed:
+                        updated.append(str(existing_key))
+                        dirty = True
+                    else:
+                        skipped.append(str(existing_key))
+                    continue
+
+                old_source = str(rec_disc.get("source") or "builtin").strip().lower()
+                if _DISCOVERY_SOURCE_RANK.get(source, 0) < _DISCOVERY_SOURCE_RANK.get(old_source, 0):
+                    skipped.append(str(existing_key))
+                    continue
+
+                entry_changed = False
+                if _merge_internal_fields(rec_internal, internal_in, overwrite=True):
+                    # Upstream wire mapping changed: require a fresh smoke pass.
+                    rec_disc["status"] = "discovered"
+                    rec_disc.pop("verified_at", None)
+                    entry_changed = True
+                if display and rec.get("display") != display:
+                    rec["display"] = display
+                    entry_changed = True
+                if caps_in and rec.get("capabilities") != caps_in:
+                    rec["capabilities"] = _copy(caps_in)
+                    entry_changed = True
+                if limits_in:
+                    rec_limits = rec.setdefault("limits", {})
+                    if isinstance(rec_limits, dict):
+                        for lk, lv in limits_in.items():
+                            if type(lv) is int and lv > 0 and rec_limits.get(lk) != lv:
+                                rec_limits[lk] = lv
+                                entry_changed = True
+                if variants_in:
+                    new_variants = [str(v) for v in variants_in if str(v).strip()]
+                    meta_entry = meta.setdefault(str(existing_key), {})
+                    if isinstance(meta_entry, dict) and meta_entry.get("variants") != new_variants:
+                        meta_entry["variants"] = new_variants
+                        entry_changed = True
+                if rec_disc.get("source") != source:
+                    rec_disc["source"] = source
+                    entry_changed = True
+                if rec_disc.get("usable") != usable:
+                    rec_disc["usable"] = usable
+                    entry_changed = True
+                if entry_changed:
+                    rec_disc["discovered_at"] = now_ts
+                    updated.append(str(existing_key))
+                    dirty = True
+                else:
+                    skipped.append(str(existing_key))
+                continue
+
+            # Brand-new discovered model: add safely without promoting to default/fallback.
+            entry = _new_model_entry(prov, mid)
+            if display:
+                entry["display"] = display
+            if caps_in:
+                entry["capabilities"] = _copy(caps_in)
+            if limits_in:
+                for lk, lv in limits_in.items():
+                    if type(lv) is int and lv > 0:
+                        entry["limits"][lk] = lv
+            _merge_internal_fields(entry["internal"], internal_in, overwrite=True)
+            entry["discovery"] = {
+                "source": source,
+                "status": "discovered",
+                "discovered_at": now_ts,
+                "usable": usable,
+            }
+            records[mid] = entry
+            if variants_in:
+                new_variants = [str(v) for v in variants_in if str(v).strip()]
+                if new_variants:
+                    meta_entry = meta.setdefault(mid, {})
+                    if isinstance(meta_entry, dict):
+                        meta_entry["variants"] = new_variants
+            if isinstance(platform, dict) and not platform.get("default_model"):
+                platform["default_model"] = mid
+            added.append(mid)
+            dirty = True
+
+        if dirty:
+            save(cfg)
+        return {"added": added, "updated": updated, "skipped": skipped}
+
+
+def mark_model_smoke_passed(model_id: str) -> bool:
+    """Promote ``discovery.status`` from ``discovered`` to ``smoke_passed``."""
+    import time as _time
+
+    target = str(model_id or "").strip()
+    if not target:
+        return False
+    with _lock:
+        current = load()
+        if _cached_read_only:
+            return False
+        models = current.get("models", {})
+        if not isinstance(models, dict):
+            return False
+        key = next((k for k in models if str(k).lower() == target.lower()), None)
+        if key is None:
+            return False
+        entry = models[key]
+        if not isinstance(entry, dict):
+            return False
+        disc = entry.get("discovery")
+        if not isinstance(disc, dict) or disc.get("status") != "discovered":
+            return False
+        cfg = _copy(current)
+        cfg["models"][key]["discovery"]["status"] = "smoke_passed"
+        cfg["models"][key]["discovery"]["verified_at"] = int(_time.time())
+        try:
+            save(cfg)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("更新模型冒烟状态失败 %s: %s", key, exc)
+            return False
+        return True

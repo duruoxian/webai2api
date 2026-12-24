@@ -75,3 +75,18 @@ def test_egress_badge_js_is_single_expression() -> None:
     # JSON 字面量注入安全：换 mode 只改文案不改结构
     assert "跟随系统代理" in lw._egress_badge_js("system")
     assert "自定义代理" in lw._egress_badge_js("custom")
+
+
+def test_kill_leftover_browsers_skips_powershell_for_fresh_account(tmp_path, monkeypatch) -> None:
+    import logging
+    from webai2api import login as login_mod
+
+    monkeypatch.setattr(login_mod.sys, "platform", "win32")
+    monkeypatch.setattr(login_mod, "user_data_dir", lambda: tmp_path)
+
+    def fail_run(*args, **kwargs):
+        raise AssertionError("fresh account should not spawn powershell")
+
+    monkeypatch.setattr(login_mod.subprocess, "run", fail_run)
+    mgr = login_mod.LoginManager(None, None, logging.getLogger("webai2api.test.cleanup"))
+    mgr._kill_leftover_browsers("acc-fresh000001")

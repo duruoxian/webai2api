@@ -46,9 +46,15 @@ test("config 声明唯一的 webai2api 供应商，模型覆盖五个平台", as
   assert.ok(p.models["GLM-5.4"]);
   assert.ok(p.models["kimi-k3"]);
   assert.ok(p.models["qwen3.7-plus"]);
-  assert.ok(p.models["hy4-flash"]);
-  assert.ok(p.models["hy4"]);
-  assert.ok(p.models["ds"]);
+  assert.ok(p.models["hunyuan-4-flash"]);
+  assert.equal(p.models["hunyuan-4-flash"].name, "Hunyuan 4 Flash");
+  assert.equal(p.models["hunyuan-4-flash"].api.id, "hy4-flash");
+  assert.ok(p.models["hunyuan-4"]);
+  assert.equal(p.models["hunyuan-4"].name, "Hunyuan 4");
+  assert.equal(p.models["hunyuan-4"].api.id, "hy4");
+  assert.ok(p.models["yuanbao-deepseek"]);
+  assert.equal(p.models["yuanbao-deepseek"].name, "Yuanbao DeepSeek");
+  assert.equal(p.models["yuanbao-deepseek"].api.id, "ds");
   assert.equal(p.models["yb-hunyuan"], undefined);
   assert.equal(p.models["yb-deepseek-v3"], undefined);
 });
@@ -67,9 +73,40 @@ test("登录方式：五个网页登录", async () => {
   assert.equal(methods.length, 5);
   assert.deepEqual(
     methods.map((m) => m.label),
-    ["登录 DeepSeek 网页版", "登录 智谱清言", "登录 Kimi", "登录 通义千问", "登录 腾讯元宝"]
+    ["GLM", "Kimi", "Qwen", "Yuanbao", "DeepSeek"]
   );
   assert.ok(methods.every((m) => m.type === "oauth"));
+});
+
+test("平台与模型顺序：GLM 置顶、DeepSeek 置底", async () => {
+  assert.equal(mod._internal.PLATFORM_ORDER[0], "chatglm");
+  assert.equal(mod._internal.PLATFORM_ORDER.at(-1), "deepseek");
+  const hooks = await WebAI2API(
+    fakeInput(),
+    fixed({
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: "deepseek-v4.1-flash", owned_by: "deepseek-web" },
+              { id: "ds", owned_by: "yuanbao-web" },
+              { id: "qwen3.7-plus", owned_by: "qwen-web" },
+              { id: "kimi-k3", owned_by: "kimi-web" },
+              { id: "GLM-5.4", owned_by: "chatglm-web" },
+            ],
+          }),
+          { status: 200 }
+        ),
+    })
+  );
+  const models = await hooks.provider.models();
+  assert.deepEqual(Object.keys(models), [
+    "GLM-5.4",
+    "kimi-k3",
+    "qwen3.7-plus",
+    "yuanbao-deepseek",
+    "deepseek-v4.1-flash",
+  ]);
 });
 
 test("loader 仅在同平台账号时固定 x-account-id", async () => {
@@ -216,11 +253,17 @@ test("元宝目录刷新缺省能力时保留低高档及 hy4 固定专家档", 
     ] })),
   }));
   const models = await hooks.provider.models({ models: {} });
-  assert.deepEqual(Object.keys(models), ["hy4-flash", "hy4", "ds"]);
-  assert.deepEqual(models["hy4-flash"].variants, { low: {}, high: {} });
-  assert.deepEqual(models.ds.variants, { low: {}, high: {} });
-  assert.equal(models.hy4.reasoning, true);
-  assert.equal(models.hy4.variants, undefined);
+  assert.deepEqual(Object.keys(models), ["hunyuan-4-flash", "hunyuan-4", "yuanbao-deepseek"]);
+  assert.equal(models["hunyuan-4-flash"].name, "Hunyuan 4 Flash");
+  assert.equal(models["hunyuan-4-flash"].api.id, "hy4-flash");
+  assert.equal(models["hunyuan-4"].name, "Hunyuan 4");
+  assert.equal(models["hunyuan-4"].api.id, "hy4");
+  assert.equal(models["yuanbao-deepseek"].name, "Yuanbao DeepSeek");
+  assert.equal(models["yuanbao-deepseek"].api.id, "ds");
+  assert.deepEqual(models["hunyuan-4-flash"].variants, { low: {}, high: {} });
+  assert.deepEqual(models["yuanbao-deepseek"].variants, { low: {}, high: {} });
+  assert.equal(models["hunyuan-4"].reasoning, true);
+  assert.equal(models["hunyuan-4"].variants, undefined);
 });
 
 test("Kimi 429 时自动降级到 k2.8", async () => {

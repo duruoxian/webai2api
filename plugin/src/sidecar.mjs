@@ -318,7 +318,6 @@ function installExitHooks() {
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.once(sig, () => {
       cleanup();
-      process.exit(0);
     });
   }
 }
@@ -443,6 +442,7 @@ async function doEnsure({
     child = Bun.spawn(cmd, {
       env,
       stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
       onExit: markChildExited,
     });
     const p = child?.stderr;

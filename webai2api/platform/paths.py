@@ -86,6 +86,7 @@ def apply_windows_acl(path: Path, *, private: bool = True) -> None:
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
             check=False, capture_output=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         _acl_done.add(key)
     except Exception:  # noqa: BLE001
