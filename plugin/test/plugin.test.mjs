@@ -1,11 +1,12 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebAI2API } from "../index.mjs";
 import * as mod from "../index.mjs";
+import { SIDECAR_RELEASE } from "../src/sidecar.mjs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 
@@ -937,7 +938,7 @@ test("sidecar 准备超过 authorize 预算时说明在准备什么，callback �
   assert.equal(res.opened, true);
   assert.match(res.instructions, /正在准备.*登录窗口/);
   assert.match(res.instructions, /下载约 43 MB/);
-  assert.match(res.instructions, /校验/);
+  assert.match(res.instructions, /核对 sha256/);
   assert.match(res.instructions, /会自动弹出/);
   assert.equal(apiCalls.length, 0, "sidecar 未就绪时 authorize 不调用开窗");
   releaseHealth();
@@ -945,6 +946,22 @@ test("sidecar 准备超过 authorize 预算时说明在准备什么，callback �
   assert.equal(done.type, "success");
   assert.equal(done.metadata.account, "acc-7");
   assert.ok(apiCalls.includes("/internal/login/start"));
+});
+
+test("sidecar 缓存在位只是启动慢时，准备文案说校验启动而非首次下载", async (t) => {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const input = fakeInput();
+  mkdirSync(path.join(input.directory, "webai2api", "sidecar", SIDECAR_RELEASE), { recursive: true });
+  const release = new Promise(() => {});
+  t.mock.method(globalThis, "fetch", () => release);
+  const hooks = await WebAI2API(input, { authorizeWaitMs: 20, pollIntervalMs: 0 });
+  const res = await hooks.auth.methods[0].authorize([], {});
+  assert.match(res.instructions, /已就位/);
+  assert.match(res.instructions, /完整性校验并启动/);
+  assert.doesNotMatch(res.instructions, /下载约 43 MB/);
 });
 
 test("sidecar 准备失败时 callback 返回可读原因而非「正在启动」", async (t) => {

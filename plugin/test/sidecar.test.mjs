@@ -650,6 +650,22 @@ for (const kind of ["symlink", "fifo", "duplicate", "case-collision", "local-nam
   });
 }
 
+test("下载停滞按 stall 时限中止并报可读原因，不必等满总超时", async (t) => {
+  clearResolverOverrides(t);
+  const fixture = pinnedFixture(), args = integrityArgs(fixture), cache = path.join(args.dataDir, "sidecar", fixture.manifest.sidecar_release);
+  args.downloadTimeouts = { totalMs: 10000, stallMs: 60 };
+  args.fetchImpl = async () => new Response(new ReadableStream({
+    start(controller) {
+      // 只发 ZIP 头两字节后就挂着不再传输；必须按 60ms 停滞线失败而非 10s 总线。
+      controller.enqueue(new Uint8Array([80, 75]));
+    },
+  }));
+  const started = Date.now();
+  await assert.rejects(resolveCmd(args), /下载停滞|停滞/);
+  assert.ok(Date.now() - started < 5000, "stall 超时先生效，不干等总超时");
+  assert.equal(existsSync(cache), false, "半成品不得发布缓存");
+});
+
 test("cache缺依赖或多文件自动废弃并从可信ZIP重建", async (t) => {
   clearResolverOverrides(t);
   for (const kind of ["missing", "extra"]) {

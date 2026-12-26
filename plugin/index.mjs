@@ -14,7 +14,7 @@ import {
   isRetiredBuiltinModel,
 } from "./src/providers.mjs";
 import { sidecarFetch } from "./src/http.mjs";
-import { ensureSidecar } from "./src/sidecar.mjs";
+import { ensureSidecar, hasSidecarCache } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -429,10 +429,16 @@ function makeHooks(input, options = {}) {
 
   // authorize 里 sidecar 没在预算内就绪时的说明：讲清正在准备什么、要多久、
   // 完成后会发生什么，别让用户只看到「正在准备」四个字不知道在等什么。
-  const loginPreparingText = (platform) =>
-    `正在准备「${PLATFORMS[platform].name}」登录窗口：本地服务 sidecar 尚未就绪，正在校验并启动` +
-    `（首次使用需要从 GitHub 下载约 43 MB 的 sidecar 安装包并核对 sha256，可能需要一两分钟）。` +
-    `完成后登录窗口会自动弹出，请保持 Magpie 打开并稍候，不要重复点击登录。`;
+  // 按状态分支：缓存缺失 = 首次要下载 43 MB；缓存已在 = 只是校验/启动慢。
+  const loginPreparingText = (platform) => {
+    const cached = hasSidecarCache(input?.directory || process.cwd());
+    const why = cached
+      ? "本地 sidecar 已就位，正在做完整性校验并启动服务（通常几十秒）"
+      : "本机还没有 sidecar，首次使用需要从 GitHub Releases 下载约 43 MB 的安装包并逐个文件核对 sha256，网络慢时可能要一两分钟";
+    return `正在准备「${PLATFORMS[platform].name}」登录窗口：${why}。` +
+      "完成后登录窗口会自动弹出，请保持 Magpie 打开并稍候，不必重复点击登录；" +
+      "若下载失败（连不上 GitHub），界面上的错误会写明原因。";
+  };
 
   const postLoginStart = (sc, platform, signal) =>
     sidecarFetch({
