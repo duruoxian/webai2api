@@ -208,6 +208,29 @@ def test_kimi_end_to_end(mock_server):
     assert c2["choices"][0]["message"]["content"]
 
 
+@pytest.mark.parametrize("thought", [False, True])
+def test_kimi_empty_turn_does_not_poison_next_turn(monkeypatch, mock_server, thought):
+    cfg = KimiConfig(base_url=mock_server, egress="direct", anti_rate_limit_enabled=False,
+                     session_store_path="")
+    c = KimiWebClient(cfg, logging.getLogger("t"))
+    payload = _payload("初始任务")
+    payload["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+    reply = c.chat_completion(payload)["choices"][0]["message"]
+    payload["messages"].extend([reply, {"role": "user", "content": "继续"}])
+    assert c._cached_conv(c._conv_key(payload)) == "chat-777"
+    with monkeypatch.context() as mp:
+        mp.setitem(globals(), "KIMI_EVENTS", KIMI_EVENTS[:5 if thought else 3] + [{"done": {}}])
+        result = "".join(c.stream_chat_completion(payload))
+        assert "empty_response" in result
+        assert not c._cached_conv(c._conv_key(payload))
+    payload["messages"].append({"role": "user", "content": "上次进度如何"})
+    assert "我是 Kimi" in c.chat_completion(payload)["choices"][0]["message"]["content"]
+    request = Handler.captured["kimi"]["body"]
+    assert not request["chatId"]
+    text = request["message"]["blocks"][0]["text"]["content"]
+    assert "初始任务" in text and "上次进度如何" in text
+
+
 def test_kimi_model_fallback(mock_server):
     """k3-agent 不可用时自动降到 k2d6-chat，且不会重复撞同一个模型。"""
     Handler.captured = {}

@@ -72,6 +72,7 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
   );
   const m = await hooks.auth.methods[0].authorize({});
   assert.equal(m.url, "http://127.0.0.1:8800/internal/login/acc-9");
+  assert.match(m.instructions, /已打开 GLM 登录窗口/);
   assert.equal(m.opened, true);
   assert.equal(m.method, "auto");
   const r = await m.callback();
@@ -83,6 +84,23 @@ test("网页登录由 sidecar 自己开窗，不再让 Magpie 打开浏览器标
     metadata: { platform: "chatglm", account: "acc-9", label: "GLM" },
   });
   assert.ok(calls >= 2);
+});
+
+test("恢复已完成的登录时不提示用户等待新窗口", async () => {
+  const hooks = WebAI2API(fakeInput(), fixed({
+    fetchImpl: async (url) => {
+      const route = new URL(url).pathname;
+      if (route === "/internal/login/start") return Response.json({ ok: true, session: "acc-9", reused: true });
+      if (route === "/internal/login/status/acc-9") return Response.json({ ok: true, state: { status: "success" } });
+      assert.equal(route, "/internal/login/claim/acc-9");
+      return Response.json({ ok: true, account_id: "acc-9" });
+    },
+  }));
+  const login = await hooks.auth.methods.find(method => method.label === "Kimi").authorize();
+  assert.match(login.instructions, /恢复 Kimi 登录/);
+  assert.doesNotMatch(login.instructions, /已打开/);
+  assert.equal(login.opened, true);
+  assert.equal((await login.callback()).type, "success");
 });
 
 test("sidecar 报登录失败时不杀窗口（留给用户完成后续认领）", async () => {

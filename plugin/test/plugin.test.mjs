@@ -2,6 +2,7 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebAI2API } from "../index.mjs";
@@ -266,83 +267,113 @@ test("元宝目录刷新缺省能力时保留低高档及 hy4 固定专家档", 
   assert.equal(models["hunyuan-4"].variants, undefined);
 });
 
-test("Kimi 429 时自动降级到 k2.8", async () => {
-  const calls = [];
-  const hooks = await WebAI2API(
-    fakeInput(),
-    fixed({
-      fetchImpl: async (url, init) => {
-        // 旧 sidecar 没有 /internal/meta：404 时继续走兼容静态链。
-        if (String(url).endsWith("/internal/meta")) {
-          return new Response("not found", { status: 404 });
-        }
-        calls.push(JSON.parse(init.body));
-        if (calls.length === 1) {
-          return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
-            status: 429,
+for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+  for (const status of [307, 308, 400, 403, 408, 409, 422, 429, 500, 502, 503, 504]) {
+    test(`${path} HTTP ${status} 原样返回首个错误、不探测能力、不换模型`, async () => {
+      const model = path.endsWith("messages") ? "qwen3.8-max" : "kimi-k3";
+      const body = JSON.stringify({ model, messages: [{ role: "user", content: "离线" }] });
+      const calls = [];
+      const raw = JSON.stringify({ error: { message: "fixture-" + status } });
+      const hooks = await WebAI2API(fakeInput(), fixed({
+        fetchImpl: async (url, init) => {
+          calls.push([new URL(url).pathname, init.method, init.body, init.redirect]);
+          if (url.endsWith("/internal/meta")) throw new Error("metadata unavailable");
+          return new Response(raw, {
+            status, statusText: "fixture",
+            headers: {
+              "x-webai-reason": "fixture-reason", "x-request-id": "req-offline",
+              "x-should-retry": "true", "retry-after": "31",
+              "content-type": "application/json",
+              ...(status < 400 ? { location: "/redirected" } : {}),
+            },
           });
-        }
-        return new Response(JSON.stringify({ model: "kimi-k2.8" }), { status: 200 });
-      },
-    })
-  );
-  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
-  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({ model: "kimi-k3", messages: [{ role: "user", content: "hi" }] }),
+        },
+      }));
+      const loader = await hooks.auth.loader(async () => signedIn(model.startsWith("qwen") ? "qwen" : "kimi"));
+      const res = await loader.fetch("http://placeholder" + path + "?v=1", { method: "POST", body });
+      assert.deepEqual(calls, [[path, "POST", body, "manual"]]);
+      assert.equal(res.status, status);
+      assert.equal(res.statusText, "fixture");
+      assert.equal(res.headers.get("x-should-retry"), "false");
+      assert.equal(res.headers.get("x-webai-reason"), "fixture-reason");
+      assert.equal(res.headers.get("x-request-id"), "req-offline");
+      assert.equal(res.headers.get("retry-after"), "31");
+      assert.equal(res.headers.get("x-webai2api-fallback"), null);
+      assert.equal(await res.text(), raw);
+    });
+  }
+}
+
+test("本机回环：真实 fetch 不跟随生成重定向，保留只读响应头和错误体", async () => {
+  const paths = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    req.resume();
+    const status = Number(new URL(req.url, "http://localhost").searchParams.get("status")) || 500;
+    res.writeHead(status, {
+      "content-type": "application/json", "x-webai-reason": "fixture", "connection": "close",
+      ...(status < 400 ? { location: "/must-not-be-called" } : {}),
+    });
+    res.end(JSON.stringify({ status }));
   });
-  assert.equal(res.status, 200);
-  assert.equal(calls[0].model, "kimi-k3");
-  assert.equal(calls[1].model, "kimi-k2.8");
-  assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const baseUrl = "http://127.0.0.1:" + server.address().port;
+    const hooks = await WebAI2API(fakeInput(), fixed({ baseUrl }));
+    const loader = await hooks.auth.loader(async () => signedIn("kimi"));
+    const expected = [];
+    for (const status of [307, 308, 429, 503]) {
+      const path = "/v1/chat/completions?status=" + status;
+      expected.push(path);
+      const res = await loader.fetch(baseUrl + path, {
+        method: "POST", body: JSON.stringify({ model: "kimi-k3", messages: [] }),
+      });
+      assert.equal(res.status, status);
+      assert.equal(res.headers.get("x-should-retry"), "false");
+      assert.equal(res.headers.get("x-webai-reason"), "fixture");
+      assert.deepEqual(await res.json(), { status });
+      assert.deepEqual(paths, expected);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
-test("gateway fallback 能力位存在时插件不自建降级链", async () => {
-  const calls = [];
-  let metaCalls = 0;
-  const hooks = await WebAI2API(
-    fakeInput(),
-    fixed({
-      fetchImpl: async (url, init = {}) => {
-        const u = new URL(String(url));
-        if (u.pathname === "/internal/meta") {
-          metaCalls += 1;
-          return new Response(
-            JSON.stringify({ capabilities: { model_fallback: "gateway" } }),
-            { status: 200 },
-          );
-        }
-        calls.push(JSON.parse(init.body));
-        return new Response("gateway fallback", {
-          status: 429,
-          headers: { "x-webai2api-fallback": "kimi-k3->kimi-k2.8" },
-        });
-      },
-    }),
-  );
+test("旧网关原有的模型头与错误正文都保留，不查询能力位", async () => {
+  const paths = [];
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async (url) => {
+      paths.push(new URL(url).pathname);
+      return new Response("old gateway", {
+        status: 429, headers: { "x-webai2api-fallback": "kimi-k3->kimi-k2.8" },
+      });
+    },
+  }));
   const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({ model: "kimi-k3", messages: [] }),
+    method: "POST", body: JSON.stringify({ model: "kimi-k3", messages: [] }),
   });
+  assert.deepEqual(paths, ["/v1/chat/completions"]);
   assert.equal(res.status, 429);
-  assert.equal(calls.length, 1);
-  assert.equal(metaCalls, 1);
   assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
+  assert.equal(await res.text(), "old gateway");
 });
 
-test("DeepSeek 429 不降级", async () => {
-  const hooks = await WebAI2API(
-    fakeInput(),
-    fixed({ fetchImpl: async () => new Response("{}", { status: 429 }) })
-  );
-  const loaded = await hooks.auth.loader(async () => signedIn("deepseek"));
-  const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({ model: "deepseek-chat", messages: [] }),
-  });
-  assert.equal(res.status, 429);
-  assert.equal(res.headers.get("x-webai2api-fallback"), null);
+test("非生成请求保留原有响应和重试提示", async () => {
+  const response = new Response("models unavailable", { status: 503, headers: { "x-should-retry": "true" } });
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.redirect, undefined);
+      return response;
+    },
+  }));
+  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
+  const res = await loaded.fetch("http://placeholder/v1/models");
+  assert.equal(res, response);
+  assert.equal(res.headers.get("x-should-retry"), "true");
 });
 
 test("provider.models 失败时回退静态列表", async () => {
@@ -409,42 +440,28 @@ test("没登录也没开账号池时直接报错，不偷偷用旧账号", async
   );
 });
 
-test("GLM 429 不降级；Qwen 429 降级到 3.7-plus", async () => {
-  const run = async (model) => {
+test("各平台 429 均不自动降级", async () => {
+  for (const [platform, model] of [
+    ["chatglm", "GLM-5.4"], ["chatglm", "GLM-5.3-Flash"], ["kimi", "kimi-k3"],
+    ["qwen", "qwen3.8-max"], ["qwen", "qwen3.8-omni-flash"],
+    ["yuanbao", "hy4"], ["deepseek", "deepseek-chat"],
+  ]) {
     const calls = [];
-    const hooks = await WebAI2API(
-      fakeInput(),
-      fixed({
-        fetchImpl: async (url, init) => {
-          if (String(url).endsWith("/internal/meta")) {
-            return new Response("not found", { status: 404 });
-          }
-          calls.push(JSON.parse(init.body));
-          return calls.length === 1
-            ? new Response("{}", { status: 429 })
-            : new Response("{}", { status: 200 });
-        },
-      })
-    );
-    const loaded = await hooks.auth.loader(async () => signedIn(model.startsWith("GLM") ? "chatglm" : "qwen"));
-    const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model, messages: [] }),
-    });
-    return { res, calls };
-  };
-
-  for (const model of ["GLM-5.4", "GLM-5.3-Flash"]) {
-    const glm = await run(model);
-    assert.equal(glm.res.status, 429);
-    assert.equal(glm.calls.length, 1);
-    assert.equal(glm.calls[0].model, model);
-    assert.equal(glm.res.headers.get("x-webai2api-fallback"), null);
+    const hooks = await WebAI2API(fakeInput(), fixed({
+      fetchImpl: async (url, init) => {
+        calls.push([new URL(url).pathname, init.body]);
+        return new Response("limited", { status: 429 });
+      },
+    }));
+    const loaded = await hooks.auth.loader(async () => signedIn(platform));
+    const body = JSON.stringify({ model, messages: [] });
+    const res = await loaded.fetch("http://placeholder/v1/chat/completions", { method: "POST", body });
+    assert.deepEqual(calls, [["/v1/chat/completions", body]]);
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get("x-should-retry"), "false");
+    assert.equal(res.headers.get("x-webai2api-fallback"), null);
+    assert.equal(await res.text(), "limited");
   }
-
-  const qwen = await run("qwen3.8-max");
-  assert.equal(qwen.res.status, 200);
-  assert.equal(qwen.calls[1].model, "qwen3.7-plus");
 });
 
 // ── 账号对账：Magpie 删掉的账号，sidecar 副本也要清掉 ──────────────────
@@ -667,14 +684,11 @@ test("对账：超过十分钟的有效待登录账号仍受保护", async () =>
   assert.deepEqual(deleted, ["acc-ghost"]);
 });
 
-test("降级耗尽时保留最终错误正文，只取消被替代的响应", async () => {
+test("流式错误正文由调用方读取和取消，不在插件中预读或重发", async () => {
   const cancelled = [];
   let calls = 0;
   const hooks = await WebAI2API(fakeInput(), fixed({
-    fetchImpl: async (url) => {
-      if (String(url).endsWith("/internal/meta")) {
-        return new Response("not found", { status: 404 });
-      }
+    fetchImpl: async () => {
       const index = ++calls;
       const raw = JSON.stringify({ error: { message: `rate limited ${index}` } });
       return new Response(new ReadableStream({
@@ -687,33 +701,32 @@ test("降级耗尽时保留最终错误正文，只取消被替代的响应", as
   const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
     method: "POST", body: JSON.stringify({ model: "kimi-k3" }),
   });
-  assert.equal(calls, 3);
-  assert.deepEqual(cancelled, [1, 2]);
+  assert.equal(calls, 1);
+  assert.deepEqual(cancelled, []);
+  assert.equal(res.headers.get("x-should-retry"), "false");
   const reader = res.body.getReader();
   const { value } = await reader.read();
-  assert.deepEqual(JSON.parse(new TextDecoder().decode(value)), { error: { message: "rate limited 3" } });
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(value)), { error: { message: "rate limited 1" } });
   await reader.cancel();
+  assert.deepEqual(cancelled, [1]);
 });
 
 for (const ending of ["complete", "cancel", "error"]) {
-  test(`成功降级后的流式正文与终止行为保持不变（${ending}）`, async () => {
+  test(`单次成功响应的流式正文与终止行为保持不变（${ending}）`, async () => {
     const chunks = [
       'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n',
       'data: {"choices":[{"delta":{"tool_calls":[{"id":"call-1","function":{"name":"demo","arguments":"{}"}}]}}]}\n\n',
       'data: [DONE]\n\n',
     ];
-    let alternate;
+    let source;
     let calls = 0;
     let cancellations = 0;
     const hooks = await WebAI2API(fakeInput(), fixed({
-      fetchImpl: async (url) => {
-        if (String(url).endsWith("/internal/meta")) {
-          return new Response("not found", { status: 404 });
-        }
-        if (++calls === 1) return new Response("rate limited", { status: 429 });
+      fetchImpl: async () => {
+        calls++;
         return new Response(new ReadableStream({
           start(controller) {
-            alternate = controller;
+            source = controller;
             controller.enqueue(new TextEncoder().encode(chunks[0]));
           },
           cancel() { cancellations += 1; },
@@ -724,11 +737,12 @@ for (const ending of ["complete", "cancel", "error"]) {
     const res = await loaded.fetch("http://placeholder/v1/chat/completions", {
       method: "POST", body: JSON.stringify({ model: "kimi-k3", stream: true }),
     });
-    assert.equal(res.headers.get("x-webai2api-fallback"), "kimi-k3->kimi-k2.8");
+    assert.equal(res.headers.get("x-webai2api-fallback"), null);
+    assert.equal(res.headers.get("x-should-retry"), null);
     assert.equal(res.headers.get("content-type"), "text/event-stream");
     if (ending === "complete") {
-      for (const chunk of chunks.slice(1)) alternate.enqueue(new TextEncoder().encode(chunk));
-      alternate.close();
+      for (const chunk of chunks.slice(1)) source.enqueue(new TextEncoder().encode(chunk));
+      source.close();
       assert.equal(await res.text(), chunks.join(""));
     } else {
       const reader = res.body.getReader();
@@ -738,11 +752,11 @@ for (const ending of ["complete", "cancel", "error"]) {
         assert.equal(cancellations, 1);
       } else {
         const failure = new Error("upstream stream interrupted");
-        alternate.error(failure);
+        source.error(failure);
         await assert.rejects(reader.read(), (err) => err === failure);
       }
     }
-    assert.equal(calls, 2, "已开始输出的流不能被重放");
+    assert.equal(calls, 1, "已开始输出的流不能被重放");
   });
 }
 
@@ -764,6 +778,19 @@ for (const cause of [undefined, Object.assign(new Error("peer closed"), { code: 
     assert.equal(starts, 1);
   });
 }
+
+test("错误描述提及连接拒绝不能覆盖实际断流错误码", async () => {
+  const failure = Object.assign(new Error("ECONNREFUSED on another connection"), { code: "ECONNRESET" });
+  let calls = 0;
+  const hooks = await WebAI2API(fakeInput(), fixed({
+    fetchImpl: async () => { calls++; throw failure; },
+  }));
+  const loaded = await hooks.auth.loader(async () => signedIn("kimi"));
+  await assert.rejects(loaded.fetch("http://placeholder/v1/messages", {
+    method: "POST", body: JSON.stringify({ model: "kimi-k3" }),
+  }), (err) => err === failure);
+  assert.equal(calls, 1);
+});
 
 test("明确的连接拒绝可从 fetch cause 中识别并恢复一次", async () => {
   let calls = 0;

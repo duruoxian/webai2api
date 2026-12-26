@@ -278,7 +278,7 @@ _RELAY_JS = r"""
           code = String(d.code || '');
           msg = (d && (d.details || d.code || d.message)) || (j && (j.detail || j.message)) || msg;
         }catch(e){}
-        if(code === 'CHAT_NOT_FOUND' && attempt === 0){
+        if(code === 'CHAT_NOT_FOUND' && attempt === 0 && !req.single_send){
           chatId = await createChat();
           parentId = '';
           await push('meta', {chat_id: chatId, response_id: '', parent_id: ''});
@@ -626,7 +626,7 @@ class _Handler(BaseHTTPRequestHandler):
             return False
 
     def _drain_body(self) -> None:
-        """401/不读体就关连接会让客户端看到 RST 而非响应；先读掉请求体。"""
+        """关闭带有未读请求体的连接时，客户端可能只收到连接重置。"""
         try:
             length = max(0, int(self.headers.get("Content-Length") or 0))
         except ValueError:
@@ -689,6 +689,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if getattr(self, "command", None) != "HEAD":
                 self.wfile.write(raw)
+            # 未实现的方法由标准库直接分派到 501，未经过 do_POST 读取请求体。
+            # 先发响应，再限时排空，避免 Windows 在关闭连接时丢掉错误响应。
+            if code == 501 and getattr(self, "headers", None) is not None:
+                self.connection.settimeout(0.5)
+                self._drain_body()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         self.close_connection = True
@@ -768,12 +773,15 @@ class _Handler(BaseHTTPRequestHandler):
                 "detail": result,
             })
             return
-        if not self.path.startswith("/chat"):
+        single = self.path == "/single-chat"
+        if not single and not self.path.startswith("/chat"):
             self._send_json({"error": "not found"}, 404)
             return
         req = self._read_body()
         if req is None:
             return
+        if single:
+            req["single_send"] = True
         req_id = req.get("req_id") or uuid.uuid4().hex
         if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 200:
             self._send_json({"error": "invalid req_id"}, 400)

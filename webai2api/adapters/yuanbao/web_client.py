@@ -19,6 +19,7 @@ from logging import Logger
 
 from .. import reasoning_bridge, tool_bridge
 from ... import models_config
+from ...errors import single_send_failure
 from ...tools.pipeline import ToolPipeline, result_budget
 from ...tools.profile import default_profile
 from ...tools.prompts import render_tools_prompt
@@ -505,6 +506,12 @@ class YuanbaoWebClient:
                         status = 502
                     if code == "session_busy" or status == 409:
                         raise SessionBusyError(reason=str(event.get("reason") or "busy"))
+                    if payload.get("_wapi_single_send"):
+                        failure = single_send_failure(event)
+                        raise YuanbaoWebError(
+                            f"{failure.reason} HTTP {failure.http_status}",
+                            status_code=failure.http_status, code=failure.reason,
+                        )
                     raise YuanbaoWebError(msg, status_code=status, code=code)
                 if typ in ("delta", "reasoning", "done", "meta"):
                     if typ == "done":
@@ -651,6 +658,12 @@ class YuanbaoWebClient:
                 messages=[m for m in (current.get("messages") or []) if isinstance(m, dict)],
             )
             result = pipe.finish(text)
+            if payload.get("_wapi_single_send"):
+                tool_bridge.validate_single_send_calls(
+                    payload, tools, result.calls, truncated=finish == "length",
+                    invalid="<tool_call>" in text or "<<<TOOL_CALL>>>" in text,
+                )
+                return result, text, reasoning, finish
             hint = ""
             code = repair_code
             if result.retry_hint or result.incomplete:
@@ -682,6 +695,7 @@ class YuanbaoWebClient:
 
     # ── 非流式 ───────────────────────────────────────────
     def chat_completion(self, payload: dict) -> dict:
+        single = bool(payload.get("_wapi_single_send"))
         model = str(payload.get("model") or self.config.default_model or "")
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         tools = _active_tools(payload)
@@ -715,8 +729,8 @@ class YuanbaoWebClient:
         else:
             content, reasoning = reasoning_bridge.finalize_reasoning(
                 content or "", reasoning,
-                legacy=self.config.legacy_reasoning_in_content,
-                allow_promote=not tools,
+                legacy=not single and self.config.legacy_reasoning_in_content,
+                allow_promote=not single and not tools,
             )
             message = {
                 "role": "assistant",
@@ -739,6 +753,7 @@ class YuanbaoWebClient:
 
     # ── 流式 ─────────────────────────────────────────────
     def stream_chat_completion(self, payload: dict):
+        single = bool(payload.get("_wapi_single_send"))
         model = str(payload.get("model") or self.config.default_model or "")
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -763,7 +778,7 @@ class YuanbaoWebClient:
             res, text, reasoning, finish = self._tool_completion(payload, tools)
             if res.calls:
                 if reasoning:
-                    if self.config.legacy_reasoning_in_content:
+                    if not single and self.config.legacy_reasoning_in_content:
                         yield chunk({"content": f"<think>{reasoning}</think>"})
                     else:
                         yield chunk({"reasoning_content": reasoning})
@@ -777,7 +792,7 @@ class YuanbaoWebClient:
             else:
                 content, reasoning = reasoning_bridge.finalize_reasoning(
                     res.content or "", reasoning,
-                    legacy=self.config.legacy_reasoning_in_content, allow_promote=False,
+                    legacy=not single and self.config.legacy_reasoning_in_content, allow_promote=False,
                 )
                 if reasoning:
                     yield chunk({"reasoning_content": reasoning})
@@ -789,8 +804,8 @@ class YuanbaoWebClient:
             return
 
         rs = reasoning_bridge.ReasoningStream(
-            legacy=self.config.legacy_reasoning_in_content,
-            promote_empty=not bool(tools),
+            legacy=not single and self.config.legacy_reasoning_in_content,
+            promote_empty=not single and not tools,
         )
         text_all = ""
         reasoning_all = ""

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from webai2api.adapters.kimi.client import KimiWebClient, _estimate_tokens
+from webai2api.adapters.kimi.client import KimiWebClient, _estimate_tokens, _tools_protocol
 from webai2api.adapters.qwen.client import QwenWebClient
 from webai2api.adapters.tool_bridge import SeamTrimmer
 
@@ -245,6 +245,182 @@ def test_kimi_empty_both_rounds_returns_empty():
     out = c.chat_completion(_payload())
     assert out["choices"][0]["message"]["content"] == ""
     assert c._conv_cache.deleted == ["c1"]  # 只重试一次
+
+
+def _kimi_output(events):
+    c = _kimi([events, [_done("unexpected retry")]])
+    chunks = list(c.stream_chat_completion(_payload(tools=KIMI_TOOLS)))
+    rows = _parse_stream(chunks)
+    choices = [ch for row in rows for ch in row.get("choices", [])]
+    deltas = [ch["delta"] for ch in choices]
+    assert not c._conv_cache.deleted
+    assert chunks.count("data: [DONE]\n\n") == 1
+    return SimpleNamespace(
+        content="".join(d.get("content", "") for d in deltas),
+        reasoning="".join(d.get("reasoning_content", "") for d in deltas),
+        calls=[call for d in deltas for call in d.get("tool_calls", [])],
+        finish=[ch["finish_reason"] for ch in choices if ch.get("finish_reason")],
+        errors=[row["error"] for row in rows if "error" in row],
+        deltas=deltas,
+    )
+
+
+@pytest.mark.parametrize("text", ["好", "已完成。", "Heading\n## " + "x" * 14, "第一段\n\n第二段"])
+@pytest.mark.parametrize("done", [False, True])
+def test_kimi_pending_text_is_part_of_the_reply(text, done):
+    output = _kimi_output([_done(text, finish=done)])
+    assert output.content == text
+    assert output.finish == ["stop" if done else "length"]
+    assert not output.errors and not output.calls
+
+
+@pytest.mark.parametrize("first", [
+    "已写入文件，下一步需要核实第二个文件是否存在。",
+    "[报告](a.md) 已生成。", "2 < 3，已经确认。", "| 文 | 字 |\n", "a > b",
+    "x<y", "A < B", '{"result":"done"}', '[{"name":"report.md"}]',
+])
+def test_kimi_thought_must_not_split_a_preceding_sentence(first):
+    output = _kimi_output([{"text": first, "reasoning": ""},
+                           {"text": first, "reasoning": "核对结果"},
+                           _done(first + "现在汇报。", "核对结果")])
+    split = next(i for i, d in enumerate(output.deltas) if d.get("reasoning_content"))
+    assert "".join(d.get("content", "") for d in output.deltas[:split]) == first
+    assert output.content == first + "现在汇报。"
+
+
+def test_kimi_link_and_table_are_not_delayed_or_dropped_by_tool_call():
+    first = "[报告](a.md) 已生成。"
+    thought = "| 文 | 字 |"
+    output = _kimi_output([{"text": first[:1], "reasoning": ""},
+                           {"text": first, "reasoning": ""},
+                           {"text": first, "reasoning": thought},
+                           _done(first + "现在汇报。" + KIMI_DSML_CALL, thought)])
+    assert output.content == first + "现在汇报。"
+    assert output.reasoning == thought and len(output.calls) == 1
+    idx = next(i for i, d in enumerate(output.deltas) if d.get("reasoning_content"))
+    assert "".join(d.get("content", "") for d in output.deltas[:idx]) == first
+
+
+@pytest.mark.parametrize("prefix", ['{"result":"done"}', '[{"name":"report.md"}]', "x<y"])
+def test_kimi_preserves_text_before_thought_and_marked_call(prefix):
+    thought = "核对文件"
+    end = _done(prefix + KIMI_DSML_CALL, thought)
+    output = _kimi_output([{"text": prefix[:n], "reasoning": ""} for n in range(1, len(prefix) + 1)]
+                          + [{"text": prefix, "reasoning": thought}, end])
+    idx = next(i for i, d in enumerate(output.deltas) if d.get("reasoning_content"))
+    assert "".join(d.get("content", "") for d in output.deltas[:idx]) == prefix
+    assert output.content == prefix and len(output.calls) == 1
+    msg = _kimi([[end]]).chat_completion(_payload(tools=KIMI_TOOLS))["choices"][0]["message"]
+    assert msg["content"] == prefix and len(msg["tool_calls"]) == 1
+
+
+@pytest.mark.parametrize("marker", ["<<<TOOL_CALL>>>", "<<TOOL_CALL>>", "<TOOL_CALL>"])
+def test_kimi_stream_holds_only_real_split_markers(marker):
+    raw = "x<y" + marker + "\n" + KIMI_DSML_CALL
+    events = [{"text": raw[:n], "reasoning": ""} for n in range(1, len(raw))]
+    output = _kimi_output(events + [_done(raw)])
+    assert output.content == "x<y" and len(output.calls) == 1
+
+
+def test_kimi_split_bare_call_array_keeps_arguments_out_of_text():
+    raw = '[{"name":"write","arguments":{"filePath":"t","content":"x<y"}}]'
+    output = _kimi_output([{"text": raw[:n], "reasoning": ""} for n in range(1, len(raw))]
+                          + [_done(raw)])
+    assert not output.content and len(output.calls) == 1
+    msg = _kimi([[_done(raw)]]).chat_completion(_payload(tools=KIMI_TOOLS))["choices"][0]["message"]
+    assert not msg["content"] and len(msg["tool_calls"]) == 1
+
+
+def test_kimi_rebuilds_history_only_when_the_remote_conversation_is_missing():
+    c = _kimi([])
+    c.config.default_effort = ""
+    c.config.search_enabled = False
+    messages = [
+        {"role": "system", "content": "系统约定"},
+        {"role": "user", "content": "写一份简报"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c", "function": {"name": "write", "arguments": '{"content":"old-args"}'}}]},
+        {"role": "tool", "tool_call_id": "c", "content": "文件保存成功"},
+        {"role": "assistant", "content": "简报已写好", "reasoning_content": "private-thought"},
+        {"role": "user", "content": "继续"},
+    ]
+
+    def body(chat_id, msgs):
+        req = c._body(_payload(tools=KIMI_TOOLS, messages=msgs), chat_id=chat_id)
+        return req["message"]["blocks"][0]["text"]["content"]
+
+    assert body("live", messages) == "继续"
+    fresh = body("", messages)
+    for part in ["系统约定", "写一份简报", "文件保存成功", "简报已写好"]:
+        assert fresh.count(part) == 1
+    assert fresh.endswith("继续") and "private-thought" not in fresh and "old-args" not in fresh
+    assert fresh.count(_tools_protocol(KIMI_TOOLS)) == 1
+    assert body("", messages[:4]).count("文件保存成功") == 1
+    messages[3]["content"] = "x" * 150000
+    long_body = body("", messages)
+    assert len(long_body) < 60000 and "写一份简报" in long_body and long_body.endswith("继续")
+
+
+def test_kimi_required_stream_filters_tool_markup_from_thoughts():
+    c = _kimi([[_done(KIMI_DSML_CALL, "检查。" + KIMI_DSML_CALL)]])
+    chunks = list(c.stream_chat_completion(_payload(tools=KIMI_TOOLS, tool_choice="required")))
+    assert "DSML" not in "".join(chunks)
+    assert "检查。" in "".join(chunks)
+    assert any(ch["delta"].get("tool_calls") for r in _parse_stream(chunks) for ch in r["choices"])
+
+
+def test_kimi_thought_tool_usage_both_modes():
+    event = _done("", KIMI_DSML_CALL)
+    payload = _payload(tools=KIMI_TOOLS)
+    response = _kimi([[event]]).chat_completion(payload)
+    stream = _parse_stream(_kimi([[event]]).stream_chat_completion(payload))
+    assert response["usage"]["completion_tokens"] > 0
+    assert response["usage"] == next(r["usage"] for r in stream if "usage" in r)
+
+
+def test_kimi_json_example_in_prose_is_not_executed():
+    code = json.dumps({"name": "write", "arguments": {"filePath": "t.txt", "content": "hi"}})
+    example = f"示例代码\n```json\n{code}\n```"
+    output = _kimi_output([_done(example)])
+    assert output.content == example and not output.calls and output.finish == ["stop"]
+    msg = _kimi([[_done(example)]]).chat_completion(_payload(tools=KIMI_TOOLS))["choices"][0]["message"]
+    assert msg["content"] == example and not msg.get("tool_calls")
+
+
+def test_kimi_complete_short_text_takes_priority_over_draft_call():
+    output = _kimi_output([_done("不要操作。", "draft " + KIMI_DSML_CALL)])
+    assert output.content == "不要操作。" and output.finish == ["stop"]
+    assert not output.calls and "DSML" not in output.reasoning
+
+
+@pytest.mark.parametrize("draft,done", [
+    (KIMI_DSML_CALL.split("</|DSML|tool_calls>")[0], True),
+    (KIMI_DSML_CALL, False),
+    (KIMI_DSML_CALL.replace(KIMI_DSML_CALL.splitlines()[3], ""), True),
+])
+def test_kimi_incomplete_reasoning_is_not_a_tool_request(draft, done):
+    event = _done("", "draft " + draft, finish=done)
+    output = _kimi_output([event])
+    assert not output.calls and not output.content and not output.finish
+    assert output.errors[0]["reason"] == "empty_response"
+    assert "DSML" not in output.reasoning
+    msg = _kimi([[event]]).chat_completion(_payload(tools=KIMI_TOOLS))["choices"][0]["message"]
+    assert not msg.get("tool_calls") and not msg.get("content")
+
+
+def test_kimi_split_tool_markup_is_not_visible_in_reasoning_or_reply():
+    raw = "draft " + KIMI_DSML_CALL
+    events = [{"text": "", "reasoning": raw[:i]} for i in range(1, len(raw))]
+    output = _kimi_output(events + [_done("", raw)])
+    assert output.reasoning.strip() == "draft" and not output.content
+    assert len(output.calls) == 1 and output.finish == ["tool_calls"]
+
+
+def test_kimi_bare_call_is_not_also_sent_as_content():
+    raw = json.dumps({"name": "write", "arguments": {"filePath": "t.txt", "content": "hi"}})
+    output = _kimi_output([{"text": raw[:25], "reasoning": ""}, _done(raw)])
+    assert not output.content and len(output.calls) == 1
+    assert output.finish == ["tool_calls"]
 
 
 def test_qwen_prose_mention_of_tool_call_tag_keeps_full_answer_stream():

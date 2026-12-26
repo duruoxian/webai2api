@@ -1532,6 +1532,12 @@ def upsert_discovered_models(provider: str, entries: list[dict | object]) -> dic
                     skipped.append(str(existing_key))
                 continue
 
+            # A v2 catalog is complete. A remote feed can introduce new IDs,
+            # but must respect the user's omission of a known built-in ID.
+            if source == "remote_rule" and _case_lookup(DEFAULT_CONFIG["models"], mid) is not None:
+                skipped.append(mid)
+                continue
+
             # Brand-new discovered model: add safely without promoting to default/fallback.
             entry = _new_model_entry(prov, mid)
             if display:

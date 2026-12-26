@@ -50,6 +50,7 @@ __all__ = [
     "strip_call_json",
     "is_first_turn",
     "is_forced_tool_choice",
+    "validate_single_send_calls",
     "SeamTrimmer",
     "SEAM_WINDOW",
     "required_nudge",
@@ -1637,6 +1638,31 @@ def missing_required(calls: list, tools: list) -> list:
         if missing:
             out.append({"id": c.get("id") or "", "name": name, "missing": missing})
     return out
+
+
+def validate_single_send_calls(
+    payload: dict, tools: list, calls: list, *, truncated: bool = False, invalid: bool = False,
+) -> None:
+    """单次生成不能用另一条请求修正工具选择或缺参，交付前明确失败。"""
+    if not payload.get("_wapi_single_send") or not tools:
+        return
+    from .base import ToolResponseError
+
+    if calls and truncated:
+        raise ToolResponseError("工具调用未正常结束")
+    if not calls and invalid:
+        raise ToolResponseError("模型未返回有效的工具调用")
+    if is_forced_tool_choice(payload):
+        if not calls:
+            raise ToolResponseError("模型未返回必需的工具调用")
+        choice = payload.get("tool_choice")
+        if isinstance(choice, dict):
+            fn = choice.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else None
+            if not name or any(c.get("function", {}).get("name") != name for c in calls):
+                raise ToolResponseError("模型未调用指定工具")
+    if missing_required(calls, tools):
+        raise ToolResponseError("工具调用缺少必填参数")
 
 
 def incomplete_hint(missing: list) -> str:

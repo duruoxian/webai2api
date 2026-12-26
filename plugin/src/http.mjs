@@ -22,6 +22,8 @@ export async function sidecarFetch({
   h.set("authorization", `Bearer ${secret}`);
   // 空绑定交给对应平台的账号池，不继承宿主请求中残留的固定头。
   h.delete("x-account-id");
+  // 降级时请求体的字节数可能变化，交给 fetch 重新计算长度。
+  h.delete("content-length");
   if (account) h.set("x-account-id", String(account));
   let passThrough = body;
   if (body !== undefined && !h.has("content-type")) {

@@ -40,17 +40,19 @@ def test_consecutive_rate_hits_double_then_cap() -> None:
     assert ac.cooldown_left() <= RATE_COOLDOWN_CAP
 
 
-def test_quiet_period_resets_the_counter() -> None:
+def test_quiet_period_resets_the_counter(monkeypatch) -> None:
     ac = _client()
     exc = RuntimeError("HTTP 429: rate limit")
     for _ in range(5):
         ac.mark_bad(exc=exc)
     assert ac.cooldown_left() <= RATE_COOLDOWN_CAP
     # 模拟 10 分钟以上没再撞限流：下次从 60s 重新开始，而不是继续翻倍
-    ac._rate_last = time.time() - (RATE_DECAY_SECONDS + 1)
-    ac.rate_hits = 9
+    # 推进整只时钟，连同先前的冷却截止时间一起经过；不能只改上次命中时间。
+    later = time.time() + RATE_DECAY_SECONDS + 1
+    monkeypatch.setattr(time, "time", lambda: later)
     ac.mark_bad(exc=exc)
-    assert ac.cooldown_left() <= RATE_COOLDOWN_FIRST
+    assert ac.cooldown_left() == RATE_COOLDOWN_FIRST
+    assert ac.rate_hits == 1
 
 
 def test_non_rate_failures_keep_their_own_cooldown() -> None:

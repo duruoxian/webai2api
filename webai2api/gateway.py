@@ -36,9 +36,10 @@ from .adapters.base import (
     ATTEMPT_BUDGET_TOTAL, AttemptBudget as SharedAttemptBudget,
     AttemptBudgetExhausted,
 )
+from .adapters.kimi.client import EMPTY_REPLY_MESSAGE as _KIMI_EMPTY_REPLY
 from . import models_config
 from .platform_caps import effective_caps
-from .providers import DEFAULT_MODEL, PROVIDER_META, ProviderRegistry, infer_provider
+from .providers import DEFAULT_MODEL, PROVIDER_META, ProviderDisabledError, ProviderRegistry, infer_provider
 from .store import Store
 from .stream_terminal import (
     OpenAITerminalGuard, count_terminal,
@@ -54,6 +55,9 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 # _take_until_content 的心跳帧独立预算（≈10 分钟的每秒心跳）：防心跳-only
 # 的挂死流在线程池里无限循环（见函数 docstring）
 _KEEPALIVE_BUDGET = 600
+
+# 插件在 15 秒后放弃目录请求。两个规则源可各等 8 秒，不能因此错过本机已有模型。
+_REGISTRY_SYNC_WAIT_S = 4.0
 
 
 def _fresh_router() -> "APIRouter":
@@ -98,6 +102,8 @@ def _mask_key(value: str) -> str:
 def _err_code(exc: Exception | None) -> str:
     if exc is None:
         return ""
+    if getattr(exc, "code", None) == "tool_required_error":
+        return "tool_required_error"
     text = str(exc)
     m = re.search(r"\b(4\d\d|5\d\d)\b", text)
     if m:
@@ -364,6 +370,34 @@ def _response_text(resp: dict) -> str:
     return "".join(out)
 
 
+class _EmptyReply(Exception):
+    """本地适配器已完成空响应处理，不能再次生成或给账号降级。"""
+
+
+def _empty_message(provider: str) -> str:
+    if provider == "kimi":
+        return _KIMI_EMPTY_REPLY
+    return "模型未返回正文或有效工具调用。请先核对已完成的操作，避免重复执行。"
+
+
+def _is_empty_error(error: object) -> bool:
+    return isinstance(error, dict) and error.get("reason") == "empty_response"
+
+
+def _has_reply_output(message: dict) -> bool:
+    """推理参与计费，但只有可见回复或有名称的工具调用才算有效输出。"""
+    if _msg_text(message.get("content")).strip() or str(message.get("refusal") or "").strip():
+        return True
+
+    def named(fn) -> bool:
+        return isinstance(fn, dict) and isinstance(fn.get("name"), str) and bool(fn["name"].strip())
+
+    return named(message.get("function_call")) or any(
+        isinstance(call, dict) and named(call.get("function"))
+        for call in message.get("tool_calls") or []
+    )
+
+
 def _classify_error(exc: Exception | None) -> str:
     """旧字符串兼容壳，供 admin_api/health 与既有调用者继续使用。"""
     return classify_failure(exc).legacy_kind
@@ -375,7 +409,7 @@ def _apply_failure(registry: ProviderRegistry, ac, exc: Exception) -> str:
         return "budget"
     failure = classify_failure(exc)
     kind = failure.legacy_kind
-    if kind in {"internal", "busy"}:
+    if kind in {"internal", "busy", "tool"}:
         # 代码级 bug 或单活跃冲突都不是账号的健康失败；busy 不能冷却、
         # 惩罚或触发换号，否则 I1 会退化成 502 + 账号冷却。
         logger = getattr(registry, "logger", None)
@@ -386,10 +420,7 @@ def _apply_failure(registry: ProviderRegistry, ac, exc: Exception) -> str:
                 exc,
             )
         return kind
-    try:
-        ac.last_failure_reason = failure.reason
-    except Exception:  # noqa: BLE001
-        pass
+    # mark_bad 在同一把锁中更新冷却截止时间与原因。不得覆盖并发的较长冷却。
     if failure.auth_action == "failure":
         registry.note_auth_failure(ac.account["id"])
     elif failure.auth_action == "ok":
@@ -593,6 +624,78 @@ def _all_busy(registry, model: str, allowed=None) -> bool:
         return False
 
 
+def _no_account_error(store, registry, model: str, account_ids: set[str]) -> JSONResponse:
+    """选号失败后仅诊断当前模型和授权账号，不修改账号状态。"""
+    if _all_busy(registry, model, account_ids or None):
+        return _error(
+            409, "该账号正在处理另一条对话，请稍后重试",
+            "upstream_error", reason="session_busy", headers=_model_headers(model),
+        )
+
+    # 实际选中的模型池决定平台（包括智谱智能体 ID 等特殊路由）。
+    # 旧 registry 只提供跨平台汇总，仍需逐账号核对归属。
+    pool_for_model = getattr(registry, "pool_for_model", None)
+    try:
+        pool = pool_for_model(model) if callable(pool_for_model) else registry
+        provider = getattr(pool, "provider", None) or infer_provider(model)
+    except ProviderDisabledError as exc:
+        pool, provider = None, exc.provider
+    display = PROVIDER_META.get(provider, (provider, ""))[0]
+    if pool is None or provider in registry.disabled_providers():
+        return _error(
+            503, f"「{display}」已在供应商处停用，可在面板重新开启",
+            "unavailable", reason="provider_disabled",
+        )
+
+    def in_scope(account: dict) -> bool:
+        return (account.get("provider", provider) == provider
+                and (not account_ids or account.get("id") in account_ids))
+
+    try:
+        cooldowns = pool.cooldowns()
+        clients = pool.available() if cooldowns else ()
+    except Exception:  # noqa: BLE001
+        return _error(500, "内部错误：账号池异常", "internal_error", reason="pool_error")
+    cooling = []
+    for client in clients:
+        account = client.account
+        left = cooldowns.get(account.get("id"), 0)
+        if left > 0 and in_scope(account) and int(account.get("enabled", 1) or 0):
+            cooling.append((getattr(client, "last_failure_reason", ""), left))
+
+    # 混合冷却时只提示可重试账号的时间，防止把受限或鉴权失败当成限流。
+    waiting = [left for reason, left in cooling
+               if reason not in {"upstream_auth", "account_banned"}]
+    if waiting:
+        secs = max(1, int(min(waiting)))
+        return _error(
+            429, f"账号冷却中，请在 {secs} 秒后重试",
+            "rate_limit_error", reason="pool_cooling", headers={"Retry-After": str(secs)},
+        )
+    if any(reason == "account_banned" for reason, _ in cooling):
+        return _error(
+            502, f"「{display}」账号已被上游限制，请检查账号状态",
+            "upstream_error", reason="account_banned",
+        )
+
+    # 连续鉴权失败会将账号移出活动池并写入 expired。手工停用、未配置、
+    # 没有绑定到该平台都缺少过期证据，不能让宿主据此清除用户的登录状态。
+    if not cooling:
+        try:
+            owned = [a for a in store.list_accounts(provider) if in_scope(a)]
+        except Exception:  # noqa: BLE001
+            owned = []
+        if not owned or not all(a.get("health") == "expired" for a in owned):
+            msg = ("指定账号当前不可用，请检查账号状态和模型所属平台" if account_ids
+                   else "没有可用的账号，请先在面板添加并启用账号")
+            return _error(503, msg, "unavailable", reason="no_account_available")
+
+    return _error(
+        401, f"「{display}」登录已失效，请重新登录该账号",
+        "authentication_error", reason="account_unavailable",
+    )
+
+
 def _adapter_manages_budget(ac) -> bool:
     client = getattr(ac, "client", None)
     return bool(getattr(client, "uses_shared_attempt_budget", False))
@@ -699,6 +802,12 @@ class _SSEEventBuffer:
     def __init__(self) -> None:
         self._buffer = ""
         self._decoder = getincrementaldecoder("utf-8")("replace")
+
+    def eof_separator(self) -> str:
+        """避免补发的 DONE 与未换行的最后一帧粘在一起。"""
+        if not self._buffer:
+            return ""
+        return "\n" if self._buffer.endswith("\n") else "\n\n"
 
     def feed(self, chunk: str | bytes, *, final: bool = False) -> list[str]:
         if isinstance(chunk, bytes):
@@ -835,7 +944,8 @@ async def _retry_account(registry, ac, model, exc, tried, targets, allowed,
     failure = classify_failure(exc)
     caps = _platform_caps(model)
     if (
-        want_acc
+        payload.get("_wapi_single_send")
+        or want_acc
         or caps.account_bound
         or failure.failover == "none"
         or not budget.remaining
@@ -862,7 +972,12 @@ async def _retry_account(registry, ac, model, exc, tried, targets, allowed,
         if nxt is None:
             if not allow_inplace(failure, stream=stream):
                 return None, model
+            healthy = getattr(ac, "healthy", None)
+            if callable(healthy) and not healthy():
+                return None, model
             await asyncio.sleep(min(2 ** (budget.attempts - 1), 8))
+            if callable(healthy) and not healthy():
+                return None, model
             nxt = ac
     base.update(account_id=nxt.account["id"], account_name=nxt.account["name"],
                 provider=nxt.account["provider"])
@@ -873,9 +988,11 @@ def create_gateway_router(
     store: Store, registry: ProviderRegistry, logger: Logger
 ) -> APIRouter:
     router = _fresh_router()
+    registration_sync: asyncio.Task | None = None
 
     @router.get("/v1/models")
     async def list_models(request: Request):
+        nonlocal registration_sync
         key = _extract_api_key(request)
         row = await run_in_threadpool(store.find_key, key) if key else None
         if not key or not row:
@@ -888,9 +1005,25 @@ def create_gateway_router(
             return _error(401, "缺少或无效的 API Key", "authentication_error", reason="api_key_invalid")
         if not row.get("enabled"):
             return _error(403, "该 API Key 已被禁用", "permission_error", reason="key_forbidden")
-        if getattr(request.app.state, "auto_discover_models", False): await run_in_threadpool(_maybe_sync_models, store, registry, request)
-        catalog = await run_in_threadpool(registry.model_catalog)
-        _, allowed_models = _key_scope(row)
+        allowed_accs, allowed_models = _key_scope(row)
+        registering = (
+            getattr(request.app.state, "headless", False)
+            and request.headers.get("x-webai-catalog") == "registry"
+        )
+        if getattr(request.app.state, "auto_discover_models", False):
+            if registering:
+                # 同一服务只保留一个在途规则同步。超时后同步继续，各请求仍独立读取本地授权和账号状态。
+                if registration_sync is None or registration_sync.done():
+                    registration_sync = asyncio.create_task(
+                        run_in_threadpool(_maybe_sync_models, store, registry, request, rules_only=True)
+                    )
+                await asyncio.wait({registration_sync}, timeout=_REGISTRY_SYNC_WAIT_S)
+            else:
+                await run_in_threadpool(_maybe_sync_models, store, registry, request)
+        if registering:
+            catalog = await run_in_threadpool(registry.registration_catalog, allowed_accs)
+        else:
+            catalog = await run_in_threadpool(registry.model_catalog)
         if allowed_models:
             catalog = [
                 m
@@ -949,6 +1082,13 @@ def create_gateway_router(
 
         normalize_reasoning(payload)
         model = str(payload.get("model") or "").strip() or _default_model()
+        headless = getattr(getattr(request.scope.get("app"), "state", None), "headless", False)
+        # 部分宿主按供应商/模型传参。保留已经完整注册的同名模型，
+        # 仅解析本插件前缀，随后仍按实际模型检查 Key 授权。
+        if headless and model.startswith("webai2api/") and models_config.is_unknown_model(model):
+            model = model.removeprefix("webai2api/").strip()
+            if not model:
+                return _error(400, "缺少模型名", reason="invalid_request_error")
         # 选号、粘性指纹、适配器实际请求与记账必须使用同一个默认值。
         # 尤其 Anthropic 转换后含 model=""，适配器不能再各自回落默认。
         payload["model"] = model
@@ -958,7 +1098,13 @@ def create_gateway_router(
         payload["_wapi_key_id"] = key_row["id"]
         request_id = _request_id_from(request)
         payload["_wapi_request_id"] = request_id
-        payload["_wapi_attempt_budget"] = AttemptBudget()
+        # 策略只由本地运行模式决定，客户端不能在请求体中开启重放。
+        payload.pop("_wapi_attempt_reason", None)
+        if headless:
+            payload["_wapi_single_send"] = True
+        else:
+            payload.pop("_wapi_single_send", None)
+        payload["_wapi_attempt_budget"] = AttemptBudget(1 if headless else MAX_ACCOUNT_TRIES)
 
         allowed_accs, allowed_models = _key_scope(key_row)
         if not _model_scope_allows(model, allowed_models):
@@ -985,104 +1131,25 @@ def create_gateway_router(
                     _conv_key(payload, key_row["id"], ignore_assistant=True)
                 )
         try:
-            ac = (
-                registry.pick_by_id(want_acc)
-                if want_acc
-                else _pick_account(
-                    registry, str(model), allowed=allowed_accs or None,
+            # 插件的固定账号也必须经过目标平台的健康、冷却与额度检查。
+            # 单元素范围不会改选其它账号。桌面版保留原显式点名语义。
+            if want_acc and not headless:
+                ac = registry.pick_by_id(want_acc)
+                if ac is not None and callable(getattr(ac, "healthy", None)) and not ac.healthy():
+                    ac = None
+            else:
+                ac = _pick_account(
+                    registry, str(model), allowed={want_acc} if want_acc else allowed_accs or None,
                     prefer=sticky or None,
                 )
-            )
+        except ProviderDisabledError:
+            ac = None
         except Exception as exc:  # noqa: BLE001
             logger.error("选号失败: %s", exc)
             return _error(500, "内部错误：账号池异常", "internal_error", reason="pool_error")
         if ac is None:
-            if _all_busy(registry, str(model), allowed_accs or None):
-                return _error(
-                    409, "该账号正在处理另一条对话，请稍后重试",
-                    "upstream_error", reason="session_busy",
-                    headers=_model_headers(str(model)),
-                )
-            # 供应商平台级停用：pick() 对停用平台吞掉 ProviderDisabledError
-            # 返回 None 走到这里；先于冷却检查给出可行动的提示，避免误报
-            # 「账号都在冷却中」。x-account-id 显式点名（pick_by_id）不走
-            # pool_for_model，不受停用限制（专家逃生门）。
-            prov_now = infer_provider(model)
-            if prov_now in registry.disabled_providers():
-                disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
-                return _error(
-                    503, f"「{disp}」已在供应商处停用，可在面板重新开启",
-                    "unavailable", reason="provider_disabled",
-                )
-            cds = registry.cooldowns()
-            wait = max(cds.values()) if cds else 0
-            if wait:
-                # 冷却也可能是鉴权失效（40003/401）：全部冷却账号均为鉴权
-                # 失败时，必须提示重新登录，不能误报成「429 上游限流」。
-                try:
-                    accounts_now = list(registry.available())
-                except Exception:  # noqa: BLE001
-                    accounts_now = []
-                def _cool_left(x) -> int:
-                    fn = getattr(x, "cooldown_left", None)
-                    if callable(fn):
-                        try:
-                            return int(fn())
-                        except Exception:  # noqa: BLE001
-                            return 0
-                    return 0
-
-                cooling_now = [
-                    x for x in accounts_now
-                    if _cool_left(x) > 0
-                    and str((x.account or {}).get("provider") or "") == prov_now
-                ]
-                auth_only = bool(cooling_now) and all(
-                    getattr(x, "last_failure_reason", "") in
-                    {"upstream_auth", "account_banned"}
-                    for x in cooling_now
-                )
-                if auth_only:
-                    disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
-                    return _error(
-                        401,
-                        f"「{disp}」登录已失效，请在 Magpie 里重新登录该账号",
-                        "authentication_error", reason="account_unavailable",
-                    )
-                secs = int(wait)
-                hint = (
-                    f"约 {max(1, secs // 60)} 分钟后"
-                    if secs >= 60
-                    else f"约 {max(1, secs)} 秒后"
-                )
-                return _error(
-                    429,
-                    f"上游限流，账号冷却中，{hint}自动恢复；也可先换用其他模型",
-                    "rate_limit_error", reason="pool_cooling",
-                )
-            # 有账号但全部过期/停用：直接说“重新登录”，别让用户以为是没加油。
-            try:
-                owned = store.list_accounts(prov_now)
-            except Exception:  # noqa: BLE001
-                owned = []
-            if owned and not any(
-                int(a.get("enabled", 1) or 0) != 0
-                and (a.get("auth_token") or a.get("cookie"))
-                and (a.get("health") or "ok") != "expired"
-                for a in owned
-            ):
-                disp = PROVIDER_META.get(prov_now, (prov_now, ""))[0]
-                return _error(
-                    401,
-                    f"「{disp}」登录已失效或账号已停用，请在 Magpie 里重新登录该账号",
-                    "authentication_error", reason="account_unavailable",
-                )
-            msg = (
-                "该 Key 绑定的账号暂无可用，请检查账号状态"
-                if allowed_accs
-                else "没有可用的账号，请先在面板添加并启用账号"
-            )
-            return _error(503, msg, "unavailable", reason="no_account_available")
+            scope = {want_acc} if want_acc else allowed_accs
+            return await run_in_threadpool(_no_account_error, store, registry, model, scope)
 
         try:
             await run_in_threadpool(store.touch_key, key_row["id"])
@@ -1104,7 +1171,7 @@ def create_gateway_router(
             request_id=request_id,
         )
         budget = payload["_wapi_attempt_budget"]
-        targets = iter(_hop_targets(model, allowed_models)) if not want_acc else iter(())
+        targets = iter(()) if headless or want_acc else iter(_hop_targets(model, allowed_models))
         effective = model
 
         if not stream:
@@ -1171,17 +1238,14 @@ def create_gateway_router(
             p, c, t = _usage_tokens_from_openai(resp)
             if not p:
                 p = _estimate_prompt(payload)
-            if not c:
-                c = _estimate_completion(payload, _response_text(resp))
+            if not c and "completion_tokens" not in (resp.get("usage") or {}):
+                output = _response_text(resp)
+                if not headless or output.strip():
+                    c = _estimate_completion(payload, output)
             if not t:
                 t = p + c
-            # P0 埋点：上游正常结束但正文/思考/调用全空 → 记 empty_response，
-            # 攒「没输出」的发生率数据（客户端层已带弃会话重试，这里是重试仍空）
-            msg0 = (resp.get("choices") or [{}])[0].get("message") or {}
-            empty_hit = not (
-                (msg0.get("content") or "").strip()
-                or (msg0.get("reasoning_content") or "").strip()
-                or msg0.get("tool_calls")
+            empty_hit = not any(
+                _has_reply_output(ch.get("message") or {}) for ch in resp.get("choices") or []
             )
             try:
                 await run_in_threadpool(
@@ -1191,6 +1255,7 @@ def create_gateway_router(
                     total_tokens=t,
                     **base,
                     latency_ms=int((time.perf_counter() - started) * 1000),
+                    status="error:empty_response" if empty_hit else "ok",
                     error_code="empty_response" if empty_hit else "",
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1204,6 +1269,9 @@ def create_gateway_router(
                     await run_in_threadpool(catalog_sync.mark_model_smoke_passed, effective)
                 except Exception:  # noqa: BLE001
                     pass
+            if empty_hit and (headless or base["provider"] == "kimi"):
+                return _error(422, _empty_message(base["provider"]), "upstream_error", reason="empty_response",
+                              headers=_model_headers(model, effective))
             return JSONResponse(resp, headers=_model_headers(model, effective))
 
         # ── 流式 ──
@@ -1228,6 +1296,7 @@ def create_gateway_router(
         effective = base["model_effective"]
         ttft_ms = int((time.perf_counter() - t_pick) * 1000)
         if first_chunk is None:
+            empty_hit = isinstance(stream_last_exc, _EmptyReply)
             # 对齐非流式路径：全部账号失败也要记 usage_log，否则面板的
             # 流式失败统计整段缺失（2026-10-30 审计 P2-4）。
             # 记账失败不能吞掉友好错误响应（2026-11-02 复审补齐：这是
@@ -1235,17 +1304,20 @@ def create_gateway_router(
             try:
                 await run_in_threadpool(
                     store.log_usage,
-                    status=f"error:{type(stream_last_exc).__name__}"
+                    status="error:empty_response" if empty_hit else f"error:{type(stream_last_exc).__name__}"
                     if stream_last_exc
                     else "error:RuntimeError",
                     **base,
                     latency_ms=int((time.perf_counter() - t_pick) * 1000),
-                    error_code=_err_code(stream_last_exc)
+                    error_code="empty_response" if empty_hit else _err_code(stream_last_exc)
                     if stream_last_exc
                     else "all_accounts_failed",
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("流式全失败路径记账异常: %s", exc)
+            if empty_hit:
+                return _error(422, _empty_message(base["provider"]), "upstream_error", reason="empty_response",
+                              headers=_model_headers(model, effective))
             code, msg = (
                 _friendly_error(stream_last_exc)
                 if stream_last_exc
@@ -1261,7 +1333,8 @@ def create_gateway_router(
             prompt_t = completion_t = total_t = 0
             status = "ok"
             out_parts: list[str] = []
-            last_finish = ""
+            has_output = False
+            has_completion_usage = False
             stream_err = ""  # 流内错误块（前缀成功后无法重试）
             normal_eof = False
             aq: "asyncio.Queue" = asyncio.Queue()
@@ -1306,25 +1379,6 @@ def create_gateway_router(
             try:
                 while True:
                     item = await aq.get()
-                    if item is _DONE:
-                        normal_eof = True
-                        for event in sse_events.feed("", final=True):
-                            was_done = bool(guard.done_seen)
-                            guard.observe(event + "\n\n", final=False)
-                            body = event[5:].strip()
-                            if body == "[DONE]":
-                                continue
-                            try:
-                                obj = json.loads(body)
-                            except Exception:
-                                obj = None
-                            if isinstance(obj, dict) and obj.get("error") and not was_done:
-                                guard.mark_in_band_error()
-                                if not stream_err:
-                                    _apply_failure(registry, ac, RuntimeError(_error_of_event(event) or "上游流内错误"))
-                                    status = "error:upstream_stream"
-                                    stream_err = (_error_of_event(event) or "上游流内错误")[:120]
-                        break
                     if isinstance(item, tuple):
                         for event in sse_events.feed("", final=True):
                             guard.observe(event + "\n\n", final=False)
@@ -1333,18 +1387,31 @@ def create_gateway_router(
                             status = "error:post_done"
                             logger.warning("terminal.post_done_exception provider=%s model=%s", base["provider"], effective)
                             break
+                        if isinstance(item[1], _EmptyReply):
+                            status = "error:empty_response"
+                            for tail in guard.at_error(
+                                _empty_message(base["provider"]), reason="empty_response",
+                                request_id=request_id,
+                            ):
+                                yield tail
+                            break
                         status = f"error:{type(item[1]).__name__}"
                         logger.warning("流式请求失败 request_id=%s: %s", request_id, item[1])
                         _apply_failure(registry, ac, item[1])
                         failure = classify_failure(item[1])
+                        if failure.reason == "tool_required_error":
+                            status = "error:tool_required_error"
                         for tail in guard.at_error(
                             failure.template, reason=failure.reason,
                             request_id=request_id,
                         ):
                             yield tail
                         break
-                    line = item
-                    if line:
+                    normal_eof = item is _DONE
+                    line = "" if normal_eof else item
+                    if normal_eof:
+                        separator = sse_events.eof_separator()
+                    if line or normal_eof:
                         # 原始 chunk 交给跨块缓冲：bytes 由增量 UTF-8 解码器
                         # 解码（多字节字符跨 chunk 拆开时不得出现替换字符，
                         # 否则带内错误的分类词会被观察链路丢掉）。
@@ -1355,28 +1422,28 @@ def create_gateway_router(
                         # guard 接收原始 chunk，只有完整 SSE 事件才推进终止状态；
                         # 跨 chunk 的 data: [DO + NE] 必须在第二块拼成后才观察。
                         # 解析统计使用同一跨 chunk buffer，不能把半帧当坏 JSON。
-                        events = sse_events.feed(line)
+                        events = sse_events.feed(line, final=normal_eof)
                         for ev in events:
                             was_done = bool(guard.done_seen)
                             guard.observe(ev + "\n\n", final=False)
                             # 所有事件统一解析再分流。此前用 `"usage" in line`
                             # 子串预分流：正文/错误文案里带 "usage" 字样的块会
                             # 走错分支（2026-10-30 审计遗留，2026-11-02 修复）。
-                            body = ev[5:].strip()
-                            obj = None
-                            if body and body != "[DONE]":
-                                try:
-                                    obj = json.loads(body)
-                                except Exception:
-                                    obj = None
-                            if not isinstance(obj, dict):
+                            obj = _event_object(ev)
+                            if not obj:
                                 continue
                             # 流内（前缀成功之后）的错误块：不可重试（已在
                             # 下发），但必须记账并给账号冷却，不能当成功
                             if obj.get("error"):
-                                emsg = _error_of_event(ev) or "上游流内错误"
                                 guard.mark_in_band_error()
+                                if (not was_done and (headless or base["provider"] == "kimi")
+                                        and _is_empty_error(obj["error"])):
+                                    # 兼容模式将思考包装进 content，不能让它覆盖适配器的显式空响应。
+                                    if status == "ok":
+                                        status = "error:empty_response"
+                                    continue
                                 if not was_done:
+                                    emsg = _error_of_event(obj) or "上游流内错误"
                                     if not stream_err:
                                         _apply_failure(registry, ac, RuntimeError(emsg))
                                     status = "error:upstream_stream"
@@ -1384,30 +1451,26 @@ def create_gateway_router(
                                 logger.warning("流内上游错误块 request_id=%s", request_id)
                             u = obj.get("usage")
                             if isinstance(u, dict) and u:
+                                has_completion_usage |= "completion_tokens" in u
                                 prompt_t = int(u.get("prompt_tokens") or prompt_t)
                                 completion_t = int(
                                     u.get("completion_tokens") or completion_t
                                 )
                                 total_t = int(u.get("total_tokens") or total_t)
-                            else:
-                                # 攒输出文本，供上游不给 usage 时估算 completion
-                                #（正文与 reasoning_content 都要攒：思考同样是
-                                # 计费输出）；条数上限只约束内容攒积
-                                for ch in obj.get("choices") or []:
-                                    d = ch.get("delta") or {}
-                                    piece = (
-                                        d.get("content")
-                                        or d.get("reasoning_content")
-                                        or ""
-                                    )
+                            # usage 与 choices 可以在同一帧。计费文本和可见结果分别判断。
+                            if was_done:
+                                continue
+                            for ch in obj.get("choices") or []:
+                                d = ch.get("delta") or {}
+                                has_output = has_output or _has_reply_output(d)
+                                for piece in (d.get("content"), d.get("reasoning_content")):
                                     if piece and len(out_parts) < 200000:
                                         out_parts.append(str(piece))
-                                    if ch.get("finish_reason"):
-                                        last_finish = str(ch["finish_reason"])
+                    if normal_eof:
+                        for tail in guard.at_eof():
+                            yield separator + tail
+                        break
                     yield line
-                if normal_eof:
-                    for tail in guard.at_eof():
-                        yield tail
             except (asyncio.CancelledError, GeneratorExit):
                 # 客户端断开：通知上游线程停止拉取，避免继续消耗额度。
                 # 两条断开路径都要接：任务被取消时在 await 点抛 CancelledError；
@@ -1436,21 +1499,21 @@ def create_gateway_router(
                 # 上游没给 usage 时用估算兜底，保证面板/客户端都有数
                 if not prompt_t:
                     prompt_t = _estimate_prompt(payload)
-                if not completion_t:
-                    completion_t = _estimate_completion(payload, "".join(out_parts))
+                if not completion_t and not has_completion_usage:
+                    output = "".join(out_parts)
+                    if not headless or output.strip():
+                        completion_t = _estimate_completion(payload, output)
                 if not total_t:
                     total_t = prompt_t + completion_t
-                # P0 埋点：finish=stop 且全文/思考零字节 → empty_response
-                # （工具调用轮 finish=tool_calls 不算空；客户端层已带重试，
-                # 这里记的是「重试后仍空」）
                 if status == "error:upstream_stream":
                     err = stream_err[:120] or "upstream_stream"
+                elif status == "error:tool_required_error":
+                    err = "tool_required_error"
+                elif status == "error:empty_response" or (status == "ok" and not has_output):
+                    status = "error:empty_response"
+                    err = "empty_response"
                 elif status == "ok":
-                    err = (
-                        "empty_response"
-                        if (not out_parts and last_finish == "stop")
-                        else ""
-                    )
+                    err = ""
                 elif status == "cancelled":
                     err = "cancelled"
                 else:
@@ -1525,7 +1588,7 @@ def create_gateway_router(
             )
             return JSONResponse(status_code=status, content=content,
                                 headers={k: v for k, v in resp.headers.items()
-                                         if k.lower().startswith("x-")})
+                                         if k.lower().startswith("x-") or k.lower() == "retry-after"})
 
         # 同 OpenAI：无效/缺失 Key 优先 401 且完全不读 body；只有通过
         # 鉴权才安全提取模型与解析 JSON，超限回 413，不重复读取 body。
@@ -1662,7 +1725,11 @@ async def _stream_with_retry(
         before = budget.attempts
         try:
             it = ac.client.stream_chat_completion(payload)
-            prefix = await run_in_threadpool(_take_until_content, it)
+            strict = bool(payload.get("_wapi_single_send"))
+            if strict:
+                it = _require_stream_output(it)
+            prefix = await run_in_threadpool(_take_until_content, it, strict=strict,
+                                             provider=base.get("provider", ""))
             if prefix is None:
                 raise RuntimeError("上游未返回任何内容")
             _ensure_attempt_progress(
@@ -1683,6 +1750,11 @@ async def _stream_with_retry(
                         close()
                     except Exception:  # noqa: BLE001
                         pass
+            if isinstance(exc, _EmptyReply):
+                # 空响应已由适配器处理，保留实际尝试次数，不再重放工具或轮换账号。
+                _ensure_attempt_progress(ac, budget, classify_failure(last_exc).reason, before)
+                budget.update_usage(base)
+                return None, ac, base, exc
             last_exc = exc
             logger.warning(
                 "流式请求失败(账号 %s, 第%d次): %s",
@@ -1713,17 +1785,12 @@ async def _stream_with_retry(
 
 async def _iter_sse_lines(resp):
     """把上游流片段逐条泵成完整 SSE 事件行（不丢块、不留残片）。"""
-    buf = ""
+    events = _SSEEventBuffer()
     async for chunk in resp.body_iterator:
-        buf += chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.strip()
-            if line.startswith("data:"):
-                yield line
-    tail = buf.strip()
-    if tail.startswith("data:"):
-        yield tail
+        for line in events.feed(chunk):
+            yield line
+    for line in events.feed("", final=True):
+        yield line
 
 
 def _chunk_has_payload(line: str) -> bool:
@@ -1738,16 +1805,21 @@ def _chunk_has_payload(line: str) -> bool:
     return False
 
 
-def _event_has_payload(line: str) -> bool:
+def _event_object(line: str) -> dict:
     if not isinstance(line, str) or not line.startswith("data:"):
-        return False
+        return {}
     body = line[5:].strip()
     if not body or body == "[DONE]":
-        return False
+        return {}
     try:
         obj = json.loads(body)
     except Exception:
-        return False
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _event_has_payload(line: str | dict) -> bool:
+    obj = line if isinstance(line, dict) else _event_object(line)
     if obj.get("error"):
         return True
     for ch in obj.get("choices") or []:
@@ -1763,18 +1835,10 @@ def _event_has_payload(line: str) -> bool:
     return False
 
 
-def _error_of_event(line: str) -> str | None:
+def _error_of_event(line: str | dict) -> str | None:
     """提取 SSE 片段里适配器下发的带内上游错误（adapters 把上游异常转成
     data: {"error": ...} 块而非抛出，见各 client 的异常包装）。"""
-    if not isinstance(line, str) or not line.startswith("data:"):
-        return None
-    body = line[5:].strip()
-    if not body or body == "[DONE]":
-        return None
-    try:
-        obj = json.loads(body)
-    except Exception:
-        return None
+    obj = line if isinstance(line, dict) else _event_object(line)
     err = obj.get("error")
     if isinstance(err, dict) and err.get("message"):
         return str(err["message"])
@@ -1783,7 +1847,47 @@ def _error_of_event(line: str) -> str | None:
     return None
 
 
-def _take_until_content(it, limit: int = 200):
+def _require_stream_output(it):
+    """插件端先保留思考与心跳，收到正文后立即恢复原流直通。
+
+    仅在首个有效输出前按帧观察。不能先转发空的 finish 或 [DONE]，
+    否则客户端会先结束本轮，无法再显示 empty_response。
+    """
+    boundary = re.compile(rb"\r?\n\r?\n")
+    pending = bytearray()
+    try:
+        for part in it:
+            pending.extend(part if isinstance(part, bytes) else part.encode("utf-8"))
+            while match := boundary.search(pending):
+                raw = bytes(pending[:match.end()])
+                del pending[:match.end()]
+                for event in _split_sse_events(raw):
+                    obj = _event_object(event)
+                    choices = obj.get("choices") or []
+                    if obj.get("error") or any(_has_reply_output(c.get("delta") or {}) for c in choices):
+                        # 后续数据无需改写，包括与正文在同一块里的其他事件。
+                        yield raw + bytes(pending)
+                        yield from it
+                        return
+                    if event[5:].strip() == "[DONE]" or any(c.get("finish_reason") for c in choices):
+                        raise _EmptyReply()
+                yield raw
+        if pending:
+            # 兼容最后一个 data 事件未写双换行的本地适配器。
+            for event in _split_sse_events(bytes(pending)):
+                obj = _event_object(event)
+                if obj.get("error") or any(_has_reply_output(c.get("delta") or {})
+                                           for c in obj.get("choices") or []):
+                    yield bytes(pending)
+                    return
+        raise _EmptyReply()
+    finally:
+        close = getattr(it, "close", None)
+        if callable(close):
+            close()
+
+
+def _take_until_content(it, limit: int = 200, *, strict: bool = False, provider: str = ""):
     """消费生成器直到出现有内容的块，返回已消费的块列表。
 
     带内错误块（上游凭证失效/风控/限流等）直接抛出——2026-10-30 审计发现
@@ -1804,21 +1908,30 @@ def _take_until_content(it, limit: int = 200):
     seen = 0
     keepalives = 0
     while seen < limit and keepalives < _KEEPALIVE_BUDGET:
-        try:
-            line = next(it)
-        except StopIteration:
-            for event in events.feed("", final=True):
-                err = _error_of_event(event)
-                if err:
-                    raise RuntimeError(f"上游流内错误: {err}")
-            return prefix or None
-        complete = events.feed(line)
+        line = next(it, None)
+        complete = events.feed(line if line is not None else "", final=line is None)
+        has_payload = False
         for event in complete:
-            err = _error_of_event(event)
+            obj = _event_object(event)
+            if (strict or provider == "kimi") and _is_empty_error(obj.get("error")):
+                raise _EmptyReply()
+            err = _error_of_event(obj)
             if err:
                 raise RuntimeError(f"上游流内错误: {err}")
+            if strict:
+                if any(
+                    _has_reply_output(d) or d.get("reasoning_content")
+                    for ch in obj.get("choices") or [] if (d := ch.get("delta") or {})
+                ):
+                    # 一个块可能依次包含正文、终止和错误。交回原始块给 gen 按序处理。
+                    has_payload = True
+                    break
+            else:
+                has_payload = has_payload or _event_has_payload(obj)
+        if line is None:
+            return prefix or None
         prefix.append(line)
-        if any(_event_has_payload(event) for event in complete):
+        if has_payload:
             return prefix
         if line.startswith(b":" if isinstance(line, bytes) else ":"):
             keepalives += 1
@@ -1846,7 +1959,9 @@ class _ChainPrefix:
             close()
 
 
-def _maybe_sync_models(store: Store, registry: ProviderRegistry, request: Request | None = None) -> None:
+def _maybe_sync_models(
+    store: Store, registry: ProviderRegistry, request: Request | None = None, *, rules_only: bool = False
+) -> None:
     """Best-effort TTL-cached model sync; ``?refresh=1`` forces immediate refresh."""
     try:
         from . import catalog_sync
@@ -1858,6 +1973,13 @@ def _maybe_sync_models(store: Store, registry: ProviderRegistry, request: Reques
         use_default_remote = bool(
             request is not None and getattr(request.app.state, "remote_rules_default", False)
         )
+        if rules_only:
+            # Magpie 注册只同步纯数据规则，避免模型刷新探测任何 AI 账号。
+            from . import remote_catalog
+
+            if not models_config.load().get("catalog_empty"):
+                remote_catalog.sync_if_enabled(store, force=force, use_default=use_default_remote)
+            return
         catalog_sync.sync(
             store,
             registry,

@@ -194,6 +194,7 @@ def test_local_exits_keep_codes_and_add_reason(service, monkeypatch, kind, statu
         if kind == "disabled":
             h.disabled.add("deepseek")
         elif kind == "cooling":
+            h.reg.available()[0].account["provider"] = "deepseek"
             h.cds["a"] = 30
         elif kind == "expired":
             monkeypatch.setattr(h.store, "list_accounts", lambda *a: [{"enabled": 0, "health": "expired"}])

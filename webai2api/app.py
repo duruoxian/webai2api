@@ -218,6 +218,7 @@ def build_app(
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型发现器注册失败（不影响主流程）: %s", exc)
     login_mgr = LoginManager(store, registry, logger)
+    login_mgr.headless = headless
     app.state.login_mgr = login_mgr
     if internal_token:
         # Magpie 插件通过这个 key 访问 /v1；随机 token，仅存本地 DB。

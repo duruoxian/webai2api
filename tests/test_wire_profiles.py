@@ -1,4 +1,4 @@
-"""Frozen per-frame bytes plus offline comparisons with the unchanged clients.
+"""Frozen per-frame bytes plus offline comparisons with the provider clients.
 
 Fixtures are source-authored offline captures, not recordings of real sites.
 Legacy comparisons freeze time/uuid, replace event sources and usage functions,
@@ -56,7 +56,7 @@ CASE_IDS = [f"{path.parent.name}/{path.stem}:{number}" for path, number, _ in WI
 
 
 def legacy_frames(provider, case, monkeypatch):
-    """Capture unchanged SSE code using only synthetic in-memory upstream data."""
+    """Capture provider SSE frames using only synthetic in-memory upstream data."""
     monkeypatch.setattr(time, "time", lambda: CREATED)
     monkeypatch.setattr(uuid, "uuid4", lambda: FIXED_UUID)
     if provider == "deepseek":
@@ -91,9 +91,13 @@ def legacy_frames(provider, case, monkeypatch):
     client.logger = logging.getLogger("test.wire.offline")
     client._conv_cache = SimpleNamespace(delete_by_session_id=lambda _: None)
     text = "你好" if case == "text_finish" else ""
+    if provider == "kimi" and case == "usage":
+        # A truncated answer requires at least one visible character. Empty
+        # streams now have an explicit error terminal, covered separately.
+        text = "好"
     upstream = {
         "text": text, "reasoning": "", "__done__": True,
-        "finish_seen": case != "usage", "tool_calls": [copy.deepcopy(CALL)] if case == "tool_calls" else [],
+        "finish_seen": case not in ("usage", "empty_cut"), "tool_calls": [copy.deepcopy(CALL)] if case == "tool_calls" else [],
     }
     client._stream_events = lambda payload: iter([copy.deepcopy(upstream)])
     monkeypatch.setattr(module, "_usage", lambda *args, **kwargs: dict(USAGE))
@@ -136,11 +140,23 @@ def test_fixture_each_frame_matches_utf8_bytes(path, number, case):
     [entry for entry in WIRE_CASES if entry[2]["case"] in LEGACY_CASES],
     ids=[name for name, entry in zip(CASE_IDS, WIRE_CASES) if entry[2]["case"] in LEGACY_CASES],
 )
-def test_fixture_still_matches_unchanged_legacy_encoder(path, number, case, monkeypatch):
+def test_fixture_matches_provider_encoder(path, number, case, monkeypatch):
     actual = legacy_frames(case["profile"], case["case"], monkeypatch)
     assert len(actual) == len(case["expected_frames"]), f"{path}:{number} frame count"
     for index, (frame, expected) in enumerate(zip(actual, case["expected_frames"])):
         assert frame.encode("utf-8") == expected.encode("utf-8"), f"{path}:{number} legacy frame {index}"
+
+
+@pytest.mark.parametrize("case", ["empty_cut", "empty_finished"])
+def test_kimi_empty_stream_has_error_in_place_of_success(case, monkeypatch):
+    frames = legacy_frames("kimi", case, monkeypatch)
+    # Freeze the same role, usage and DONE bytes for both kinds of empty reply.
+    usage = next(c["expected_frames"] for _, _, c in WIRE_CASES
+                 if c["profile"] == "kimi" and c["case"] == "usage")
+    assert frames == [usage[0], usage[-3],
+                      'data: {"error": {"type": "upstream_error", "reason": "empty_response", '
+                      '"message": "Kimi 未返回正文或有效工具调用。请先核对已执行的操作，避免重复执行。"}}\n\n',
+                      "data: [DONE]\n\n"]
 
 
 @pytest.mark.parametrize("profile", PROFILES.values(), ids=PROFILES)

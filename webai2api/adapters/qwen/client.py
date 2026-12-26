@@ -23,6 +23,7 @@ from logging import Logger
 from urllib.parse import quote
 
 from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
+from ...errors import single_send_failure
 from ...tools import prompts as tool_prompts
 from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import QwenConfig
@@ -895,8 +896,10 @@ class QwenWebClient:
             if state["cancelled"].is_set():
                 raise _QwenCancelled()
             state["target"] = target
+        # 旧中继不识别单发限制，不可把这类请求发往兼容入口。
+        route = "single-chat" if body.get("single_send") else "chat"
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/chat",
+            f"http://127.0.0.1:{port}/{route}",
             data=json.dumps(dict(body, req_id=target[1]), ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json", "Accept": "text/event-stream",
                      "X-Relay-Token": self._relay_token()},
@@ -950,6 +953,7 @@ class QwenWebClient:
         tier = _qwen_tier(effort, model)
         mode = {"自动": "Auto", "思考": "Thinking", "快速": "Fast"}.get(tier, "Auto")
 
+        single = bool(payload.get("_wapi_single_send"))
         req_body = {
             "prompt": user_text,
             "system": system_text,
@@ -962,6 +966,8 @@ class QwenWebClient:
             "auto_search": bool(self.config.search_enabled),
             "base_url": self.config.base_url,
         }
+        if single:
+            req_body["single_send"] = True
         _wait = self._throttle_wait()
         if _wait > 0:
             for heartbeat in tool_bridge.keepalive_sleep(_wait):
@@ -1122,6 +1128,9 @@ class QwenWebClient:
                                 )
                                 cont_failed = True
                                 break
+                            if single:
+                                failure = single_send_failure(event)
+                                raise QwenError(f"{failure.reason} HTTP {failure.http_status}", failure.http_status)
                             self.logger.warning("Qwen 中继错误: %s", event)
                             msg = str(event.get("message") or "中继请求失败")
                             body = event.get("body")
@@ -1149,7 +1158,7 @@ class QwenWebClient:
                     except Exception:
                         pass
 
-                if saw_done or cont_failed or _cont_rounds >= MAX_AUTO_CONTINUATIONS:
+                if single or saw_done or cont_failed or _cont_rounds >= MAX_AUTO_CONTINUATIONS:
                     break
                 if not (
                     chat_id
@@ -1196,11 +1205,18 @@ class QwenWebClient:
             raise _QwenCancelled()
         text = base_text + round_shown
         reasoning = base_reasoning + round_reason_shown
-        if chat_id and self.config.session_cache_enabled:
+        if chat_id and self.config.session_cache_enabled and (
+            text.strip() or not payload.get("_wapi_single_send")
+        ):
             # assistant 塑形必须与客户端多轮回传形态一致（content=None +
             # tool_calls），否则工具轮指纹必失配、中继会话上下文断链
             # （2026-10-30 审计 QWEN-1，kimi/glm 早已是此形态）
-            calls = _parse_tool_calls(text, payload.get("tools") or [])
+            tools = _active_tools(payload)
+            calls = _parse_tool_calls(text, tools)
+            tool_bridge.validate_single_send_calls(
+                payload, tools, calls, truncated=not saw_done or finish_reason == "length",
+                invalid=bool(_QWEN_OPEN_LOOSE_RE.search(text)),
+            )
             asst = {
                 "role": "assistant",
                 "content": None if calls else text,
@@ -1272,7 +1288,7 @@ class QwenWebClient:
                 self.config.request_timeout,
             )
         except QwenError as exc:
-            if "401" not in str(exc):
+            if payload.get("_wapi_single_send") or "401" not in str(exc):
                 raise
             self.logger.info("Qwen 返回 401，尝试续期后重试")
             conn, resp = self._open_stream(
@@ -1289,6 +1305,9 @@ class QwenWebClient:
             for event in self._iter_events(resp):
                 if not rfilter.accept(event):
                     continue
+                if payload.get("_wapi_single_send") and (event.get("error") or event.get("success") is False):
+                    failure = single_send_failure(event)
+                    raise QwenError(f"{failure.reason} HTTP {failure.http_status}", failure.http_status)
                 cid = event.get("chat_id")
                 if isinstance(cid, str) and cid and cid != chat_id:
                     chat_id = cid
@@ -1306,8 +1325,15 @@ class QwenWebClient:
             except Exception:
                 pass
 
-        if chat_id and self.config.session_cache_enabled:
-            calls = _parse_tool_calls(text, payload.get("tools") or [])
+        if chat_id and self.config.session_cache_enabled and (
+            text.strip() or not payload.get("_wapi_single_send")
+        ):
+            tools = _active_tools(payload)
+            calls = _parse_tool_calls(text, tools)
+            tool_bridge.validate_single_send_calls(
+                payload, tools, calls,
+                invalid=bool(_QWEN_OPEN_LOOSE_RE.search(text)),
+            )
             asst = {
                 "role": "assistant",
                 "content": None if calls else text,
@@ -1377,6 +1403,7 @@ class QwenWebClient:
             raise QwenError("请求已取消", status_code=499) from None
 
     def _chat_completion(self, payload: dict) -> dict:
+        single = bool(payload.get("_wapi_single_send"))
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         tools = _active_tools(payload)
@@ -1415,7 +1442,7 @@ class QwenWebClient:
             )
             # not finish_seen 只保护「已见部分输出」的截断；完全零输出
             # （含首帧未到就断）弃会话重试（2026-11-01 复审）
-            if calls or visible.strip() or reasoning.strip():
+            if single or calls or visible.strip() or reasoning.strip():
                 break
             if attempt == 0:
                 self.logger.warning(
@@ -1426,6 +1453,10 @@ class QwenWebClient:
                 except Exception:
                     pass
 
+        tool_bridge.validate_single_send_calls(
+            payload, tools, calls, truncated=not finish_seen or finish_reason == "length",
+            invalid=bool(_QWEN_OPEN_LOOSE_RE.search(text)),
+        )
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
@@ -1442,7 +1473,7 @@ class QwenWebClient:
                         text, reasoning, calls = t2, r2, c2
                 except QwenError as exc:  # noqa: BLE001
                     self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
-        if not calls and tools and not text.strip() and reasoning.strip():
+        if not single and not calls and tools and not text.strip() and reasoning.strip():
             # P0 思考双通道：正文可见输出为空时才扫 reasoning 里的完整
             # <tool_call> 块——思考里的草稿调用绝不提取（shell 级误执行风险）
             rcalls = _parse_tool_calls(reasoning, tools, require_marker=True)
@@ -1483,8 +1514,8 @@ class QwenWebClient:
         content, reasoning = reasoning_bridge.finalize_reasoning(
             content,
             reasoning,
-            legacy=self.config.legacy_reasoning_in_content,
-            allow_promote=not tools,
+            legacy=not single and self.config.legacy_reasoning_in_content,
+            allow_promote=not single and not tools,
         )
         if not finish_seen:
             self.logger.warning(
@@ -1519,6 +1550,7 @@ class QwenWebClient:
             return  # Cancellation has no successful finish or [DONE].
 
     def _stream_chat_completion(self, payload: dict):
+        single = bool(payload.get("_wapi_single_send"))
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -1543,6 +1575,7 @@ class QwenWebClient:
         # tool_choice=required 强校验模式：不直播，解析失败先重试一次，
         # 再失败按明确错误返回（直播一段注定作废的正文没有意义）
         if forced:
+            truncated = False
             text = reasoning = ""
             try:
                 for ev in self._stream_events(payload):
@@ -1551,7 +1584,11 @@ class QwenWebClient:
                         yield ev
                         continue
                     text, reasoning = ev["text"], ev["reasoning"]
+                    if ev.get("__done__"):
+                        truncated = not ev.get("finish_seen", True) or ev.get("finish") == "length"
             except Exception as exc:  # noqa: BLE001
+                if single:
+                    raise
                 self.logger.warning("Qwen 流式请求失败: %s", exc)
                 err = {
                     "error": {"message": f"上游错误: {exc}", "type": "upstream_error"}
@@ -1560,6 +1597,7 @@ class QwenWebClient:
                 yield "data: [DONE]\n\n"
                 return
             calls = _parse_tool_calls(text, tools)
+            tool_bridge.validate_single_send_calls(payload, tools, calls, truncated=truncated)
             if not calls:
                 try:
                     text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
@@ -1585,7 +1623,7 @@ class QwenWebClient:
                     except QwenError as exc:  # noqa: BLE001
                         self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=not single and self.config.legacy_reasoning_in_content
             )
             out_r, out_c = rs.feed(reasoning, "")
             if out_r:
@@ -1638,8 +1676,8 @@ class QwenWebClient:
                 else None
             )
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content,
-                promote_empty=not tools,
+                legacy=not single and self.config.legacy_reasoning_in_content,
+                promote_empty=not single and not tools,
             )
             emitted_tail = ""
             visible_all = ""
@@ -1674,6 +1712,8 @@ class QwenWebClient:
                         ]
                         yield chunk({"content": out_c})
             except Exception as exc:  # noqa: BLE001
+                if single:
+                    raise
                 self.logger.warning("Qwen 流式请求失败: %s", exc)
                 err = {"error": {"message": f"上游错误: {exc}", "type": "upstream_error"}}
                 yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
@@ -1688,7 +1728,7 @@ class QwenWebClient:
                 if tools
                 else []
             )
-            if calls or visible_all.strip() or sent_reasoning.strip():
+            if single or calls or visible_all.strip() or sent_reasoning.strip():
                 # not finish_seen 只保护「已见部分输出」的截断（按 length
                 # 交付）；完全零输出（含首帧未到就断）弃会话重试
                 # （2026-11-01 复审）
@@ -1702,6 +1742,10 @@ class QwenWebClient:
                 except Exception:
                     pass
 
+        tool_bridge.validate_single_send_calls(
+            payload, tools, calls, truncated=not finish_seen or finish_reason == "length",
+            invalid=buf is not None and buf.opener_found,
+        )
         if calls:
             # 扣留器在无 opener（裸 JSON 兜底）时保守扣住末尾 max(opener)
             # 字节；calls 成立时这段是纯正文尾巴，先放行再发调用（对齐 GLM
@@ -1732,7 +1776,7 @@ class QwenWebClient:
 
         # P0 思考双通道：正文可见输出为空时才扫 reasoning 里的完整
         # <tool_call> 块——思考里的草稿调用绝不提取（shell 级误执行风险）
-        if tools and not calls and not visible_all.strip() and sent_reasoning:
+        if not single and tools and not calls and not visible_all.strip() and sent_reasoning:
             rcalls = tool_bridge.parse_tool_calls(
                 sent_reasoning,
                 tools,

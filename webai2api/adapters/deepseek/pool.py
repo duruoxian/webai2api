@@ -18,7 +18,10 @@ from logging import Logger
 
 from ...store import Store
 from ...paths import user_data_dir
-from ..base import account_ready, AccountClient as BaseAccountClient, dispose_client
+from ..base import (
+    AccountClient as BaseAccountClient, AccountCooldown, account_enabled, account_ready,
+    dispose_client,
+)
 from . import config as ds_config
 from .services.deepseek_client import DeepSeekWebClient
 
@@ -160,7 +163,7 @@ class AccountClient(BaseAccountClient):
         self, seconds: int = COOLDOWN_SECONDS, exc: Exception | None = None
     ) -> None:
         if exc is not None and _is_banned_exc(exc):
-            self.cooldown_until = time.time() + BAN_COOLDOWN_SECONDS
+            self._extend_cooldown(BAN_COOLDOWN_SECONDS, "account_banned")
             return
         super().mark_bad(seconds=seconds, exc=exc)
 
@@ -171,6 +174,7 @@ class ClientPool:
         self.logger = logger
         self._lock = threading.Lock()
         self._clients: dict[str, AccountClient] = {}
+        self._cooldowns: dict[str, AccountCooldown] = {}
         self._rr = 0
         self._last_sync = 0.0
 
@@ -185,8 +189,12 @@ class ClientPool:
             return
         self._last_sync = now
 
-        accounts = self.store.list_accounts(PROVIDER)
-        want = {a["id"] for a in accounts if a.get("enabled")}
+        rows = self.store.list_accounts(PROVIDER)
+        # 全量刷新或暂时停用也不能绕过截止时间；仅删除账号时丢弃计时。
+        for aid in self._cooldowns.keys() - {a["id"] for a in rows}:
+            del self._cooldowns[aid]
+        accounts = [a for a in rows if account_enabled(a)]
+        want = {a["id"] for a in accounts}
         for aid in list(self._clients.keys()):
             if aid not in want:
                 # 停用/删除的账号同样走 dispose（W-DS-2）：只 pop 会让
@@ -198,8 +206,6 @@ class ClientPool:
                     except Exception as exc:  # noqa: BLE001
                         self.logger.warning("释放旧客户端失败（%s）: %s", aid, exc)
         for a in accounts:
-            if not a.get("enabled"):
-                continue
             cached = self._clients.get(a["id"])
             if (
                 cached
@@ -216,15 +222,18 @@ class ClientPool:
                 cfg = build_config(self.store, a)
                 client = DeepSeekWebClient(config=cfg, logger=self.logger)
                 old = self._clients.get(a["id"])
-                ac = AccountClient(a, client, cfg, store=self.store)
+                cooldown = self._cooldowns.setdefault(a["id"], AccountCooldown())
+                ac = AccountClient(a, client, cfg, store=self.store, cooldown=cooldown)
                 if old:
-                    # 保留封禁长冷却与限流计数（重建不清冷却）
-                    ac.cooldown_until = old.cooldown_until
-                    ac.rate_hits = old.rate_hits
                     dispose_client(old.client)
                 self._clients[a["id"]] = ac
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("账号 %s 初始化失败: %s", a.get("name"), exc)
+
+    def invalidate_accounts(self) -> None:
+        """跳过下一次增量同步的五秒缓存，不清空客户端。"""
+        with self._lock:
+            self._last_sync = 0.0
 
     def refresh(self) -> None:
         with self._lock:
@@ -254,48 +263,25 @@ class ClientPool:
         allowed: set[str] | None = None,
         prefer: str | None = None,
     ) -> AccountClient | None:
-        """轮询选一个"健康"的可用账号，可排除 / 限定账号范围 / 优先指定。
-
-        全部处于冷却时，只有冷却快结束（≤45 秒）才勉强放行。
-        """
+        """只在冷却已结束的账号中轮询，指定偏好也不能提前放行。"""
         exclude = exclude or set()
         with self._lock:
             self._sync()
-            def enabled(c) -> bool:
-                return int(c.account.get("enabled", 1) or 0) != 0
-
             items = [
                 c
                 for c in self._clients.values()
                 if c.account["id"] not in exclude
                 and c.healthy()
-                and enabled(c)
-                and (c.account.get("health") or "ok") != "expired"
+                and account_enabled(c.account)
                 and account_ready(c.account)
                 and not c.daily_exhausted()
             ]
-            if not items:
-                cooling = [
-                    c
-                    for c in self._clients.values()
-                    if c.account["id"] not in exclude
-                    and enabled(c)
-                    and (c.account.get("health") or "ok") != "expired"
-                    and account_ready(c.account)
-                    and not c.daily_exhausted()
-                ]
-                items = [c for c in cooling if c.cooldown_left() <= 45]
             if allowed:
                 items = [c for c in items if c.account["id"] in allowed]
             if not items:
                 return None
-            # 两级选号：health=error/expired 的账号不参与轮询、只作兜底
-            # （与 base 池同款，见 base.py 注释）
-            good = [
-                c
-                for c in items
-                if (c.account.get("health") or "ok") not in ("error", "expired")
-            ]
+            # 与通用池一致，只有普通 error 可以兜底。
+            good = [c for c in items if c.account.get("health") != "error"]
             if good:
                 items = good
             if prefer:
@@ -315,9 +301,9 @@ class ClientPool:
         with self._lock:
             self._sync()
             return {
-                aid: c.cooldown_left()
+                aid: left
                 for aid, c in self._clients.items()
-                if c.cooldown_left() > 0
+                if (left := c.cooldown_left()) > 0
             }
 
     def pick_by_id(self, account_id: str) -> AccountClient | None:

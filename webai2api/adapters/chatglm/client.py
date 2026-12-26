@@ -21,6 +21,7 @@ from logging import Logger
 
 from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
 from ... import models_config
+from ...errors import single_send_failure
 from ...tools import prompts as tool_prompts
 from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import GlmConfig
@@ -1220,6 +1221,11 @@ class ChatGlmWebClient:
                 saw_any_event = True
                 if not isinstance(event, dict):
                     continue
+                if payload.get("_wapi_single_send") and (
+                    event.get("error") or event.get("status") in ("failed", "error")
+                ):
+                    failure = single_send_failure(event)
+                    raise GlmError(f"{failure.reason} HTTP {failure.http_status}", failure.http_status)
                 if event.get("conversation_id"):
                     conv_id = event["conversation_id"]
                 if isinstance(event.get("parts"), list):
@@ -1257,7 +1263,7 @@ class ChatGlmWebClient:
                     # 2026-11-01 审计 K-5）。连接建立阶段异常不在此列。
                     # 首帧未到就断是网络错误（换号可救），照旧上抛——吞掉
                     # 会变成空消息+finish=length（2026-11-01 复审）。
-                    if not saw_any_event:
+                    if not saw_any_event or payload.get("_wapi_single_send"):
                         raise
                     self.logger.warning("上游读流中断（当作断流，尝试自动续写）: %s", exc)
             finally:
@@ -1277,6 +1283,7 @@ class ChatGlmWebClient:
             _cont_rounds = 0
             while (
                 not saw_finish
+                and not payload.get("_wapi_single_send")
                 and _cont_rounds < MAX_AUTO_CONTINUATIONS
                 and conv_id
                 and (acc.text or acc.reasoning or acc.tool_calls)
@@ -1379,9 +1386,15 @@ class ChatGlmWebClient:
         if conv_id:
             if dropped_names:
                 self._remember_dropped(conv_id, dropped_names)
-            if self.config.session_cache_enabled:
+            if self.config.session_cache_enabled and (
+                text.strip() or all_calls or not payload.get("_wapi_single_send")
+            ):
                 # store key 与客户端多轮回传的查询 key 一致（含本轮 assistant 指纹）
                 calls = all_calls or _parse_tool_calls(text, tools)
+                tool_bridge.validate_single_send_calls(
+                    payload, tools, calls, truncated=not saw_finish,
+                    invalid=bool(dropped_names) or self._has_tool_marker(text),
+                )
                 # store 锚点对齐交付侧的「思考顶正文」：正文空而答案在思考
                 # 里时，客户端回传的 assistant.content 是思考文本，锚的还是
                 # 空 text 会让指纹必 miss、每轮新建上游会话（镜像 kimi
@@ -1403,7 +1416,7 @@ class ChatGlmWebClient:
                     conv_id,
                     used_tokens=_estimate_tokens(text) + _estimate_tokens(reasoning),
                 )
-            elif self.config.delete_conversation:
+            elif not self.config.session_cache_enabled and self.config.delete_conversation:
                 self._delete_conversation(
                     conv_id, token, assistant_id=self._assistant_id(model)
                 )
@@ -1687,6 +1700,7 @@ class ChatGlmWebClient:
         return (t2, r2, c2) if (c2 or t2.strip()) else None
 
     def chat_completion(self, payload: dict) -> dict:
+        single = bool(payload.get("_wapi_single_send"))
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         text = reasoning = ""
@@ -1714,7 +1728,7 @@ class ChatGlmWebClient:
                 if ev.get("__done__"):
                     finish_seen = bool(ev.get("finish_seen", True))
                     conv_id = str(ev.get("conv_id") or "")
-            if text.strip() or reasoning.strip() or native or not finish_seen:
+            if single or text.strip() or reasoning.strip() or native or not finish_seen:
                 break
             if attempt == 0:
                 self.logger.warning(
@@ -1733,13 +1747,17 @@ class ChatGlmWebClient:
         if payload.get("tool_choice") == "none":
             tools = []
         calls = native or (_parse_tool_calls(text, tools) if tools else [])
+        tool_bridge.validate_single_send_calls(
+            payload, tools, calls, truncated=not finish_seen,
+            invalid=bool(dropped) or self._has_tool_marker(text),
+        )
         if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
         # 清单外工具名自愈：模型写了调用但名字不在声明清单（实测高发：
         # 平台原生的 edit_image / execute_sandbox_code / open / finish）。
         # 原生调用被白名单挡掉时 dropped 非空；正文标记写成错名走 stray。
         # 只输出思考、什么都没产出时再催一次，绝不让思考顶成正文。
-        if not calls and tools:
+        if not single and not calls and tools:
             fixed = None
             if dropped:
                 fixed = self._invalid_tool_retry(payload, tools, dropped, text)
@@ -1758,7 +1776,7 @@ class ChatGlmWebClient:
             if fixed:
                 text, reasoning, calls = fixed
         # 「好的，马上继续」这类计划性正文同样是死轮：催一次真实工具调用。
-        if tools and not calls and _looks_like_preamble(text):
+        if not single and tools and not calls and _looks_like_preamble(text):
             fixed = self._preamble_retry(payload, tools, text)
             if fixed:
                 text, reasoning, calls = fixed
@@ -1803,12 +1821,12 @@ class ChatGlmWebClient:
         content, reasoning = reasoning_bridge.finalize_reasoning(
             _strip_tool_block(_dedup_repeated(text)),
             reasoning,
-            legacy=self.config.legacy_reasoning_in_content,
+            legacy=not single and self.config.legacy_reasoning_in_content,
             # 平台已发 finish（模型认为本轮完成）时，思考里就是最终答案：
             # 与无工具轮同口径补成正文，避免答案只藏在思考通道里。
-            allow_promote=(not tools) or platform_finish,
+            allow_promote=not single and (not tools or platform_finish),
         )
-        if tools and not content.strip() and not calls:
+        if not single and tools and not content.strip() and not calls:
             content = EMPTY_TURN_NOTICE
         if not finish_seen:
             self.logger.warning(
@@ -1835,6 +1853,7 @@ class ChatGlmWebClient:
         }
 
     def stream_chat_completion(self, payload: dict):
+        single = bool(payload.get("_wapi_single_send"))
         model = payload.get("model") or self.config.default_model
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -1862,6 +1881,7 @@ class ChatGlmWebClient:
         if forced:
             text = reasoning = ""
             native: list = []
+            finish_seen = True
             try:
                 for ev in self._stream_events(payload):
                     if isinstance(ev, str):
@@ -1870,7 +1890,11 @@ class ChatGlmWebClient:
                         continue
                     text, reasoning = ev["text"], ev["reasoning"]
                     native = ev.get("tool_calls") or native
+                    if ev.get("__done__"):
+                        finish_seen = bool(ev.get("finish_seen", True))
             except Exception as exc:  # noqa: BLE001
+                if single:
+                    raise
                 self.logger.warning("智谱流式请求失败: %s", exc)
                 err = {
                     "error": {"message": f"上游错误: {exc}", "type": "upstream_error"}
@@ -1879,6 +1903,9 @@ class ChatGlmWebClient:
                 yield "data: [DONE]\n\n"
                 return
             calls = native or _parse_tool_calls(text, payload.get("tools"))
+            tool_bridge.validate_single_send_calls(
+                payload, payload["tools"], calls, truncated=not finish_seen,
+            )
             if not calls:
                 try:
                     text, reasoning, calls = self._forced_retry(
@@ -1907,7 +1934,7 @@ class ChatGlmWebClient:
                     except GlmError as exc:  # noqa: BLE001
                         self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=not single and self.config.legacy_reasoning_in_content
             )
             out_r, out_c = rs.feed(reasoning, "")
             if out_r:
@@ -1960,8 +1987,8 @@ class ChatGlmWebClient:
                 else None
             )
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content,
-                promote_empty=not has_tools,
+                legacy=not single and self.config.legacy_reasoning_in_content,
+                promote_empty=not single and not has_tools,
             )
             sent_text = ""
             sent_reasoning = ""
@@ -2004,6 +2031,8 @@ class ChatGlmWebClient:
                         content_sent = True
                         yield chunk({"content": out_c})
             except Exception as exc:  # noqa: BLE001
+                if single:
+                    raise
                 self.logger.warning("智谱流式请求失败: %s", exc)
                 err = {"error": {"message": f"上游错误: {exc}", "type": "upstream_error"}}
                 yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
@@ -2012,9 +2041,13 @@ class ChatGlmWebClient:
 
             if has_tools:
                 calls = native or _parse_tool_calls(buf.text, payload.get("tools"))
+                tool_bridge.validate_single_send_calls(
+                    payload, payload["tools"], calls, truncated=not finish_seen,
+                    invalid=bool(dropped) or buf.opener_found or self._has_tool_marker(buf.text),
+                )
                 # 清单外工具名自愈：平台原生被挡 → dropped；正文写错名 → stray。
                 # 原生调用即使已经吐过解释文字也重试——模型本意就是调工具。
-                if not calls:
+                if not single and not calls:
                     fixed = None
                     if dropped:
                         fixed = self._invalid_tool_retry(
@@ -2039,7 +2072,7 @@ class ChatGlmWebClient:
                             content_sent = True
                             yield chunk({"content": _strip_tool_block(rtxt)})
                 # 「好的，马上继续」这类计划性正文：催一次真实工具调用
-                if not calls and _looks_like_preamble(sent_text):
+                if not single and not calls and _looks_like_preamble(sent_text):
                     fixed = self._preamble_retry(
                         payload, payload.get("tools") or [], sent_text
                     )
@@ -2106,7 +2139,7 @@ class ChatGlmWebClient:
                     emitted_any = True
                     content_sent = True
                     yield chunk({"content": out_c})
-            if (has_tools and platform_finish and not sent_text.strip()
+            if (not single and has_tools and platform_finish and not sent_text.strip()
                     and sent_reasoning.strip()):
                 # 平台已声明完成、正文为空、答案全在思考：收尾补发为正文
                 rs.enable_promote_empty()
@@ -2118,11 +2151,11 @@ class ChatGlmWebClient:
                 emitted_any = True
                 content_sent = True
                 yield chunk({"content": out_c})
-            if has_tools and not content_sent:
+            if not single and has_tools and not content_sent:
                 # 自愈也没救回：给一句可读结论，别让客户端收到一个空轮
                 content_sent = True
                 yield chunk({"content": EMPTY_TURN_NOTICE})
-            if emitted_any or not finish_seen:
+            if single or emitted_any or not finish_seen:
                 break
             if attempt == 0:
                 self.logger.warning(

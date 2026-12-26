@@ -55,6 +55,7 @@ def _helper_kwargs() -> dict:
 
 
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_LOGIN_LIFETIME_SECONDS = 30 * 60
 
 
 import re
@@ -126,6 +127,14 @@ def _cleanup_paths(acc_id: str) -> tuple[list[Path], list[Path]]:
     return dirs, files
 
 
+def account_block_reason(account: dict) -> str:
+    """只看本地明确记录的不可用原因，未标记时无法推断登录有效期。"""
+    health = str(account.get("health") or "").strip().lower()
+    if health in ("expired", "keys_lost"):
+        return health
+    return "" if int(account.get("enabled", 1) or 0) else "disabled"
+
+
 class LoginManager:
     def __init__(
         self,
@@ -139,6 +148,7 @@ class LoginManager:
         self.registry = registry
         self.logger = logger
         self.auto_discover = bool(auto_discover)
+        self.headless = False
         self._lock = threading.Lock()
         # 串行化同一管理器里的启动/删除，防止清理期间又拉起助手。
         self._operation_lock = threading.RLock()
@@ -163,6 +173,9 @@ class LoginManager:
                 write_state(acc_id, "error", "登录窗口已关闭，请重试")
                 st = read_state(acc_id)
                 status = str(st.get("status") or "")
+        # 插件在确认登录结果时才同步本地缓存，轮询不重建客户端池。
+        if self.headless:
+            return st
         if status == "success" and acc_id not in self._applied_success:
             self._applied_success.add(acc_id)
             threading.Thread(target=self._refresh_async, args=(acc_id,), daemon=True).start()
@@ -254,16 +267,25 @@ class LoginManager:
         就绪判据统一走 `credential_mode.account_ready`：profile 模式
         （元宝 state-only）没有 auth_token 也能认领（§7.5）。
         """
-        if not self._ready_account(acc_id):
-            return False
-        if read_state(acc_id).get("status") != "success":
+        with self._operation_lock:
+            acc = self._ready_account(acc_id)
+            return bool(acc and self._claim_ready(acc, allow_repeat=True))
+
+    def _claim_ready(self, acc: dict, *, allow_repeat: bool) -> bool:
+        """调用方持有操作锁。历史 success 文件不能覆盖此后记录的停用或过期。"""
+        acc_id = str(acc.get("id") or "")
+        if not acc_id or account_block_reason(acc) or read_state(acc_id).get("status") != "success":
             return False
         marker = state_path(acc_id).with_suffix(".claimed")
         try:
-            if not marker.exists():
-                marker.write_text("1", encoding="utf-8")
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            return allow_repeat
         except OSError:
             return False
+        if self.headless:
+            # 下一次正常请求会同步目标池。这里不创建客户端、不触发网络访问。
+            self.registry.invalidate_accounts(acc["provider"])
         return True
 
     def is_pending(self, acc_id: str) -> bool:
@@ -281,32 +303,38 @@ class LoginManager:
         # sidecar 重启会丢失句柄，但助手仍可独立运行 30 分钟。只保护该
         # 生命周期内的状态文件，不让遗弃的 waiting 占位账号永久留在池中。
         try:
-            return time.time() - state_path(acc_id).stat().st_mtime < 30 * 60
+            return time.time() - state_path(acc_id).stat().st_mtime < _LOGIN_LIFETIME_SECONDS
         except OSError:
             return False
 
-    def pending(self, platform: str) -> str:
+    def pending(self, platform: str, session: str = "") -> str:
         """已经登录成功、但还没被 Magpie 认领的账号。
 
         Magpie 的等待窗口提前关闭时，登录窗口仍然开着、凭证照样入库；
         用户完成后再次点登录，直接把这次登录的结果交回去，不必重登。
         """
-        for acc in self.store.list_accounts(platform):
-            acc_id = str(acc.get("id") or "")
-            if not acc_id:
-                continue
-            if not credential_mode.account_ready(acc):
-                continue
-            if read_state(acc_id).get("status") != "success":
-                continue
-            marker = state_path(acc_id).with_suffix(".claimed")
-            if marker.exists():
-                continue
-            try:
-                marker.write_text("1", encoding="utf-8")
-            except Exception:  # noqa: BLE001
-                continue
-            return acc_id
+        with self._operation_lock:
+            # 重启恢复只认本次登录。旧版客户端和再次点击登录只能取最近
+            # 一个登录窗口生命周期内的结果，避免几天前的成功记录冒充新登录。
+            if session:
+                acc = self._ready_account(session)
+                candidates = [acc] if acc and acc["provider"] == platform else []
+            else:
+                candidates = self.store.list_accounts(platform)
+            recent = []
+            for acc in candidates:
+                if account_block_reason(acc) or not credential_mode.account_ready(acc):
+                    continue
+                try:
+                    path = state_path(acc["id"])
+                    if not path.with_suffix(".claimed").exists():
+                        recent.append((path.stat().st_mtime, acc))
+                except (OSError, ValueError):
+                    continue
+            cutoff = time.time() - _LOGIN_LIFETIME_SECONDS
+            for completed, acc in sorted(recent, key=lambda pair: pair[0], reverse=True):
+                if completed >= cutoff and self._claim_ready(acc, allow_repeat=False):
+                    return acc["id"]
         return ""
 
     def active(self, platform: str) -> str:

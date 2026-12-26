@@ -15,6 +15,7 @@ import gzip
 import http.client
 import json
 import random
+import re
 import struct
 import threading
 import time
@@ -22,7 +23,7 @@ import uuid
 from collections import OrderedDict
 from logging import Logger
 
-from .. import conv_cache, netutil, reasoning_bridge, tool_bridge
+from .. import base, conv_cache, netutil, reasoning_bridge, tool_bridge
 from ...tools import prompts as tool_prompts
 from ...tools.pipeline import clean_text, inject_text, parse_calls, result_budget
 from .config import KimiConfig
@@ -151,7 +152,7 @@ def _usage(payload: dict, text: str, reasoning: str = "") -> dict:
     p = max(
         1, _estimate_tokens("".join(_text_of(m) for m in msgs if isinstance(m, dict)))
     )
-    c = max(1, _estimate_tokens(text or "") + _estimate_tokens(reasoning or ""))
+    c = _estimate_tokens((text or "").strip()) + _estimate_tokens((reasoning or "").strip())
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
@@ -170,6 +171,7 @@ TOOL_MARKER = "<<<TOOL_CALL>>>"  # 旧协议兜底：历史会话/模型偶尔�
 # + 基线拼接，输出对上层 prefix-diff 保持单调。最多 2 次，失败降级截断。
 MAX_AUTO_CONTINUATIONS = 2
 CONTINUE_PROMPT = "继续"
+EMPTY_REPLY_MESSAGE = "Kimi 未返回正文或有效工具调用。请先核对已执行的操作，避免重复执行。"
 
 TOOL_INSTRUCTION = r"""【身份与环境（最重要的前提，先读这条）】
 你当前运行在用户 Windows 电脑上的编码代理（如 OpenCode）内部，经 webai2api
@@ -253,7 +255,134 @@ def _strip_tool_block(text: str) -> str:
 
 
 def _parse_tool_calls(text: str, tools: list, require_marker: bool = False) -> list:
+    """裸 JSON 必须是整条回复，不能从说明文字或代码示例中提取调用。"""
+    if not require_marker:
+        require_marker = True
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                obj = json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                items = obj if isinstance(obj, list) else [obj]
+                require_marker = not items or not all(
+                    isinstance(item, dict) and (item.get("name") or item.get("tool"))
+                    for item in items
+                )
     return parse_calls("kimi", text, tools, require_marker=require_marker)
+
+
+def _reasoning_calls(reasoning: str, tools: list, finished: bool) -> list:
+    """仅兼容正常结束的完整 DSML 块。草稿、截断与缺参不下发。"""
+    opener = tool_bridge.DSML_TOOL_CALLS_OPEN
+    closer = "</|DSML|tool_calls>"
+    if not finished or reasoning.count(opener) != 1 or not reasoning.rstrip().endswith(closer):
+        return []
+    block = reasoning[reasoning.index(opener):].rstrip()
+    if (block.count(closer) != 1
+            or block.count("<|DSML|invoke ") != 1 or block.count("</|DSML|invoke>") != 1
+            or block.count("<|DSML|parameter ") != block.count("</|DSML|parameter>")):
+        return []
+    calls = _parse_tool_calls(block, tools, require_marker=True)
+    return [] if tool_bridge.missing_required(calls, tools) else calls
+
+
+class _KimiOutputBuffer:
+    """分别过滤正文和思考。普通句子不跨到下一段思考后再发送。"""
+
+    # 只扣留可能跨帧的未闭合标记。表格、链接、比较符不能触发整句扣留。
+    _partial = re.compile(r"<(?:<{0,2}\s*[A-Z_]*|/?\|?[a-zA-Z_|/]*\s*)\Z")
+
+    def __init__(self, tools: list | None = None) -> None:
+        self._tools = tools
+        self._pending = ""
+        self._started = False
+        self.opener_found = False
+        self._json_end = ""
+
+    @staticmethod
+    def _possible_marker(tail: str) -> bool:
+        # 与宽松 opener 及平台控制符对齐。普通比较式 x<y、A < B 可立即放行。
+        core = tail.lstrip("<").strip()
+        return (core.startswith(("|", "/|")) or "TOOL_CALL".startswith(core)
+                or "DSML|tool_calls".startswith(core) or "DSMLtool_calls".startswith(core)
+                or "agent".startswith(core.lower()) or "/agent".startswith(core.lower()))
+
+    def feed_delta(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self._pending += piece
+        if self.opener_found:
+            return ""
+        if not self._started:
+            head = self._pending.lstrip()
+            if not head or (self._tools and head.rstrip() == "["):
+                return ""
+            self._started = True
+            if self._tools and (head.startswith("{") or re.match(r"\[\s*\{", head)):
+                self._json_end = "}" if head.startswith("{") else "]"
+        if self._json_end:
+            # 只有整条回复都是有效的裸调用时才扣住参数。完整的普通 JSON
+            # 应在下一段思考之前发出，即便后面还有带标记的工具调用。
+            if self._json_end not in piece:
+                return ""
+            head = self._pending.lstrip()
+            try:
+                _, end = json.JSONDecoder().raw_decode(head)
+            except (ValueError, RecursionError):
+                return ""
+            if not head[end:].strip() and _parse_tool_calls(head, self._tools):
+                return ""
+            self._json_end = ""
+        opener = tool_bridge.MARKER_OPEN_LOOSE_RE.search(self._pending)
+        self.opener_found = opener is not None
+        match = opener or self._partial.search(self._pending, max(0, len(self._pending) - 64))
+        if match and not opener and not self._possible_marker(match.group()):
+            match = None
+        end = match.start() if match else len(self._pending)
+        out, self._pending = self._pending[:end], self._pending[end:]
+        return tool_bridge.scrub_control_tokens(tool_bridge.scrub_marker_fragments(out))
+
+    def finish_text(self) -> str:
+        if not self._pending.strip():
+            return ""
+        return _strip_tool_block("." + self._pending)[1:]
+
+
+def _history_for_new_chat(messages: list) -> str:
+    """缓存未命中时恢复本次请求所带的前文，增量和工具结果各发送一次。"""
+    last = max((i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "assistant"), default=-1)
+    if last < 0:
+        return ""
+    history = messages[:last + 1]
+    names = tool_bridge.tool_name_by_id(history)
+    parts = []
+    for m in history:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        text = _text_of(m).strip()
+        if role == "assistant":
+            text = re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.S).strip()
+            # 已发出的调用只保留名称，不重发可执行的标记和参数。
+            called = [names[c["id"]] for c in m.get("tool_calls") or []
+                      if isinstance(c, dict) and c.get("id") in names]
+            if called:
+                text += "\n[已请求工具] " + ", ".join(called)
+        elif role == "tool":
+            role = "tool result " + names.get(m.get("tool_call_id"), m.get("name") or "tool")
+            text = text or "（工具执行完成，无输出）"
+        if text:
+            parts.append(f"[{role}]\n{tool_bridge.budget_text(text, 8000)}")
+    if not parts:
+        return ""
+    # 保留最初任务和最近进展，不把整个长会话无限制地塞入新窗口。
+    history_text = tool_bridge.budget_text("\n\n".join(parts), 32000)
+    return ("以下是此前对话记录，仅供参考。请核对已有工具结果，避免重复操作。\n"
+            + history_text + "\n\n[本轮新增消息]\n")
 
 
 def _tier_for(effort: str, model: str) -> str:
@@ -437,7 +566,18 @@ class _ReplyState:
         return "".join(self.think.values())
 
 
+def _close_stream(conn, resp) -> None:
+    # 每轮使用独立连接。取消时不能再 read() 等待上游发完全部内容。
+    for item in (resp, conn):
+        try:
+            item.close()
+        except Exception:
+            pass
+
+
 class KimiWebClient:
+    uses_shared_attempt_budget = True
+
     def __init__(
         self,
         config: KimiConfig,
@@ -759,8 +899,6 @@ class KimiWebClient:
         tools = payload.get("tools") or []
         if payload.get("tool_choice") == "none":
             tools = []
-        if tools:
-            messages = _inject_tools(messages, tools)
         system_text = ""
         for m in messages:
             if not isinstance(m, dict):
@@ -773,6 +911,8 @@ class KimiWebClient:
         user_text = tool_bridge.increment_text(
             messages, dsml=True, budget=result_budget("kimi")
         )
+        if not chat_id:
+            user_text = _history_for_new_chat(messages) + user_text
 
         # Kimi 网页版的 options.systemPrompt 实测不生效（CHAT/OK_COMPUTER
         # 场景都无视它），客户端的 system 与工具协议必须随首条用户消息
@@ -966,6 +1106,16 @@ class KimiWebClient:
             candidates.insert(0, resolved)
         return candidates
 
+    def _open_generation(self, payload, body, reason="", *, renew=False):
+        """所有生成入口共享预算。准备阶段失败不计为已发送的聊天请求。"""
+        budget = payload.get("_wapi_attempt_budget")
+        if budget is not None and not budget.remaining:
+            raise base.AttemptBudgetExhausted("request attempt budget exhausted")
+        token = self._valid_token(force=True) if renew else self._valid_token()
+        base.take_generation(payload, reason)
+        self._bump("upstream")
+        return self._open_chat(body, token, self.config.request_timeout)
+
     def _stream_events(self, payload: dict):
         conv_key = self._conv_key(payload)
         # 首轮绝不复用：新客户端会话的首轮指纹常与旧会话相同（同样的
@@ -982,10 +1132,11 @@ class KimiWebClient:
         _wait = self._throttle_wait()
         if _wait > 0:
             yield from tool_bridge.keepalive_sleep(_wait)
-        self._bump("upstream")
-
+        single = payload.get("_wapi_single_send")
         model = str(payload.get("model") or self.config.default_model)
-        candidates = self._model_candidates(
+        # 单次发送使用本次请求的首选项，不沿用先前自动降级记住的型号。
+        select = _internal_models if single else self._model_candidates
+        candidates = select(
             model,
             has_tools=bool(payload.get("tools"))
             and payload.get("tool_choice") != "none",
@@ -1001,17 +1152,13 @@ class KimiWebClient:
                 scenario=scenario,
             )
             try:
-                conn, resp = self._open_chat(
-                    body, self._valid_token(), self.config.request_timeout
-                )
+                conn, resp = self._open_generation(payload, body, "invalid_argument" if idx else "")
             except KimiError as exc:
                 # accessToken 过期（15 分钟）→ 用 refreshToken 换新后重试一次
-                if "401" not in str(exc):
+                if single or "401" not in str(exc):
                     raise
                 self.logger.info("Kimi 返回 401，尝试续期后重试")
-                conn, resp = self._open_chat(
-                    body, self._valid_token(force=True), self.config.request_timeout
-                )
+                conn, resp = self._open_generation(payload, body, "upstream_auth", renew=True)
 
             state = _ReplyState()
             retry_model = False
@@ -1030,6 +1177,7 @@ class KimiWebClient:
                             last_error = KimiError(f"{code}: {message}")
                             if (
                                 code == "invalid_argument"
+                                and not single
                                 and not state.text
                                 and not state.think
                                 and idx + 1 < len(candidates)
@@ -1063,16 +1211,15 @@ class KimiWebClient:
                 # 与网关换号（2026-11-01 复审），照旧上抛。
                 if not saw_any_frame:
                     raise
-                self.logger.warning("上游读流中断（当作断流，尝试自动续写）: %s", exc)
+                if single:
+                    # 单发时保留已收到的正文，按 length 返回。仅收到元数据时
+                    # 保留原始网络故障，避免把超时误报成正常空答。
+                    if not state.text_value().strip():
+                        raise
+                else:
+                    self.logger.warning("上游读流中断（当作断流，尝试自动续写）: %s", exc)
             finally:
-                try:
-                    resp.read()
-                except Exception:
-                    pass
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _close_stream(conn, resp)
 
             if retry_model:
                 self.logger.info(
@@ -1109,6 +1256,7 @@ class KimiWebClient:
             cont_reason_fed = ""
             while (
                 not finished
+                and not single
                 and not cont_failed
                 and _cont_rounds < MAX_AUTO_CONTINUATIONS
                 and cur_chat
@@ -1151,9 +1299,7 @@ class KimiWebClient:
                         internal_model=internal,
                         scenario=scenario,
                     )
-                    conn, resp = self._open_chat(
-                        cont_body, self._valid_token(), self.config.request_timeout
-                    )
+                    conn, resp = self._open_generation(payload, cont_body, "continuation")
                     try:
                         for flag, raw in _iter_connect_frames(resp):
                             if flag == 0x02:
@@ -1205,14 +1351,9 @@ class KimiWebClient:
                                 cont_finished = True
                                 break
                     finally:
-                        try:
-                            resp.read()
-                        except Exception:
-                            pass
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                        _close_stream(conn, resp)
+                except base.AttemptBudgetExhausted:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning("自动续写失败（按截断返回）: %s", exc)
                     break
@@ -1231,36 +1372,38 @@ class KimiWebClient:
                 if _cont_rounds > 0
                 else state.think_value()
             )
-            if chat_id and self.config.session_cache_enabled:
+            cache_reply = chat_id and self.config.session_cache_enabled
+            tools = [] if payload.get("tool_choice") == "none" else payload.get("tools") or []
+            calls = []
+            if tools and (cache_reply or single):
+                calls = _parse_tool_calls(reply, tools)
+                if not reply.strip() and not tool_bridge.is_forced_tool_choice(payload):
+                    calls = _reasoning_calls(full_reasoning, tools, finished)
+            if single and tools:
+                # 未收到结束帧的调用即使可以解析也可能不是最终参数。
+                # 不下发、也不把拒绝交付的工具轮写入缓存。
+                try:
+                    if calls and not finished:
+                        raise base.ToolResponseError("工具调用未正常结束")
+                    tool_bridge.validate_single_send_calls(payload, tools, calls)
+                except base.ToolResponseError:
+                    if cached:
+                        self._conv_cache.delete_by_session_id(cached)
+                    raise
+            if cache_reply:
                 # store key 必须与客户端多轮回传时的查询 key 一致：
                 # 把本轮 assistant（解析后的调用或文本）追加进历史再算指纹
-                calls = _parse_tool_calls(reply, payload.get("tools") or [])
-                # 思考顶正文对齐：正文为空时交付侧会把思考提升为 content，
-                # store 的 assistant 锚点必须用同一文本，否则多轮必 miss
-                # （2026-10-30 审计 KIMI-F2；空白/标记差异由指纹归一吸收）。
-                # 注意作用域内思考的最终形态是上面的 full_reasoning——引用
-                # 外层名字会 UnboundLocalError（2026-11-01 审计 K-2）
-                reply_for_store = reply if reply.strip() else full_reasoning
-                asst = {
-                    "role": "assistant",
-                    "content": None if calls else reply_for_store,
-                    "tool_calls": calls or None,
-                }
-                store_key = tool_bridge.conv_fingerprint(
-                    (payload.get("messages") or []) + [asst],
-                    payload.get("model") or "",
-                    payload.get("_wapi_key_id") or "",
-                )
-                # 最后一轮可能是失败的续写（无消息 id）：回退到 cur_parent，
-                # 绝不把缓存里的 parent 倒退回上一轮（会话链会分叉丢上下文）
-                self._store_conv(
-                    store_key,
-                    chat_id,
-                    state.assistant_message_id or state.last_message_id or cur_parent,
-                    # 计入基线：state 只是最后一轮的量，续写后不含首轮正文
-                    # （2026-10-30 审计 KIMI-F5）
-                    used_tokens=conv_cache.estimate_tokens(reply, full_reasoning),
-                )
+                reply_for_store = _strip_tool_block(reply) if tools else reply
+                if not single and not tools and not reply_for_store.strip():
+                    reply_for_store = full_reasoning
+                if not calls and not reply_for_store.strip():
+                    # 空轮不能成为下轮的父消息。仅失效本地映射，不删除网站会话。
+                    if cached:
+                        self._conv_cache.delete_by_session_id(cached)
+                else:
+                    self._remember_reply(payload, reply_for_store, calls, chat_id,
+                                         state.assistant_message_id or state.last_message_id or cur_parent,
+                                         conv_cache.estimate_tokens(reply, full_reasoning))
             yield {
                 "__done__": True,
                 "text": reply,
@@ -1274,6 +1417,23 @@ class KimiWebClient:
             raise last_error
         raise KimiError("没有可用的 Kimi 模型")
 
+    def _remember_reply(self, payload, text, calls, chat_id, parent, used_tokens):
+        assistant = {"role": "assistant", "content": None if calls else text, "tool_calls": calls or None}
+        key = self._conv_key({**payload, "messages": [*(payload.get("messages") or []), assistant]})
+        self._store_conv(key, chat_id, parent, used_tokens=used_tokens)
+
+    def _retry_empty(self, payload: dict, chat_id: str) -> bool:
+        # 生成预算只在 _open_generation 中扣减。
+        budget = payload.get("_wapi_attempt_budget")
+        if payload.get("_wapi_single_send") or (budget is not None and not budget.remaining):
+            return False
+        self.logger.warning("Kimi 输出全空（empty_response），弃会话重试 1/1")
+        try:
+            self._conv_cache.delete_by_session_id(chat_id)
+        except Exception:
+            self.logger.warning("未能清理 Kimi 的空响应会话缓存")
+        return True
+
     # ── 对外接口 ───────────────────────────────────────
     def _forced_retry(
         self, payload: dict, tools: list, first_reply: str = "", hint: str = ""
@@ -1285,17 +1445,18 @@ class KimiWebClient:
         返回重试后的 (text, reasoning, calls)；仍解析不出调用则抛
         KimiError——按明确错误返回，而不是静默当普通文本。
         """
+        if payload.get("_wapi_single_send"):
+            raise base.ToolResponseError("工具调用缺少必填参数" if hint else "未收到要求的工具调用")
         self.logger.info(
             "Kimi 工具调用重试一次（%s）", "参数自愈" if hint else "required 强校验"
         )
         retry = dict(payload)
+        retry["_wapi_attempt_reason"] = (
+            "tool_incomplete" if hint else "tool_required" if first_reply.strip() else "empty_response"
+        )
         retry["messages"] = list(payload.get("messages") or [])
-        if first_reply:
-            # 把首轮真实回复作为 assistant 补进重试上下文：否则首轮场景
-            # is_first_turn → 新建上游会话、增量只发 nudge——模型看不到
-            # 原始任务，只能凭空编一个工具调用（2026-10-30 审计 KIMI-1/
-            # QWEN-2）。补上后指纹命中首轮会话，模型看到 任务+自己的回答+催促。
-            retry["messages"].append({"role": "assistant", "content": first_reply})
+        # 即使首轮为空也保留消息边界，确保重建历史时不会只发催促、丢失原任务。
+        retry["messages"].append({"role": "assistant", "content": first_reply})
         retry["messages"].append(
             {
                 "role": "user",
@@ -1314,10 +1475,13 @@ class KimiWebClient:
                 "工具调用强校验失败：重试一次后模型仍未按要求调用工具"
                 "（tool_choice=required）"
             )
+        if tool_bridge.missing_required(calls, tools):
+            raise KimiError("工具调用仍缺少必填参数")
         return text, reasoning, calls
 
     def chat_completion(self, payload: dict) -> dict:
         model = payload.get("model") or self.config.default_model
+        single = bool(payload.get("_wapi_single_send"))
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         # 与流式路径一致：tool_choice="none" 等价于没有工具（否则正文里
         # 举例输出的调用形 JSON 会被解析成 tool_calls 返回，违反 none 语义）
@@ -1328,14 +1492,15 @@ class KimiWebClient:
         calls: list = []
         finish_seen = True
         chat_id = ""
-        # P0 空响应重试：上游正常结束但客户端可见输出全空（骨架标记被
-        # 扣光/剥光也算空）→ 作废上游会话重跑一次，再空按原样返回。
+        # 强制工具轮只走一次专用重试，不能叠加常规空答重试。
+        forced = bool(tools) and tool_bridge.is_forced_tool_choice(payload)
         for attempt in range(2):
             text = reasoning = ""
             calls = []
             finish_seen = True
             chat_id = ""
-            for ev in self._stream_events(payload):
+            request = {**payload, "_wapi_attempt_reason": "empty_response"} if attempt else payload
+            for ev in self._stream_events(request):
                 if isinstance(ev, str):
                     # keepalive 心跳帧（SSE 注释行）：内部消费直接丢弃
                     continue
@@ -1349,18 +1514,12 @@ class KimiWebClient:
             # not finish_seen 只保护「已见部分输出」的截断（按 length 交付，
             # 不重试）；完全零输出（含首帧未到就断的流）无论结束与否都
             # 值得弃会话重试（2026-11-01 复审）
-            if calls or visible.strip() or reasoning.strip():
+            if forced or calls or visible.strip() or reasoning.strip():
                 break
-            if attempt == 0:
-                self.logger.warning(
-                    "上游正常结束但输出全空（empty_response），弃会话重试 1/1"
-                )
-                try:
-                    self._conv_cache.delete_by_session_id(chat_id)
-                except Exception:
-                    pass
+            if attempt == 0 and not self._retry_empty(payload, chat_id):
+                break
 
-        if not calls and tools and tool_bridge.is_forced_tool_choice(payload):
+        if not calls and forced:
             text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
         # 参数残缺自愈：漏必填项的调用交给客户端必然失败，带提示重试一次
         if calls and tools:
@@ -1368,23 +1527,22 @@ class KimiWebClient:
                 tool_bridge.missing_required(calls, tools)
             )
             if hint:
-                try:
-                    t2, r2, c2 = self._forced_retry(
-                        payload, tools, first_reply=text, hint=hint
-                    )
-                    if c2:
-                        text, reasoning, calls = t2, r2, c2
-                except KimiError as exc:  # noqa: BLE001
-                    self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
+                text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text, hint=hint)
         if not calls and tools and not text.strip() and reasoning.strip():
             # P0 思考双通道：正文可见输出为空时才扫 reasoning 里的完整
             # DSML 块——思考里的草稿调用绝不提取（shell 级误执行风险）
-            rcalls = _parse_tool_calls(reasoning, tools, require_marker=True)
+            rcalls = _reasoning_calls(reasoning, tools, finish_seen)
             if rcalls:
                 self.logger.warning("思考里发现完整工具调用（正文为空），已提取下发")
                 calls = rcalls
-                reasoning = _strip_tool_block(reasoning)
+        raw_usage = _usage(payload, text, reasoning)
+        if tools and reasoning:
+            reasoning = _strip_tool_block(reasoning)
         if calls:
+            # 与普通流式工具轮一致，保留标记前的正文，不把裸调用的参数当成正文。
+            prefix = ""
+            if not forced:
+                prefix = _KimiOutputBuffer(tools).feed_delta(text).strip()
             return {
                 "id": completion_id,
                 "object": "chat.completion",
@@ -1395,33 +1553,32 @@ class KimiWebClient:
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": None,
+                            "content": prefix or None,
                             "reasoning_content": reasoning or None,
                             "tool_calls": calls,
                         },
                         "finish_reason": "tool_calls",
                     }
                 ],
-                "usage": _usage(payload, text, reasoning),
+                "usage": raw_usage,
             }
 
         # 空正文兜底：Kimi 全系实测会把最终答案写进思考块（正文空白），
         # content 为空时用 reasoning 顶上，保证客户端拿得到答案。
         # 工具轮禁止把思考顶成正文（W-SPI-2，对齐 chatglm:1773）：模型只想
         # 没调工具时把英文思考当正文下发会让客户端以为本轮结束，agent 停摆。
+        content = _strip_tool_block(text)
         content, reasoning = reasoning_bridge.finalize_reasoning(
-            _strip_tool_block(text),
+            content,
             reasoning,
-            legacy=self.config.legacy_reasoning_in_content,
-            allow_promote=not tools,
+            legacy=not single and self.config.legacy_reasoning_in_content and (not tools or bool(content.strip())),
+            allow_promote=not single and not tools,
         )
         if not finish_seen:
             self.logger.warning(
                 "上游流提前中断（续写未救回），按截断返回 finish=length"
             )
-        # usage 按收尾后的最终交付口径计：思考顶正文（finalize 置换）后
-        # reasoning 已清空、正文是提升出来的思考——用置换后的两个字段才
-        # 不漏计整段答案（2026-11-01 审计 K-3）
+        # 按清洗前的输出估算一次，避免漏算思考中的调用或重复计入包装标记。
         return {
             "id": completion_id,
             "object": "chat.completion",
@@ -1438,11 +1595,12 @@ class KimiWebClient:
                     "finish_reason": "stop" if finish_seen else "length",
                 }
             ],
-            "usage": _usage(payload, content, reasoning),
+            "usage": raw_usage,
         }
 
     def stream_chat_completion(self, payload: dict):
         model = payload.get("model") or self.config.default_model
+        single = bool(payload.get("_wapi_single_send"))
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
@@ -1478,6 +1636,8 @@ class KimiWebClient:
                         continue
                     text, reasoning = ev["text"], ev["reasoning"]
             except Exception as exc:  # noqa: BLE001
+                if payload.get("_wapi_single_send") or isinstance(exc, base.AttemptBudgetExhausted):
+                    raise
                 self.logger.warning("Kimi 流式请求失败: %s", exc)
                 err = {
                     "error": {"message": f"上游错误: {exc}", "type": "upstream_error"}
@@ -1486,34 +1646,23 @@ class KimiWebClient:
                 yield "data: [DONE]\n\n"
                 return
             calls = _parse_tool_calls(text, tools)
-            if not calls:
+            hint = tool_bridge.incomplete_hint(tool_bridge.missing_required(calls, tools))
+            if not calls or hint:
                 try:
-                    text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text)
+                    text, reasoning, calls = self._forced_retry(payload, tools, first_reply=text, hint=hint)
                 except KimiError as exc:
+                    if payload.get("_wapi_single_send"):
+                        raise
                     err = {
                         "error": {"message": str(exc), "type": "tool_required_error"}
                     }
                     yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
-            else:
-                # 参数残缺自愈：此刻尚未向客户端吐过正文，重试是安全的
-                hint = tool_bridge.incomplete_hint(
-                    tool_bridge.missing_required(calls, tools)
-                )
-                if hint:
-                    try:
-                        t2, r2, c2 = self._forced_retry(
-                            payload, tools, first_reply=text, hint=hint
-                        )
-                        if c2:
-                            text, reasoning, calls = t2, r2, c2
-                    except KimiError as exc:  # noqa: BLE001
-                        self.logger.warning("工具参数自愈失败，按原调用返回: %s", exc)
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content
+                legacy=not single and self.config.legacy_reasoning_in_content
             )
-            out_r, out_c = rs.feed(reasoning, "")
+            out_r, out_c = rs.feed(_strip_tool_block(reasoning), "")
             if out_r:
                 yield chunk({"reasoning_content": out_r})
             if out_c:
@@ -1546,36 +1695,26 @@ class KimiWebClient:
         # 空）→ 弃上游会话重跑一次；重试轮换新扣留器/分发器
         calls: list = []
         buf = None
-        emitted_tail = ""
-        visible_all = ""  # 全量已发正文（emitted_tail 只是 200 字滑窗，
-        # 空响应判定若只看窗口，正文以 200+ 空白结尾会被误判全空而重试，
-        # 造成第二份回答拼接——2026-10-30 审计 KIMI-F4）
+        visible = False
         sent_text = ""
         sent_reasoning = ""
         finish_seen = True
         chat_id = ""
         for attempt in range(2):
-            buf = (
-                tool_bridge.DeltaToolBuffer(
-                    [tool_bridge.DSML_TOOL_CALLS_OPEN, TOOL_MARKER],
-                    fragment_re=tool_bridge.MARKER_FRAGMENT_RE,
-                    open_re=tool_bridge.MARKER_OPEN_LOOSE_RE,
-                )
-                if tools
-                else None
-            )
+            buf = _KimiOutputBuffer(tools) if tools else None
+            thoughts = _KimiOutputBuffer() if tools else None
             rs = reasoning_bridge.ReasoningStream(
-                legacy=self.config.legacy_reasoning_in_content,
-                promote_empty=not tools,
+                legacy=not single and self.config.legacy_reasoning_in_content,
+                promote_empty=not single and not tools,
             )
-            emitted_tail = ""
-            visible_all = ""
+            visible = False
             sent_text = ""
             sent_reasoning = ""
             finish_seen = True
             chat_id = ""
             try:
-                for ev in self._stream_events(payload):
+                request = {**payload, "_wapi_attempt_reason": "empty_response"} if attempt else payload
+                for ev in self._stream_events(request):
                     if isinstance(ev, str):
                         # keepalive 心跳帧原样透传（SSE 注释行，客户端不可见）
                         yield ev
@@ -1586,19 +1725,20 @@ class KimiWebClient:
                     d_reason = ev["reasoning"][len(sent_reasoning) :]
                     if d_reason:
                         sent_reasoning = ev["reasoning"]
+                        if thoughts is not None:
+                            d_reason = thoughts.feed_delta(d_reason)
                     d_text = ev["text"][len(sent_text) :]
                     sent_text = ev["text"]
                     d_out = buf.feed_delta(d_text) if buf is not None else d_text
+                    visible = visible or bool(d_out.strip())
                     out_r, out_c = rs.feed(d_reason, d_out)
                     if out_r:
                         yield chunk({"reasoning_content": out_r})
                     if out_c:
-                        visible_all += out_c
-                        emitted_tail = (emitted_tail + out_c)[
-                            -tool_bridge.SEAM_WINDOW :
-                        ]
                         yield chunk({"content": out_c})
             except Exception as exc:  # noqa: BLE001
+                if payload.get("_wapi_single_send") or isinstance(exc, base.AttemptBudgetExhausted):
+                    raise
                 self.logger.warning("Kimi 流式请求失败: %s", exc)
                 err = {"error": {"message": f"上游错误: {exc}", "type": "upstream_error"}}
                 yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
@@ -1607,33 +1747,30 @@ class KimiWebClient:
 
             # 工具调用：网页版没有原生 function calling，改成解析约定标记后按
             # OpenAI 流式 tool_calls 分片下发，客户端才能真的执行本地工具。
-            calls = (
-                _parse_tool_calls(buf.text if buf is not None else sent_text, tools)
-                if tools
-                else []
-            )
-            if calls or visible_all.strip() or sent_reasoning.strip():
+            calls = _parse_tool_calls(sent_text, tools) if tools else []
+            # 普通流可能已向客户端发出内容，不能补发请求或让缺参调用落地。
+            if calls and tool_bridge.missing_required(calls, tools):
+                raise base.ToolResponseError("工具调用缺少必填参数")
+            # 包括尚未发出的正文，不能因短答仍在缓冲区就丢弃并重发。
+            pending = buf.finish_text() if buf is not None and not calls else ""
+            visible = visible or bool(pending.strip())
+            if calls or visible or sent_reasoning.strip():
                 # not finish_seen 只保护「已见部分输出」的截断（按 length
                 # 交付）；完全零输出（含首帧未到就断）弃会话重试
                 # （2026-11-01 复审）
                 break
-            if attempt == 0:
-                self.logger.warning(
-                    "上游正常结束但输出全空（empty_response），弃会话重试 1/1"
-                )
-                try:
-                    self._conv_cache.delete_by_session_id(chat_id)
-                except Exception:
-                    pass
+            if attempt == 0 and not self._retry_empty(payload, chat_id):
+                break
 
+        if thoughts is not None:
+            out_r, out_c = rs.feed(thoughts.finish_text(), "")
+            if out_r:
+                yield chunk({"reasoning_content": out_r})
+            if out_c:
+                yield chunk({"content": out_c})
+        if tools and not calls and not sent_text.strip() and sent_reasoning:
+            calls = _reasoning_calls(sent_reasoning, tools, finish_seen)
         if calls:
-            # 扣留器在无 opener（裸 JSON 兜底）时保守扣住末尾 max(opener)
-            # 字节；calls 成立时这段是纯正文尾巴，先放行再发调用（对齐 GLM
-            # 2026-10-30 审计 GLM-2；kimi 2026-11-01 补课）。opener 已找到时
-            # 水位已在 opener 处，这里返回空串，行为不变。
-            held = buf.flush_prefix() if buf is not None else ""
-            if held:
-                yield chunk({"content": held})
             tail = rs.close_think()
             if tail:
                 yield chunk({"content": tail})
@@ -1657,62 +1794,32 @@ class KimiWebClient:
             yield "data: [DONE]\n\n"
             return
 
-        # P0 思考双通道：正文可见输出为空时才扫 reasoning 里的完整 DSML 块
-        # ——思考里的草稿调用绝不提取（shell 级误执行风险；require_marker
-        # 挡掉裸 JSON 草稿，2026-10-30 审计）
-        if tools and not calls and not visible_all.strip() and sent_reasoning:
-            rcalls = _parse_tool_calls(sent_reasoning, tools, require_marker=True)
-            if rcalls:
-                self.logger.warning("思考里发现完整工具调用（正文为空），已提取下发")
-                calls = rcalls
-                # legacy 模式下思考已作为 <think> 流入 content：补闭合，
-                # 与 calls 分支一致（2026-10-30 审计 KIMI-F8）
-                tail = rs.close_think()
-                if tail:
-                    yield chunk({"content": tail})
-                yield chunk(
-                    {
-                        "tool_calls": [
-                            {
-                                "index": i,
-                                "id": c["id"],
-                                "type": "function",
-                                "function": c["function"],
-                            }
-                            for i, c in enumerate(calls)
-                        ]
-                    }
-                )
-                yield chunk({}, usage=_usage(payload, sent_text, sent_reasoning))
-                yield chunk({}, finish="tool_calls")
-                yield "data: [DONE]\n\n"
-                return
-
         # 解析失败可观测性：扣住了标记却没解析成调用（名字不在清单/JSON
         # 残缺），静默剥离会造成「模型以为调了、客户端什么都没收到」的无头案
         if buf is not None and buf.opener_found:
             self.logger.warning(
                 "Kimi 输出了工具调用标记但未解析成调用（工具名不在声明清单"
-                "或 JSON 残缺），已按普通文本剥离。片段: %r",
-                (_strip_tool_block(buf.text) or buf.text)[-200:],
+                "或 JSON 残缺），已剥离标记。"
             )
 
         # 普通回答：放出缓冲器扣住的尾巴（标记被拆包也没关系），
         # 再做空正文兜底——思考里就是答案时补发 content
-        if buf is not None:
-            tail = _strip_tool_block(buf.flush())
-            if tail:
-                out_r, out_c = rs.feed("", tail)
-                if out_r:
-                    yield chunk({"reasoning_content": out_r})
-                if out_c:
-                    yield chunk({"content": out_c})
+        if pending:
+            _, out_c = rs.feed("", pending)
+            if out_c:
+                yield chunk({"content": out_c})
         out_r, out_c = rs.finish()
         if out_r:
             yield chunk({"reasoning_content": out_r})
         if out_c:
             yield chunk({"content": out_c})
         yield chunk({}, usage=_usage(payload, sent_text, sent_reasoning))
+        if not visible and (single or tools or not sent_reasoning.strip()):
+            err = {"error": {"type": "upstream_error", "reason": "empty_response",
+                             "message": EMPTY_REPLY_MESSAGE}}
+            yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+            return
         if not finish_seen:
             self.logger.warning(
                 "上游流提前中断（续写未救回），按截断返回 finish=length"

@@ -129,6 +129,12 @@ export function providerConfigEntry(platform) {
 // 登录时按平台选一个方式；ds / hy4* 属于元宝，deepseek* 属于独立 DeepSeek。
 export const COMBINED_ID = "webai2api";
 export const COMBINED_NAME = "webai2api";
+// 与无头网关一致，仅对未命中完整注册 ID 的请求去掉一次本供应商前缀。
+export function withoutProviderPrefix(id) {
+  const prefix = COMBINED_ID + "/";
+  return id.startsWith(prefix) ? id.slice(prefix.length) : id;
+}
+
 export const PLATFORM_ORDER = ["chatglm", "kimi", "qwen", "yuanbao", "deepseek"];
 
 export function combinedModels() {
@@ -226,7 +232,7 @@ export function combinedFallbacks() {
 }
 
 // 明确归属优先；只有旧目录未提供归属时才按静态 ID / 前缀兼容。
-export function platformForModel(model, metadata) {
+export function declaredPlatform(metadata) {
   const ownerOf = (source) => {
     const provider = typeof source?.provider === "string" ? source.provider.trim().toLowerCase() : "";
     const owner = typeof source?.owned_by === "string" ? source.owned_by.trim().toLowerCase() : "";
@@ -234,9 +240,13 @@ export function platformForModel(model, metadata) {
   };
   // options 是 Magpie 编译模型时保留的字段；本轮编译归属优先于继承的旧 options。
   const compiled = metadata?.options?.webai2apiPlatform;
-  const declared = ownerOf(metadata)
+  return ownerOf(metadata)
     ?? (typeof compiled === "string" ? compiled : undefined)
     ?? ownerOf(metadata?.options);
+}
+
+export function platformForModel(model, metadata) {
+  const declared = declaredPlatform(metadata);
   if (declared !== undefined) return Object.hasOwn(PLATFORMS, declared) ? declared : "";
   const id = canonicalModelId(
     String(model || "")

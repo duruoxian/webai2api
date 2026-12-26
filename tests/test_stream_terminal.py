@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI, Request
@@ -199,6 +200,149 @@ def test_gateway_prefix_exception_applies_failure_once(harness):
     assert r.text.startswith(TEXT) and r.text.endswith(DONE)
     assert r.text.count("data: [DONE]") == 1 and len(h.ac.bad) == 1
     assert '"reason": "upstream_timeout"' in r.text and "secret-token" not in r.text
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize(("delta", "finish", "valid"), [
+    ({"reasoning_content": "draft"}, "stop", False),
+    ({"content": " \t\n"}, "length", False),
+    ({}, "stop", False),
+    ({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}, "tool_calls", False),
+    ({"tool_calls": [{"index": 0, "function": {"name": "read", "arguments": "{}"}}]}, "tool_calls", True),
+    ({"content": "answer"}, "stop", True),
+])
+def test_stream_accounting_requires_visible_text_or_named_tool(harness, monkeypatch, path, delta, finish, valid):
+    smoke = Mock()
+    monkeypatch.setattr("webai2api.catalog_sync.mark_model_smoke_passed", smoke)
+    frame = _data({"choices": [{"delta": delta, "finish_reason": finish}],
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 5, "total_tokens": 7}})
+    chunks = [frame[:12], frame[12:] + DONE]
+    h = harness(chunks)
+    response = h.client.post(path, json=h.payload, headers=h.headers)
+    assert response.status_code == 200
+    if path == "/v1/messages":
+        assert response.text.count("event: message_stop") == 1
+        assert "[DONE]" not in response.text and "event: error" not in response.text
+    else:
+        assert response.text == "".join(chunks)
+    row, = h.store.recent_usage()
+    assert row["status"] == ("ok" if valid else "error:empty_response")
+    assert row["error_code"] == ("" if valid else "empty_response")
+    assert row["completion_tokens"] == 5 and row["attempts"] == 1
+    assert not h.ac.bad and smoke.call_count == int(valid)
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_stream_accounts_for_unterminated_final_data_line(harness, monkeypatch, path):
+    smoke = Mock()
+    monkeypatch.setattr("webai2api.catalog_sync.mark_model_smoke_passed", smoke)
+    last = _data({"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}],
+                  "usage": {"completion_tokens": 9}})
+    chunks = [_data({"choices": [{"delta": {"reasoning_content": "draft"}}]}), last.rstrip()]
+    h = harness(chunks)
+    response = h.client.post(path, json=h.payload, headers=h.headers)
+    if path == "/v1/messages":
+        assert "answer" in response.text and response.text.count("event: message_stop") == 1
+    else:
+        assert response.text == chunks[0] + last + DONE
+    row, = h.store.recent_usage()
+    assert row["status"] == "ok" and row["completion_tokens"] == 9
+    smoke.assert_called_once()
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("provider", ["fake", "kimi"])
+def test_nonstream_reasoning_alone_is_not_a_success(harness, monkeypatch, path, provider):
+    smoke = Mock()
+    monkeypatch.setattr("webai2api.catalog_sync.mark_model_smoke_passed", smoke)
+    h = harness([])
+    h.ac.account["provider"] = provider
+    h.ac.client.chat_completion = Mock(return_value={
+        "choices": [{"message": {"content": "", "reasoning_content": "draft"}, "finish_reason": "stop"}],
+        "usage": {"completion_tokens": 5},
+    })
+    response = h.client.post(path, json={**h.payload, "stream": False}, headers=h.headers)
+    if provider == "kimi":
+        assert response.status_code == 422
+        assert response.headers["x-webai-reason"] == "empty_response"
+        assert gw._KIMI_EMPTY_REPLY in response.text
+    else:
+        assert response.status_code == 200
+    row, = h.store.recent_usage()
+    assert row["status"] == "error:empty_response" and row["error_code"] == "empty_response"
+    assert row["completion_tokens"] == 5
+    h.ac.client.chat_completion.assert_called_once()
+    smoke.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("ending", ["\n\n", ""])
+@pytest.mark.parametrize("attempts", [0, 2])
+def test_kimi_empty_error_before_payload_stops_without_retry(harness, path, ending, attempts):
+    error = _data({"error": {"message": "changed wording", "reason": "empty_response"}}).rstrip() + ending
+    h = harness([])
+    h.ac.account["provider"] = "kimi"
+    h.ac.client.uses_shared_attempt_budget = True
+
+    def stream(payload):
+        for _ in range(attempts):
+            payload["_wapi_attempt_budget"].take("empty_response")
+        yield _data({"choices": [{"delta": {"role": "assistant"}}]})
+        yield error[:13]
+        yield error[13:]
+
+    h.ac.client.stream_chat_completion = Mock(side_effect=stream)
+    response = h.client.post(path, json=h.payload, headers=h.headers)
+    assert response.status_code == 422
+    assert response.headers["x-webai-reason"] == "empty_response"
+    assert gw._KIMI_EMPTY_REPLY in response.text
+    row, = h.store.recent_usage()
+    assert row["status"] == "error:empty_response" and row["error_code"] == "empty_response"
+    assert row["attempts"] == max(1, attempts) and not h.ac.bad
+    h.ac.client.stream_chat_completion.assert_called_once()
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("delta", [{"reasoning_content": "draft"}, {"content": "<think>draft</think>"}])
+def test_kimi_empty_error_after_thought_does_not_penalize_account(harness, monkeypatch, path, delta):
+    smoke = Mock()
+    monkeypatch.setattr("webai2api.catalog_sync.mark_model_smoke_passed", smoke)
+    thought = _data({"choices": [{"delta": delta}], "usage": {"completion_tokens": 7}})
+    error = _data({"error": {"message": "changed wording", "reason": "empty_response"}})
+    h = harness([thought, error, DONE])
+    h.ac.account["provider"] = "kimi"
+    response = h.client.post(path, json=h.payload, headers=h.headers)
+    assert response.status_code == 200 and "empty_response" in response.text
+    if path == "/v1/messages":
+        assert response.text.count("event: error") == 1 and "event: message_stop" not in response.text
+    else:
+        assert response.text == thought + error + DONE
+    row, = h.store.recent_usage()
+    assert row["status"] == "error:empty_response" and row["error_code"] == "empty_response"
+    assert row["completion_tokens"] == 7 and row["attempts"] == 1 and not h.ac.bad
+    smoke.assert_not_called()
+
+
+@pytest.mark.parametrize(("provider", "reason"), [("fake", "empty_response"), ("kimi", "other")])
+def test_kimi_empty_error_requires_both_provider_and_reason(harness, provider, reason):
+    error = _data({"error": {"message": gw._KIMI_EMPTY_REPLY, "reason": reason}})
+    h = harness([_data({"choices": [{"delta": {"reasoning_content": "draft"}}]}), error, DONE])
+    h.ac.account["provider"] = provider
+    response = h.client.post("/v1/chat/completions", json=h.payload, headers=h.headers)
+    assert response.status_code == 200 and error in response.text
+    assert h.store.recent_usage()[0]["status"] == "error:upstream_stream"
+    assert len(h.ac.bad) == 1
+
+
+def test_anthropic_preserves_multibyte_deltas_split_between_chunks(harness):
+    body = (_data({"choices": [{"delta": {"reasoning_content": "思考"}}]})
+            + _data({"choices": [{"delta": {"content": "好。"}}]}) + STOP + DONE).encode()
+    a, b = body.index("思".encode()) + 1, body.index("好".encode()) + 2
+    h = harness([body[:a], body[a:b], body[b:]])
+    response = h.client.post("/v1/messages", json=h.payload, headers=h.headers)
+    assert response.status_code == 200 and "�" not in response.text
+    assert "思考" in response.text and "好。" in response.text
+    assert response.text.count("event: message_stop") == 1
 
 
 def test_stream_error_uses_request_id_after_middleware_returns(harness):

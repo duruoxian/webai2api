@@ -103,8 +103,16 @@ ATTEMPT_BUDGET_FAILURE = Failure(
     "none", None, "none", False, "budget",
 )
 
+TOOL_RESPONSE_FAILURE = Failure(
+    "tool_required_error", 422, "upstream_error",
+    "模型没有返回有效的工具调用。请先核对已完成的操作，再决定是否继续。",
+    "none", None, "none", False, "tool",
+)
+
 
 def classify_failure(exc: Exception | None) -> Failure:
+    if getattr(exc, "code", None) == "tool_required_error":
+        return TOOL_RESPONSE_FAILURE
     low = str(exc or "").lower()
     if "session_busy" in low or "relay_busy" in low:
         return BUSY_FAILURE
@@ -117,3 +125,17 @@ def allow_inplace(failure: Failure, *, stream: bool) -> bool:
     return failure.failover == "pool_or_inplace" or (
         stream and failure.reason == "unknown_upstream"
     )
+
+
+def single_send_failure(event: dict) -> Failure:
+    """插件只传递本地故障分类，避免把流中原始错误或响应体交给宿主。"""
+    status = str(event.get("status") or "")
+    if status in {"401", "403", "429"}:
+        return classify_failure(RuntimeError(status))
+    if event.get("reload") is True:
+        return classify_failure(RuntimeError("401"))
+    # 中继错误有时只有文字，直连还可能将错误放在 error / data 中。
+    details = " ".join(
+        str(event.get(key) or "")[:500] for key in ("code", "error", "message", "data", "status")
+    )
+    return classify_failure(RuntimeError(details.replace("_", " ")))

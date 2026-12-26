@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .login import valid_account_id
+from .login import account_block_reason, valid_account_id
 from .providers import PUBLIC_PROVIDERS
 
 # sidecar 启动时刻：插件轮询登录状态时据此识别「服务重启过」——重启后
@@ -82,7 +82,7 @@ def create_internal_router(
                 "engine": "webview2" if relay_ok else "",
             },
             "adapter_kinds": {p: "web" for p in PUBLIC_PROVIDERS},
-            # 网关拥有规范降级链；插件只透传 x-webai2api-fallback。
+            # 保留 gateway 能力位，阻止旧版插件自行重放。插件网关使用单发策略。
             "model_fallback": "gateway",
             "model_discovery": {"supported": True, "structured": True},
             "legacyDeepSeek": {
@@ -183,29 +183,28 @@ def create_internal_router(
         return JSONResponse(status_code=200 if result.get("ok") else 409, content=result)
 
     @router.get("/usage")
-    async def usage(request: Request, account: str = "", platform: str = ""):
+    def usage(request: Request, account: str = "", platform: str = ""):
+        """FastAPI 在线程池执行本地统计。登录状态只读，不向上游发请求。"""
         if not _authorized(request):
             return _deny()
         today = _today()
         if account:
-            acc = await run_in_threadpool(store.get_account_metadata, account)
+            acc = store.get_account_metadata(account)
             if not acc:
                 return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
             n = int(store.get_stat(account, today, "requests") or 0)
-            # 同步把 sidecar 侧的过期/停用状态透给 Magpie 面板，
-            # 避免 plugin-auth.json 仍显示「已登录」但模型静默消失。
-            return {
-                "ok": True,
-                "usage": _account_usage_payload(acc, n),
-            }
-        accs = await run_in_threadpool(store.list_accounts, platform or None)
+            reason = account_block_reason(acc)
+            result = _usage_payload(reason, n)
+            # 未记录失效 ≠ 刚刚验证有效。不要把连接失败等未知情况判为过期。
+            result["account_status"] = reason or "unknown"
+            return {"ok": True, "usage": result}
+        accs = store.list_accounts(platform or None)
         n = sum(int(store.get_stat(a.get("id", ""), today, "requests") or 0) for a in accs)
-        # 账号池模式：若该范围下已有账号且全部过期/停用，给出明确提示，
-        # 其余情况保持原有「今日请求」展示不变。
-        return {
-            "ok": True,
-            "usage": _pool_usage_payload(accs, n),
-        }
+        reasons = {account_block_reason(a) for a in accs}
+        reason = ""
+        if reasons and "" not in reasons:
+            reason = reasons.pop() if len(reasons) == 1 else "mixed"
+        return {"ok": True, "usage": _usage_payload(reason, n)}
 
     @router.post("/login/start")
     async def login_start(request: Request):
@@ -244,7 +243,7 @@ def create_internal_router(
             return JSONResponse(status_code=404, content={"ok": False, "error": "会话不存在"})
         return {
             "ok": True,
-            "state": login_mgr.state(session),
+            "state": await run_in_threadpool(login_mgr.state, session),
             "account": {"id": acc["id"], "name": acc.get("name", "")},
             # 服务重启检测：值变化说明会话状态文件已不可信（见 STARTED_AT）
             "started_at": STARTED_AT,
@@ -265,7 +264,7 @@ def create_internal_router(
         return {"ok": True, "account_id": session}
 
     @router.get("/login/pending/{platform}")
-    async def login_pending(platform: str, request: Request):
+    async def login_pending(platform: str, request: Request, session: str = ""):
         """认领「已完成登录、但 Magpie 没等到结果」的账号。
 
         sidecar 重启会把进行中的登录会话弄丢（内存 _procs 清空、状态文件
@@ -279,7 +278,9 @@ def create_internal_router(
             return JSONResponse(
                 status_code=400, content={"ok": False, "error": "该平台暂未开放"}
             )
-        acc_id = await run_in_threadpool(login_mgr.pending, platform)
+        if session and not valid_account_id(session):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid session"})
+        acc_id = await run_in_threadpool(login_mgr.pending, platform, session)
         return {"ok": True, "account_id": acc_id}
 
     @router.post("/login/cancel/{session}")
@@ -326,7 +327,7 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
         acc = await run_in_threadpool(store.get_account_metadata, account)
         if not acc:
             return JSONResponse(status_code=404, content={"ok": False, "error": "账号不存在"})
-        return {"ok": True, "state": login_mgr.state(account)}
+        return {"ok": True, "state": await run_in_threadpool(login_mgr.state, account)}
 
     @router.post("/models/discover")
     async def discover_models(request: Request):
@@ -358,46 +359,20 @@ h1{font-size:18px} code{background:#f3f3f3;padding:1px 5px;border-radius:4px}
     return router
 
 
-def _account_usage_payload(acc: dict, requests_today: int) -> dict:
-    """Build /internal/usage payload, surfacing expired/disabled sidecar state."""
-    base_window = {"name": "今日请求", "display": f"{requests_today} 次", "aside": True}
-    health = str(acc.get("health") or "").strip().lower()
-    enabled = int(acc.get("enabled", 1) or 0) != 0
-    if health == "expired":
-        return {
-            "error": "登录已过期，请在 Magpie 删除此账号后重新登录",
-            "windows": [{"name": "状态", "display": "已过期", "aside": True}, base_window],
-        }
-    if health == "keys_lost":
-        return {
-            "error": "本地凭据密钥失效，请重新登录",
-            "windows": [{"name": "状态", "display": "密钥失效", "aside": True}, base_window],
-        }
-    if not enabled:
-        return {
-            "error": "账号已停用，请重新登录或重新启用",
-            "windows": [{"name": "状态", "display": "已停用", "aside": True}, base_window],
-        }
-    return {"windows": [base_window]}
+_USAGE_WARNINGS = {
+    "expired": ("已过期", "登录已过期，请在 Magpie 供应商设置中重新登录"),
+    "keys_lost": ("密钥失效", "本地凭据密钥失效，请在 Magpie 供应商设置中重新登录"),
+    "disabled": ("已停用", "账号已停用，请在供应商设置中启用账号"),
+    "mixed": ("不可用", "当前没有可用账号，请分别检查登录和启用状态"),
+}
 
 
-def _pool_usage_payload(accs: list[dict], requests_today: int) -> dict:
-    """Build pool-level /internal/usage payload; warn only if all accounts unusable."""
+def _usage_payload(reason: str, requests_today: int) -> dict:
     base_window = {"name": "今日请求", "display": f"{requests_today} 次", "aside": True}
-    if accs:
-        usable = any(
-            int(a.get("enabled", 1) or 0) != 0
-            and str(a.get("health") or "").strip().lower() not in ("expired", "keys_lost")
-            for a in accs
-        )
-        if not usable:
-            if any(str(a.get("health") or "").strip().lower() == "expired" for a in accs):
-                return {
-                    "error": "当前账号均已过期，请删除后重新登录",
-                    "windows": [{"name": "状态", "display": "已过期", "aside": True}, base_window],
-                }
-            return {
-                "error": "当前账号均已停用，请重新登录或启用",
-                "windows": [{"name": "状态", "display": "已停用", "aside": True}, base_window],
-            }
-    return {"windows": [base_window]}
+    if not reason:
+        return {"windows": [base_window]}
+    label, message = _USAGE_WARNINGS[reason]
+    return {
+        "error": message,
+        "windows": [{"name": "状态", "display": label, "aside": True}, base_window],
+    }

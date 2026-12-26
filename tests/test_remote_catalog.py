@@ -93,6 +93,44 @@ def test_apply_remote_rules_respects_discovered_precedence():
     assert models_config.model_entry("qwen4-rule")["discovery"]["source"] == "remote_rule"
 
 
+@pytest.mark.parametrize("omitted", ["GLM-5.3-Flash", "glm-5.3-flash"])
+def test_remote_rules_preserve_omitted_builtins_and_merge_other_models(omitted):
+    cfg = models_config.default_catalog()
+    del cfg["models"]["GLM-5.3-Flash"]
+    models_config.save(cfg)
+    rules = {
+        "schema_version": 1,
+        "models": {
+            omitted: {"provider": "chatglm"},
+            "glm-5.4": {"provider": "chatglm", "internal": {"id": "updated"}},
+            "glm-new-rule": {"provider": "chatglm"},
+        },
+    }
+    result = remote_catalog.apply_remote_rules(rules)
+    assert result["skipped"] == {"chatglm": [omitted]}
+    assert result["updated"] == {"chatglm": ["GLM-5.4"]}
+    assert result["added"] == {"chatglm": ["glm-new-rule"]}
+    models_config.reload()
+    assert models_config.provider_models("chatglm") == ["GLM-5.4", "glm-new-rule"]
+    assert models_config.internal_id("GLM-5.4") == "updated"
+
+    # Explicit discovery retains its own insertion policy.
+    discovered = models_config.upsert_discovered_models("chatglm", [
+        {"id": "GLM-5.3-Flash", "source": "discovered"},
+    ])
+    assert discovered["added"] == ["GLM-5.3-Flash"]
+
+
+def test_remote_rules_leave_explicitly_empty_catalog_empty():
+    models_config.save({"schema_version": 2, "models": {}, "fallback_chains": {}})
+    result = remote_catalog.apply_remote_rules({
+        "schema_version": 1,
+        "models": {"GLM-5.4": {"provider": "chatglm"}, "glm-new-rule": {"provider": "chatglm"}},
+    })
+    assert result["skipped"] == {"chatglm": ["GLM-5.4", "glm-new-rule"]}
+    assert models_config.reload()["models"] == {}
+
+
 def test_repo_catalog_rules_json_is_valid():
     from pathlib import Path
 

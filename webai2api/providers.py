@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from logging import Logger
 
-from .adapters.base import AccountClient, GenericClientPool, account_ready
+from .adapters.base import AccountClient, GenericClientPool, account_enabled, account_ready
 from .adapters.deepseek.pool import build_pool as build_deepseek_pool
 from .adapters.chatglm.pool import build_pool as build_chatglm_pool
 from .adapters.kimi.pool import build_pool as build_kimi_pool
@@ -318,6 +318,35 @@ class ProviderRegistry:
         """被停用的平台名单（排序后，供 /state 与网关判定）。"""
         return sorted(provider_disabled_set(self.store))
 
+    def registration_catalog(self, allowed: set[str]) -> list[dict]:
+        """Magpie 的会话注册表。只读本地目录，账号暂时过期不注销模型。"""
+        if models_config.load().get("catalog_empty"):
+            return []
+        disabled = provider_disabled_set(self.store)
+        ready, expired = set(), set()
+        for account in self.store.list_accounts():
+            provider = account["provider"]
+            if (provider not in STATIC_PROVIDERS or provider in disabled
+                    or (allowed and account["id"] not in allowed)):
+                continue
+            # 自动停用会同时写入 enabled=0 与 expired。普通停用、登录
+            # 占位行及删除的账号不为注册表提供模型。
+            if account.get("health") == "expired":
+                expired.add(provider)
+            elif account_enabled(account) and account_ready(account):
+                ready.add(provider)
+
+        out = []
+        for provider, names in models_config.all_models().items():
+            if provider not in ready and provider not in expired:
+                continue
+            for mid in names:
+                entry = self._model_entry(mid, provider)
+                if provider not in ready:
+                    entry["tag"] = "需重新登录"
+                out.append(entry)
+        return out
+
     def model_catalog(self) -> list[dict]:
         """动态模型清单：默认清单 ∪ 账号配置里出现过的模型。
 
@@ -333,19 +362,10 @@ class ProviderRegistry:
             pass
         # 1) 默认清单，但有可用账号的 provider 才展示（含自定义站点）；
         #    被停用的平台即使还有账号也不展示。
-        #    「可用」与选号同口径：enabled=0（停用/连续鉴权失败自动停用）和
-        #    health=expired（凭证过期）的账号不算——否则 UI 会亮出一批
-        #    选了也只会报错的模型。
-        def usable(account: dict) -> bool:
-            return (
-                account_ready(account)
-                and int(account.get("enabled", 1) or 0) != 0
-                and (account.get("health") or "ok") != "expired"
-            )
-
+        #    与选号同口径，明确过期、停用、密钥失效的记录不算可用。
         active = {
             p for p in self._pools
-            if any(usable(a) for a in self.store.list_accounts(p))
+            if any(account_enabled(a) and account_ready(a) for a in self.store.list_accounts(p))
             and not self.is_disabled(p)
         }
         active = active or {p for p in self._pools if not self.is_disabled(p)}
@@ -450,11 +470,17 @@ class ProviderRegistry:
         self._auth_fails[account_id] = fails
         if fails >= 2:
             try:
+                row = self.store.get_account_metadata(account_id)
+                if not row:
+                    return False
                 self.store.update_account(account_id, enabled=0, health="expired")
             except Exception:
-                pass
+                self.logger.warning("账号 %s 无法更新登录状态", account_id)
+                return False
+            self._auth_fails.pop(account_id, None)
             self.logger.warning("账号 %s 连续鉴权失败，已自动停用", account_id)
-            self.refresh()
+            # 只让对应平台在下次选择时同步，保留其他账号冷却及正在处理的对话。
+            self.invalidate_accounts(row["provider"])
             return True
         return False
 
@@ -467,6 +493,12 @@ class ProviderRegistry:
             if ac:
                 return ac
         return None
+
+    def invalidate_accounts(self, provider: str) -> None:
+        """在下次常规选号时同步该平台，保留在用客户端和冷却状态。"""
+        pool = self._pools.get(provider)
+        if pool is not None:
+            pool.invalidate_accounts()
 
     def refresh(self, provider: str | None = None) -> None:
         """刷新账号池。指定 provider 时只重建该平台的池（增删账号只需一个）。"""

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from logging import Logger
 from typing import Callable, Literal
 
 from .. import credential_mode
+from ..errors import classify_failure
 from ..store import Store
 
 
@@ -54,6 +56,21 @@ class AttemptBudgetExhausted(RuntimeError):
     """Request-wide retry budget exhausted; not an account failure."""
 
 
+def take_generation(payload: dict, reason: str = "") -> None:
+    """Debit once just before opening a generation in a budget-aware adapter."""
+    budget = payload.get("_wapi_attempt_budget")
+    previous = payload.pop("_wapi_attempt_reason", "")
+    if budget is not None and not budget.take(reason or previous):
+        raise AttemptBudgetExhausted("request attempt budget exhausted")
+
+
+class ToolResponseError(RuntimeError):
+    """The reply did not satisfy the requested tool contract."""
+
+    status_code = 422
+    code = "tool_required_error"
+
+
 AbortStatus = Literal[
     "stopped", "already_done", "unknown_request", "unsupported", "timeout", "error"
 ]
@@ -77,6 +94,12 @@ RATE_COOLDOWN_FIRST = 60
 RATE_COOLDOWN_CAP = 300
 # 两次限流间隔超过这个时长，视为新的一轮：计数重置，冷却从 60s 重新开始。
 RATE_DECAY_SECONDS = 600
+
+
+def account_enabled(account: dict) -> bool:
+    """过期或本机密钥失效的记录即使仍有登录标记，也不能加入活动池。"""
+    return (int(account.get("enabled") or 0) != 0
+            and account.get("health") not in ("expired", "keys_lost"))
 
 
 def account_ready(account: dict) -> bool:
@@ -139,9 +162,15 @@ class Lease:
             callback()
 
 
-def _is_rate_limited(exc: Exception) -> bool:
-    low = str(exc).lower()
-    return any(w in low for w in ("429", "rate limit", "too many", "限流", "频繁"))
+@dataclass
+class AccountCooldown:
+    """只保存计时和错误类别，按账号共享，不绑定任何一代客户端。"""
+
+    until: float = 0.0
+    reason: str = ""
+    rate_hits: int = 0
+    rate_last: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 class AccountClient:
@@ -152,17 +181,13 @@ class AccountClient:
         "upstream_requests", "rate_limit_hits",
     )
 
-    def __init__(self, account: dict, client, config, store: Store | None = None) -> None:
+    def __init__(self, account: dict, client, config, store: Store | None = None,
+                 *, cooldown: AccountCooldown | None = None) -> None:
         self.account = account
         self.client = client
         self.config = config
         self.store = store
-        self.cooldown_until = 0.0
-        # 最近一次该账号被冷却的失败类别（upstream_auth/rate_limited/...）；
-        # 网关据此在“全部账号冷却”时区分「重新登录」与「限流等待」。
-        self.last_failure_reason = ""
-        self.rate_hits = 0
-        self._rate_last = 0.0
+        self._cooldown = cooldown if cooldown is not None else AccountCooldown()
         # ── 日请求配额：有 store 时持久化（跨重启累计、按自然日归零）──
         self.daily_limit = int(getattr(config, "daily_request_limit", 0) or 0)
         self._daily_day = time.strftime("%Y-%m-%d")
@@ -276,32 +301,80 @@ class AccountClient:
             if self._lease is lease:
                 self._lease = None
 
+    # 兼容原来的属性接口；账号重建后，在途请求仍可更新同一个冷却状态。
+    @property
+    def cooldown_until(self) -> float:
+        return self._cooldown.until
+
+    @cooldown_until.setter
+    def cooldown_until(self, value: float) -> None:
+        self._cooldown.until = value
+
+    @property
+    def last_failure_reason(self) -> str:
+        return self._cooldown.reason
+
+    @last_failure_reason.setter
+    def last_failure_reason(self, value: str) -> None:
+        self._cooldown.reason = value
+
+    @property
+    def rate_hits(self) -> int:
+        return self._cooldown.rate_hits
+
+    @rate_hits.setter
+    def rate_hits(self, value: int) -> None:
+        self._cooldown.rate_hits = value
+
+    @property
+    def _rate_last(self) -> float:
+        return self._cooldown.rate_last
+
+    @_rate_last.setter
+    def _rate_last(self, value: float) -> None:
+        self._cooldown.rate_last = value
+
     def healthy(self) -> bool:
-        return self.cooldown_until < time.time()
+        return self.cooldown_left() == 0
 
     def cooldown_left(self) -> int:
-        return max(0, int(self.cooldown_until - time.time()))
+        with self._cooldown.lock:
+            return max(0, math.ceil(self._cooldown.until - time.time()))
+
+    def inherit_cooldown(self, old: AccountClient) -> None:
+        self._cooldown = old._cooldown
 
     def mark_bad(self, seconds: int = COOLDOWN_SECONDS, exc: Exception | None = None) -> None:
-        # 限流：首次 60 秒，连续命中逐步翻倍，封顶 5 分钟；隔 10 分钟
-        # 没再撞就重新计数（否则偶尔几次限流会把冷却越叠越长）。
-        if exc is not None and _is_rate_limited(exc):
+        reason = classify_failure(exc).reason if exc is not None else ""
+        self._extend_cooldown(seconds, reason)
+
+    def _extend_cooldown(self, seconds: int, reason: str) -> None:
+        state = self._cooldown
+        with state.lock:
             now = time.time()
-            if self._rate_last and now - self._rate_last > RATE_DECAY_SECONDS:
-                self.rate_hits = 0
-            self._rate_last = now
-            self.rate_hits += 1
-            seconds = min(
-                RATE_COOLDOWN_CAP,
-                RATE_COOLDOWN_FIRST * (2 ** (self.rate_hits - 1)),
-            )
-        self.cooldown_until = time.time() + seconds
+            if reason == "rate_limited":
+                if state.rate_last and now - state.rate_last > RATE_DECAY_SECONDS:
+                    state.rate_hits = 0
+                state.rate_last = now
+                state.rate_hits += 1
+                seconds = min(
+                    RATE_COOLDOWN_CAP,
+                    RATE_COOLDOWN_FIRST * (2 ** (state.rate_hits - 1)),
+                )
+            # 迟到的短冷却不能缩短更长的限制或覆盖其错误提示。
+            if now + seconds > state.until:
+                state.until = now + seconds
+                state.reason = reason
 
     def mark_ok(self) -> None:
-        self.cooldown_until = 0.0
-        self.last_failure_reason = ""
-        self.rate_hits = 0
-        self._rate_last = 0.0
+        state = self._cooldown
+        with state.lock:
+            # 并发请求的迟到成功仍应记账，但不能解除另一个请求触发的冷却。
+            if state.until <= time.time():
+                state.until = 0.0
+                state.reason = ""
+                state.rate_hits = 0
+                state.rate_last = 0.0
         self._roll_day()
         self._daily_count += 1
         if self.store is not None and self._account_id():
@@ -400,6 +473,7 @@ class GenericClientPool:
         self._client_factory = client_factory
         self._lock = threading.Lock()
         self._clients: dict[str, AccountClient] = {}
+        self._cooldowns: dict[str, AccountCooldown] = {}
         self._rr = 0
         self._last_sync = 0.0
 
@@ -414,14 +488,17 @@ class GenericClientPool:
             return
         self._last_sync = now
 
-        accounts = self.store.list_accounts(self.provider)
-        want = {a["id"] for a in accounts if a.get("enabled")}
+        rows = self.store.list_accounts(self.provider)
+        # 全量刷新或暂时停用也不能绕过截止时间；仅删除账号时丢弃计时。
+        for aid in self._cooldowns.keys() - {a["id"] for a in rows}:
+            del self._cooldowns[aid]
+        accounts = [a for a in rows if account_enabled(a)]
+        want = {a["id"] for a in accounts}
         for aid in list(self._clients.keys()):
             if aid not in want:
-                self._clients.pop(aid, None)
+                # 只释放已退出活动池的客户端，其余账号可能还持有在途租约。
+                dispose_client(self._clients.pop(aid).client)
         for a in accounts:
-            if not a.get("enabled"):
-                continue
             cached = self._clients.get(a["id"])
             if (
                 cached
@@ -439,14 +516,18 @@ class GenericClientPool:
                 cfg = self._build_config(self.store, a)
                 client = self._client_factory(cfg, self.logger)
                 old = self._clients.get(a["id"])
-                ac = AccountClient(a, client, cfg, store=self.store)
+                cooldown = self._cooldowns.setdefault(a["id"], AccountCooldown())
+                ac = AccountClient(a, client, cfg, store=self.store, cooldown=cooldown)
                 if old:
-                    ac.cooldown_until = old.cooldown_until
-                    ac.rate_hits = old.rate_hits
                     dispose_client(old.client)
                 self._clients[a["id"]] = ac
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("账号 %s 初始化失败: %s", a.get("name"), exc)
+
+    def invalidate_accounts(self) -> None:
+        """跳过下一次增量同步的五秒缓存，不清空客户端。"""
+        with self._lock:
+            self._last_sync = 0.0
 
     def refresh(self) -> None:
         with self._lock:
@@ -473,46 +554,20 @@ class GenericClientPool:
              allowed: set[str] | None = None,
              prefer: str | None = None,
              single_active: bool = False) -> AccountClient | None:
-        """轮询选一个"健康"的可用账号，可排除 / 限定范围 / 优先指定。
-
-        全部处于冷却时，只有冷却快结束（≤45 秒）才勉强放行，
-        否则返回 None，让上层直接告诉用户"稍后再试"，避免继续撞限流。
-        """
+        """只在冷却已结束的账号中轮询，指定偏好也不能提前放行。"""
         exclude = exclude or set()
         with self._lock:
             self._sync()
-            def enabled(c) -> bool:
-                # 库里 enabled=0（用户停用/连续鉴权失败自动停用）绝不参与选号
-                return int(c.account.get("enabled", 1) or 0) != 0
-
             items = [c for c in self._clients.values()
-                     if c.account["id"] not in exclude and c.healthy() and enabled(c)
-                     and (c.account.get("health") or "ok") != "expired"
+                     if c.account["id"] not in exclude and c.healthy() and account_enabled(c.account)
                      and account_ready(c.account) and not c.daily_exhausted()
                      and not (single_active and c.lease_busy())]
-            if not items:
-                cooling = [c for c in self._clients.values()
-                           if c.account["id"] not in exclude and enabled(c)
-                           and (c.account.get("health") or "ok") != "expired"
-                           and account_ready(c.account)
-                           and not c.daily_exhausted()
-                           and not (single_active and c.lease_busy())]
-                cooling = [c for c in cooling if c.cooldown_left() <= 45]
-                items = cooling
             if allowed:
                 items = [c for c in items if c.account["id"] in allowed]
             if not items:
                 return None
-            # 两级选号：库里 health 标记为 error/expired 的账号不参与轮询，
-            # 只作兜底（好号全冷却时才轮到它们）。凭证过期的号只吃 600s
-            # 内存冷却，冷却一过又会被选中——连续两次 auth 失败才自动停用，
-            # 窗口期内请求反复撞死号（2026-10-29 冒烟实测）。
-            # 重新登录或面板健康检查通过会把 health 置回 ok，恢复可选。
-            good = [
-                c
-                for c in items
-                if (c.account.get("health") or "ok") not in ("error", "expired")
-            ]
+            # 只有普通 error 可以兜底，过期和密钥失效账号已在同步时排除。
+            good = [c for c in items if c.account.get("health") != "error"]
             if good:
                 items = good
             if prefer:
@@ -530,8 +585,7 @@ class GenericClientPool:
             self._sync()
             items = [
                 c for c in self._clients.values()
-                if int(c.account.get("enabled", 1) or 0) != 0
-                and (c.account.get("health") or "ok") != "expired"
+                if c.healthy() and account_enabled(c.account)
                 and account_ready(c.account)
                 and not c.daily_exhausted()
             ]
@@ -543,8 +597,8 @@ class GenericClientPool:
         """各账号剩余冷却秒数（>0 表示正在休息）。"""
         with self._lock:
             self._sync()
-            return {aid: c.cooldown_left() for aid, c in self._clients.items()
-                    if c.cooldown_left() > 0}
+            return {aid: left for aid, c in self._clients.items()
+                    if (left := c.cooldown_left()) > 0}
 
     def pick_by_id(self, account_id: str) -> AccountClient | None:
         with self._lock:

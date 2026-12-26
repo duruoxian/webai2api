@@ -370,6 +370,54 @@ test("compiled models can be resolved by api id rather than only the host's mode
   assert.deepEqual(pins, [null, "acc-catalog-yuanbao"]);
 });
 
+test("case-only request changes preserve the registered account and target website in errors", async () => {
+  const seen = [];
+  const hooks = hooksWith(async (_url, init) => {
+    seen.push([JSON.parse(init.body).model, init.headers.get("x-account-id")]);
+    return new Response(null, { status: 401, headers: { "x-webai-reason": "account_unavailable" } });
+  });
+  const bound = async () => ({ metadata: { platform: "kimi", account: "acc-kimi" } });
+  const loaded = await hooks.auth.loader(bound, { models: {
+    "kimi-k3": { options: { webai2apiPlatform: "kimi" } },
+    choice: { api: { id: "wire-model" }, provider: "kimi" },
+  } });
+  const requests = ["KIMI-K3", "webai2api/KIMI-K3", "webai2api/WIRE-MODEL"];
+  for (const model of requests) {
+    const response = await request(loaded, model);
+    assert.match((await response.json()).error.message, /Kimi/);
+  }
+  assert.deepEqual(seen, requests.map(model => [model, "acc-kimi"]));
+});
+
+test("matching only by case does not enable legacy model retries", async () => {
+  const paths = [];
+  const hooks = hooksWith(async (url) => {
+    paths.push(new URL(url).pathname);
+    return new Response(null, { status: 429 });
+  });
+  const loaded = await hooks.auth.loader(async () => signedIn(), { models: { "kimi-k3": { provider: "kimi" } } });
+  assert.equal((await request(loaded, "webai2api/KIMI-K3")).status, 429);
+  assert.deepEqual(paths, ["/v1/chat/completions"]);
+});
+
+test("a case-insensitive full ID wins over the short ID and ambiguous matches never pin", async () => {
+  const pins = [];
+  const hooks = hooksWith(async (_url, init) => {
+    pins.push(init.headers.get("x-account-id"));
+    return json({ choices: [] });
+  });
+  const loaded = await hooks.auth.loader(async () => signedIn(), { models: {
+    "webai2api/GLM-5.4": { provider: "yuanbao" }, "glm-5.4": { provider: "chatglm" },
+    "webai2api/HY4": { provider: "custom" }, hy4: { provider: "yuanbao" },
+    "webai2api/Ds": { provider: "yuanbao" }, "webai2api/DS": { provider: "kimi" }, ds: {},
+    first: { api: { id: "WIRE" }, provider: "yuanbao" }, second: { api: { id: "Wire" }, provider: "custom" },
+  } });
+  for (const model of ["webai2api/glm-5.4", "webai2api/hy4", "webai2api/ds", "wire", "other/hy4", "hy4"]) {
+    await request(loaded, model);
+  }
+  assert.deepEqual(pins, ["acc-catalog-yuanbao", null, null, null, null, "acc-catalog-yuanbao"]);
+});
+
 test("ownership stays loader-local and legacy loaders retain unowned prefix binding", async () => {
   const pins = [];
   const hooks = hooksWith(async (_url, init) => {
