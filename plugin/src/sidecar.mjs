@@ -105,6 +105,12 @@ function fileHash(file) {
   return state.digest("hex");
 }
 
+// 冻结版 sidecar（webai2api.exe）把运行日志 webai2api.log 及轮转文件写在
+// exe 同级；headless 下 exe 就在校验缓存里。日志不是安装内容，纳入文件集合
+// 校验会让缓存每次运行后都被判损坏并整份重下。只放过这些日志名，其余多文件 /
+// 少文件 / 内容改动仍然判失败，保持严格完整性。
+const runtimeLog = (name) => /(?:^|\/)webai2api\.log(?:\.\d+)?$/i.test(name);
+
 function verifyDirectory(directory, asset) {
   if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) throw failure("cache root is not a real directory");
   const actual = new Map();
@@ -113,8 +119,9 @@ function verifyDirectory(directory, asset) {
       const name = prefix + entry, local = path.join(folder, entry), info = lstatSync(local);
       if (!safeName(name) || info.isSymbolicLink()) throw failure("unsafe cache path / symlink");
       if (info.isDirectory()) visit(local, name + "/");
-      else if (info.isFile() && info.nlink === 1) actual.set(name, info);
-      else throw failure("cache contains a non-regular file");
+      else if (info.isFile() && info.nlink === 1) {
+        if (!runtimeLog(name)) actual.set(name, info);
+      } else throw failure("cache contains a non-regular file");
     }
   }
   visit(directory);
@@ -245,7 +252,11 @@ async function downloadSidecar({ dataDir, fetchImpl, log, manifest, asset }) {
   if (lstatSync(parent).isSymbolicLink()) throw failure("cache parent is a symlink");
   if (existsSync(cacheDir)) {
     try { return verifyDirectory(cacheDir, asset); }
-    catch { rmSync(cacheDir, { recursive: true, force: true }); }
+    catch (err) {
+      // 不能静默删缓存：真实校验原因必须留在日志里，否则“又去下载”无从解释。
+      log(`[webai2api] sidecar 缓存校验失败，将重新下载: ${err?.message || err}`);
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   }
   const key = path.resolve(cacheDir) + ":" + asset.bundle_sha256;
   if (installing.has(key)) return installing.get(key);

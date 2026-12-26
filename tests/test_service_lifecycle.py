@@ -792,3 +792,20 @@ def test_acquire_or_exit_desktop_lock_busy_opens_existing_panel(run_module, monk
     monkeypatch.setattr(run_module, "_open_existing_panel", opened)
     assert run_module._acquire_or_exit(busy, False, False, LOGGER) is None
     opened.assert_called_once()
+
+
+def test_frozen_headless_and_helper_logs_stay_out_of_verified_sidecar_cache(run_module, monkeypatch, tmp_path):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(run_module.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(run_module.sys, "executable", str(cache / "webai2api.exe"))
+    monkeypatch.setenv("WAPI_DATA_DIR", str(tmp_path / "data"))
+    data_logs = str(tmp_path / "data" / "logs")
+    # Magpie headless 与登录/中继子进程的 exe 在插件严格校验的缓存里：
+    # 日志必须落到数据目录，不能写回 exe 同级把缓存校验弄坏。
+    assert run_module._default_log_dir(["webai2api.exe", "--headless", "--port", "18321"]) == data_logs
+    assert run_module._default_log_dir(["webai2api.exe", "--login", "acc-1"]) == data_logs
+    assert run_module._default_log_dir(["webai2api.exe", "--relay-qwen", "acc-1"]) == data_logs
+    assert run_module._default_log_dir(["webai2api.exe", "--relay-yuanbao", "acc-1"]) == data_logs
+    # 桌面窗口版历史行为不变：日志仍写在 exe 同级。
+    assert run_module._default_log_dir(["webai2api.exe"]) == str(cache)
+

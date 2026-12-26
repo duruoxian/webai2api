@@ -255,8 +255,31 @@ def _desktop_tray(app, admin_url: str, base_url: str, holder: dict, logger) -> b
         watcher.join()
 
 
+def _default_log_dir(argv: list[str]) -> str:
+    """日志目录：源码运行用仓库根；冻结后桌面窗口版沿用 exe 同级。
+
+    ``--headless``（Magpie 插件）与 ``--login`` / ``--relay-*`` 子进程的 exe
+    装在插件严格校验的 sidecar 缓存里，不能往那里写 ``webai2api.log*``——
+    多出日志文件会让缓存校验（文件集合）失败，插件会把整份缓存删掉重下。
+    这些模式改用 ``platform.paths.log_dir()``（遵循 ``WAPI_DATA_DIR``，落到
+    ``<data>/logs``；未设置时按平台落 ``%LOCALAPPDATA%/webai2api/logs``）。
+    """
+    if not getattr(sys, "frozen", False):
+        return os.path.dirname(__file__)
+    args = list(argv[1:])
+    helper = bool(args) and args[0] in ("--login", "--relay-qwen", "--relay-yuanbao")
+    if "--headless" in args or helper:
+        try:
+            from webai2api.platform import paths as platform_paths
+
+            return str(platform_paths.log_dir())
+        except Exception:  # noqa: BLE001
+            pass
+    return os.path.dirname(sys.executable)
+
+
 def main() -> None:
-    log_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
+    log_dir = _default_log_dir(sys.argv)
     # windowed exe 下 sys.stdout/stderr 为 None，会让 uvicorn / logging 报错。
     log_handler = _open_log(log_dir)
     log_path = log_handler.baseFilename

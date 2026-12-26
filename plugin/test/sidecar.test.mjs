@@ -662,6 +662,36 @@ test("cache缺依赖或多文件自动废弃并从可信ZIP重建", async (t) =>
   }
 });
 
+test("sidecar 写进缓存的运行日志及轮转文件不算损坏，也不触发重下", async (t) => {
+  clearResolverOverrides(t);
+  for (const root of ["", "webai2api"]) {
+    const fixture = pinnedFixture({ root }), args = integrityArgs(fixture), cache = seedPinnedCache(fixture, args.dataDir);
+    const prefix = root ? `${root}/` : "";
+    writeFileSync(path.join(cache, `${prefix}webai2api.log`), "runtime log\n");
+    writeFileSync(path.join(cache, `${prefix}webai2api.log.1`), "rotated log\n");
+    let downloads = 0;
+    const fetcher = args.fetchImpl;
+    args.fetchImpl = async (...params) => { downloads += 1; return fetcher(...params); };
+    assert.equal((await resolveCmd(args))[0], path.join(cache, fixture.asset.exec_relpath));
+    assert.equal(downloads, 0, "运行日志不该让缓存失效重下");
+    // 只放过 webai2api.log 及其数字轮转后缀；其他多出来的文件仍判损坏并重建。
+    writeFileSync(path.join(cache, `${prefix}webai2api.log.evil`), "not a rotation");
+    await resolveCmd(args);
+    assert.equal(downloads, 1, "非日志文件必须仍触发可信重建");
+    assert.equal(existsSync(path.join(cache, `${prefix}webai2api.log.evil`)), false);
+  }
+});
+
+test("cache 校验失败时把真实原因写日志再重建", async (t) => {
+  clearResolverOverrides(t);
+  const fixture = pinnedFixture(), args = integrityArgs(fixture), cache = seedPinnedCache(fixture, args.dataDir);
+  const logs = [];
+  args.log = (message) => logs.push(message);
+  writeFileSync(path.join(cache, "extra.dll"), "unlisted");
+  await resolveCmd(args);
+  assert.ok(logs.some((m) => /缓存校验失败/.test(m) && /mismatch/.test(m)), logs.join("\n"));
+});
+
 test("内置整包也必须匹配可信manifest，不能以任意exe跳过校验", async (t) => {
   clearResolverOverrides(t);
   const fixture = pinnedFixture(), args = integrityArgs(fixture), cache = seedPinnedCache(fixture, dir());

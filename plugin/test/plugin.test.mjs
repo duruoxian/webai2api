@@ -890,6 +890,97 @@ test("登录启动时 sidecar 进程提前退出，显示真实原因而非「�
   assert.doesNotMatch(res.error, /正在启动/);
 });
 
+test("sidecar 准备超过 authorize 预算时说明在准备什么，callback 就绪后自动完成登录", async (t) => {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  let releaseHealth;
+  const gate = new Promise((resolve) => {
+    releaseHealth = resolve;
+  });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const u = new URL(String(url));
+    assert.equal(u.hostname, "127.0.0.1", "ensureSidecar 只探测本地 health/accounts");
+    if (u.pathname === "/health") {
+      await gate;
+      return new Response(JSON.stringify({ version: "fixture-sidecar", protocol_version: 1 }), { status: 200 });
+    }
+    if (u.pathname === "/internal/accounts") {
+      return new Response(JSON.stringify({ ok: true, accounts: [] }), { status: 200 });
+    }
+    throw new Error(`unexpected ${u.pathname}`);
+  });
+  const apiCalls = [];
+  const hooks = await WebAI2API(fakeInput(), {
+    authorizeWaitMs: 30,
+    pollIntervalMs: 0,
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      apiCalls.push(u.pathname);
+      if (u.pathname === "/internal/login/start") return new Response(JSON.stringify({ ok: true, session: "acc-7" }));
+      if (u.pathname === "/internal/login/status/acc-7") {
+        return new Response(JSON.stringify({ ok: true, state: { status: "success" }, account: { id: "acc-7" } }));
+      }
+      if (u.pathname === "/internal/login/claim/acc-7") {
+        return new Response(JSON.stringify({ ok: true, account_id: "acc-7" }));
+      }
+      throw new Error(`unexpected api ${u.pathname}`);
+    },
+  });
+  const method = hooks.auth.methods[0];
+  const began = Date.now();
+  const res = await method.authorize([], {});
+  assert.ok(Date.now() - began < 2000, "authorize 不能等满 Magpie 的 1 分钟");
+  assert.equal(res.url, "");
+  assert.equal(res.method, "auto");
+  assert.equal(res.opened, true);
+  assert.match(res.instructions, /正在准备.*登录窗口/);
+  assert.match(res.instructions, /下载约 43 MB/);
+  assert.match(res.instructions, /校验/);
+  assert.match(res.instructions, /会自动弹出/);
+  assert.equal(apiCalls.length, 0, "sidecar 未就绪时 authorize 不调用开窗");
+  releaseHealth();
+  const done = await res.callback(undefined, {});
+  assert.equal(done.type, "success");
+  assert.equal(done.metadata.account, "acc-7");
+  assert.ok(apiCalls.includes("/internal/login/start"));
+});
+
+test("sidecar 准备失败时 callback 返回可读原因而非「正在启动」", async (t) => {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let fail = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    await gate;
+    if (fail) throw new Error("ECONNRESET: The socket connection was closed unexpectedly");
+    return new Response(JSON.stringify({ version: "fixture", protocol_version: 1 }), { status: 200 });
+  });
+  const hooks = await WebAI2API(fakeInput(), {
+    authorizeWaitMs: 20,
+    pollIntervalMs: 0,
+    fetchImpl: async () => {
+      throw new Error("sidecar api must not be called");
+    },
+  });
+  const method = hooks.auth.methods[0];
+  const res = await method.authorize([], {});
+  assert.equal(res.type, undefined, "authorize 返回等待态而非 failed");
+  assert.match(res.instructions, /正在准备/);
+  fail = true;
+  release();
+  const done = await res.callback(undefined, {});
+  assert.equal(done.type, "failed");
+  assert.match(done.error, /无法下载 sidecar/);
+  assert.doesNotMatch(done.error, /正在启动/);
+});
+
 for (const failedStarts of [1, 2]) {
   test(`首次 ensure 失败后同一 loader 可恢复并发送固定账号请求（失败 ${failedStarts} 次）`, async (t) => {
     let starts = 0;
