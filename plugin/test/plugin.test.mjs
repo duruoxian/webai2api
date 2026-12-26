@@ -846,6 +846,50 @@ test("登录启动连不上 sidecar 时返回可读失败，不抛原始错误",
   assert.doesNotMatch(res.error, /ECONNREFUSED/);
 });
 
+test("登录启动时 sidecar 下载被网络中断，显示下载失败原因而非「正在启动」", async (t) => {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("ECONNRESET: The socket connection was closed unexpectedly");
+  });
+  const hooks = await WebAI2API(fakeInput(), {});
+  const method = hooks.auth.methods.find((m) => m.type === "oauth");
+  const res = await method.authorize([], {});
+  assert.equal(res.type, "failed");
+  assert.match(res.error, /无法下载 sidecar/);
+  assert.match(res.error, /网络/);
+  assert.doesNotMatch(res.error, /正在启动/);
+  assert.doesNotMatch(res.error, /ECONNRESET/);
+});
+
+test("登录启动时 sidecar 进程提前退出，显示真实原因而非「正在启动」", async (t) => {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  t.mock.method(childProcess, "spawn", () => ({
+    pid: 700123,
+    exitCode: 2,
+    signalCode: null,
+    on() {
+      this.exitCode = 2;
+    },
+    unref() {},
+    kill() {},
+  }));
+  syncBuiltinESMExports();
+  t.mock.method(globalThis, "fetch", async () => new Response("", { status: 503 }));
+  const hooks = await WebAI2API(fakeInput(), { command: ["fixture-sidecar"], token: "t" });
+  const method = hooks.auth.methods.find((m) => m.type === "oauth");
+  const res = await method.authorize([], {});
+  assert.equal(res.type, "failed");
+  assert.match(res.error, /sidecar 进程提前退出/);
+  assert.match(res.error, /退出码 2/);
+  assert.doesNotMatch(res.error, /正在启动/);
+});
+
 for (const failedStarts of [1, 2]) {
   test(`首次 ensure 失败后同一 loader 可恢复并发送固定账号请求（失败 ${failedStarts} 次）`, async (t) => {
     let starts = 0;
@@ -901,7 +945,7 @@ for (const failedStarts of [1, 2]) {
       body: JSON.stringify({ model: "GLM-5.4", messages: [{ role: "user", content: "hello" }] }),
     });
     if (failedStarts > 1) {
-      await assert.rejects(request(), /本地服务正在启动/);
+      await assert.rejects(request(), /本地服务启动失败.*提前退出/);
       assert.equal(requests.length, 0, "再次启动失败时不得发送生成请求");
     }
     const response = await request();

@@ -26,6 +26,22 @@ const isSidecarDown = (err) =>
     String(err?.message || err)
   );
 const SIDECAR_DOWN_TEXT = "本地服务正在启动，请稍后重试（无需操作）";
+// sidecar 起不来时，登录窗口/推理请求只能看到这里返回的文案；把真实原因
+// （下载被网络中断、安装包校验失败、进程提前退出、端口被占……）如实说出来，
+// 不能一律伪装成「正在启动，请稍后重试」让人干等。
+const sidecarStartErrorText = (err) => {
+  const reason = String(err?.message || err || "").trim();
+  if (!reason || /ECONNREFUSED|Connection refused/i.test(reason)) return SIDECAR_DOWN_TEXT;
+  // doEnsure 自己给出的结论（进程提前退出、端口被占、校验失败……）原样带上，
+  // 免得 stderr 里碰巧出现 timeout 等字样时被误判成下载失败。
+  const concluded = /^(?:找不到 sidecar|无效的 sidecar 端口|sidecar 端口已占用|sidecar 进程提前退出|sidecar 启动超时|sidecar 下载失败|sidecar integrity|没有可用的 spawn)/;
+  if (!concluded.test(reason) &&
+      /ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|fetch failed|Unable to connect|socket hang up|aborted|timeout|timed out/i.test(reason)) {
+    return "本地服务启动失败：无法下载 sidecar（网络连接中断或超时）。请检查网络或代理后重试";
+  }
+  const short = reason.length > 300 ? `${reason.slice(0, 300)}…` : reason;
+  return `本地服务启动失败：${short}`;
+};
 const isConnectionRefused = (err) =>
   err?.code === "ECONNREFUSED" || err?.cause?.code === "ECONNREFUSED" ||
   /ECONNREFUSED|Connection refused/i.test(String(err?.message || err));
@@ -388,8 +404,8 @@ function makeHooks(input, options = {}) {
     try {
       sc = await getSidecar();
     } catch (err) {
-      log(`[webai2api] 登录失败（sidecar 未就绪）: ${err?.message || err}`);
-      return { type: "failed", error: SIDECAR_DOWN_TEXT };
+      log(`[webai2api] 登录失败（sidecar 不可用）: ${err?.message || err}`);
+      return { type: "failed", error: sidecarStartErrorText(err) };
     }
     let res;
     try {
@@ -419,7 +435,7 @@ function makeHooks(input, options = {}) {
         });
       } catch (retryErr) {
         log(`[webai2api] 登录启动失败: ${retryErr?.message || retryErr}`);
-        return { type: "failed", error: SIDECAR_DOWN_TEXT };
+        return { type: "failed", error: sidecarStartErrorText(retryErr) };
       }
     }
     const data = await res.json().catch(() => ({}));
@@ -533,7 +549,7 @@ function makeHooks(input, options = {}) {
                 sc = await getSidecar();
               } catch (err) {
                 log(`[webai2api] sidecar unavailable: ${err?.message || err}`);
-                throw new Error(SIDECAR_DOWN_TEXT);
+                throw new Error(sidecarStartErrorText(err));
               }
             }
             // 没登录、且没开账号池：直接说清楚，别悄悄用 sidecar 里的旧账号
