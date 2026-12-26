@@ -1143,3 +1143,96 @@ html[data-theme=dark] .prov-sk::after,html[data-theme=dark] .prov-sk-ic::after,
 html[data-theme=dark] .prov-sk-lines i::after,html[data-theme=dark] .prov-sk-knob::after{
   background:linear-gradient(90deg,transparent,rgba(255,255,255,.07),transparent);
 }
+
+/* 独立面板的连接摘要与后台任务 */
+.service-card,.service-title,.service-address>div,.activity-setting{
+  display:flex;align-items:center;gap:12px
+}
+.service-card{justify-content:space-between;padding:18px 20px;flex-wrap:wrap}
+.service-title{gap:9px}
+#serviceDot{width:9px;height:9px;border-radius:50%;background:var(--text3);flex:none}
+#serviceDot.connected{background:var(--green);box-shadow:0 0 0 4px rgba(52,199,89,.13)}
+#serviceDot.disconnected{background:var(--red);box-shadow:0 0 0 4px rgba(255,59,48,.12)}
+#serviceStatus{font-weight:600;letter-spacing:-.02em;font-size:18px}
+#serviceVersion,.service-address>span{font-size:12px;color:var(--text2)}
+#serviceNote,.preview-note,.activity-setting small,.guide-step small{
+  display:block;color:var(--text2);font-weight:400;font-size:12.5px;line-height:1.55
+}
+#serviceNote{margin:6px 0 0 18px}
+.service-address>div{margin-top:5px;padding:4px 5px 4px 12px;background:var(--input-bg);
+  border-radius:11px;border:1px solid var(--hairline);justify-content:space-between}
+#serviceUrl{font:13px/1.4 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.service-address .btn{flex:none}
+#syncProblem{background:var(--surface-flat);border-left:3px solid var(--red);
+  border-radius:8px;margin:0 0 12px;padding:12px 14px;font-size:13px}
+button.guide-step{align-items:center;text-align:left;padding:12px;color:var(--text);font-size:14px}
+button.guide-step.done{opacity:1}
+button.guide-step.done .gs-n{color:var(--text)}
+button.guide-step:hover{border-color:var(--accent);background:var(--accent-soft)}
+.guide-step svg{margin-left:auto;color:var(--text2);flex:none}
+.guide-step small,.activity-setting small{margin-top:3px}
+.preview-note{margin:0 0 8px}
+.activity-setting{justify-content:space-between;padding:12px 0;cursor:pointer;font-size:14px}
+.activity-setting+.activity-setting{border-top:1px solid var(--hairline)}
+.activity-setting:last-child{padding-bottom:0}
+.activity-setting input{flex:none;appearance:none;background:var(--seg-bg);
+  width:40px;height:24px;border-radius:20px;padding:3px;cursor:pointer}
+.activity-setting input:before{display:block;content:"";height:18px;width:18px;
+  background:white;box-shadow:0 1px 4px rgba(0,0,0,.2);border-radius:50%}
+.activity-setting input:checked{background:var(--accent)}
+.activity-setting input:checked:before{transform:translateX(16px)}
+.activity-setting input:disabled{opacity:.6}
+@media(max-width:800px){
+  .wrap{padding:10px 12px 48px}
+  .tabs-bar{gap:8px;top:6px}
+  .tabs-bar .seg button{padding:7px 10px}
+  .guide-steps{display:grid;grid-template-columns:1fr;gap:7px}
+  button.guide-step{padding:9px 10px}
+  .service-address,.service-summary{width:100%;min-width:0}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat{min-width:0}
+  .stat .num{overflow-wrap:anywhere}
+}
+@media(max-width:655px){
+  .tabs-bar{flex-wrap:wrap;padding:8px}
+  .tabs-bar .brand-name{display:inline}
+  .tabs-bar .seg{order:3;flex:1 0 100%}
+  .tabs-bar .seg button,#rangeSeg button{flex:1 0 auto;justify-content:center;gap:4px;
+    padding:8px 4px;font-size:13px;white-space:nowrap}
+  .tabs-bar .seg button .ic{display:none}
+  .card{padding:13px}
+  #rangeSeg{flex-basis:100%}
+  #rangeSeg button{font-size:12px}
+  .set-group-title{flex-wrap:wrap;overflow-wrap:anywhere}
+  .set-group-title code{min-width:0;white-space:normal}
+  .guide-models .guide-model{flex-wrap:nowrap}
+  .guide-models .guide-model code,.guide-row>code{flex:1;min-width:0;overflow-wrap:anywhere}
+  .guide-row .guide-models{width:100%}
+  .stat{padding:12px 10px}
+  .stat .num{font-size:21px}
+  .stat .foot{overflow-wrap:anywhere}
+  .service-address>div{gap:5px;padding-left:7px}
+  #serviceUrl{font-size:12px}
+}
+@media(max-width:370px){
+  .wrap{padding-inline:7px}
+  .tabs-bar .seg button,#rangeSeg button{padding-inline:2px;font-size:12px}
+  .card{padding:10px}
+  .tabs-bar{padding:6px}
+}
+@media(max-width:640px){
+  .setup-row{grid-template-columns:1fr;gap:8px}
+  .theme-list .theme-opt{flex:1 0 95px;max-width:150px}
+  #keyTable thead,#accTable thead{display:none}
+  #keyTable tbody tr,#accTable tbody tr{display:grid;grid-template-columns:minmax(0,1fr) auto;
+    padding:10px 0;align-items:center;border-bottom:1px solid var(--hairline);gap:7px}
+  #keyTable tbody tr:last-child,#accTable tbody tr:last-child{border:none}
+  #keyTable td,#accTable td{display:block;border:0;padding:0}
+  #keyTable td:first-child,#accTable td:first-child{grid-column:1;grid-row:1}
+  #keyTable td:nth-child(3),#accTable td:nth-child(3){grid-column:2;grid-row:1;justify-self:end}
+  #keyTable td:nth-child(2):before{content:"创建 "}
+  #keyTable td:nth-child(4):before{content:"最近使用 "}
+  #keyTable td:nth-child(2),#keyTable td:nth-child(4){font-size:12px}
+  #keyTable td:last-child,#accTable td:last-child,#accTable td:nth-child(2),
+  #keyTable td.empty,#accTable td.empty{grid-column:1/-1}
+}

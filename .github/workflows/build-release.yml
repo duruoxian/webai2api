@@ -152,12 +152,14 @@ jobs:
           Remove-Item -Force "$app/current_port.txt" -ErrorAction SilentlyContinue
           Compress-Archive -Path $app -DestinationPath "$env:DIST/webai2api-win64.zip" -Force
 
-      - name: Upload artifact
+      - name: Upload signing input only
+        if: ${{ startsWith(github.ref, 'refs/tags/') && env.SIGNPATH_API_TOKEN != '' }}
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: webai2api
-          path: ${{ env.DIST }}/*-win64.zip
+          name: webai2api-signing-input
+          path: ${{ env.DIST }}/webai2api-win64.zip
+          if-no-files-found: error
 
       - name: Sign with SignPath
         if: ${{ startsWith(github.ref, 'refs/tags/') && env.SIGNPATH_API_TOKEN != '' }}
@@ -179,6 +181,27 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item "signed/*-win64.zip" "$env:DIST/webai2api-win64.zip" -Force
+
+      # Preserve the final archive shared by both packagers. The desktop
+      # launcher and wrapped manifest must never enter the flat sidecar.
+      - name: Prepare desktop from final signed-or-unsigned archive
+        shell: pwsh
+        run: |
+          Expand-Archive -LiteralPath dist/webai2api-win64.zip -DestinationPath dist/desktop-final
+          Copy-Item scripts/update-desktop.cmd dist/desktop-final/webai2api/update-desktop.cmd
+          python scripts/gen_bundle.py --dir dist/desktop-final/webai2api --archive-root webai2api
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import shutil; shutil.make_archive('dist/desktop-final/webai2api-win64', 'zip', 'dist/desktop-final', 'webai2api')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/gen_bundle.py --zip dist/desktop-final/webai2api-win64.zip --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload verified desktop
+        uses: actions/upload-artifact@v4
+        with:
+          name: webai2api
+          path: dist/desktop-final/webai2api-win64.zip
+          if-no-files-found: error
 
       - name: Prepare complete sidecar and trusted plugin pins from final signed-or-unsigned archive
         shell: pwsh

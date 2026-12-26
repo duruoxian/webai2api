@@ -65,7 +65,7 @@ function nativeSelect(id) {
   return select;
 }
 function panel({ state = {}, config = null, provider = '' } = {}) {
-  const ids = ['editKeyName', 'editKeyNote', 'editKeyAcc', 'editKeyModel', 'accModalTitle', 'accId', 'accName',
+  const ids = ['checkAllBtn', 'editKeyName', 'editKeyNote', 'editKeyAcc', 'editKeyModel', 'accModalTitle', 'accId', 'accName',
     'accProviderLabel', 'accToken', 'accDevice', 'accSettings', 'accCookie', 'accSiteId', 'accBaseUrl', 'accApiKey',
     'accModels', 'accToolProto', 'accProxy', 'accProxyWrap', 'clashPreset', 'accEgressHint', 'accAdv', 'accCredHint',
     'accCustomWrap', 'accModalHint', 'sel-accProvider', 'lbl-accProvider', 'menu-accProvider', 'sel-accEgress', 'provAccCount'];
@@ -101,6 +101,8 @@ function panel({ state = {}, config = null, provider = '' } = {}) {
     EDIT_KEY_ID: '', EDIT_KEY_MODELS: [], ACC_TOOL_DIRTY: false, CHECKING_ALL: false,
     toast: message => messages.push(message), refresh() {}, openModal() {}, closeModal() {}, closeRowMenus() {},
     renderModelMapBox() {}, renderProvModels() {}, setTimeout() {}, apiOk: result => result?.ok === true,
+    async uiConfirm(message) { messages.push(message); return true; },
+    refreshData() {}, provMeta() { return { enabled: true }; },
     async api(path, method, body) {
       calls.push(clone({ path, method, ...(body === undefined ? {} : { body }) }));
       return { ok: true, config: body?.config };
@@ -332,10 +334,23 @@ if (process.argv.includes('--panel-probe')) {
     assert.match(h.messages.join(' '), /元宝.*不支持.*凭证检查/);
   });
   test('check-all skips Yuanbao and still checks supported accounts', async () => {
-    const h = panel({ state: { accounts: [{ id: 'acc-yb', name: 'YB', provider: 'yuanbao' }, { id: 'acc-ds', name: 'DS', provider: 'deepseek' }] } });
+    const h = panel({ state: { accounts: [{ id: 'acc-yb', name: 'YB', provider: 'yuanbao' }, { id: 'acc-ds', name: 'DS', provider: 'deepseek', enabled: true, login_ready: true }] } });
     await h.context.checkAllAcc();
     assert.deepEqual(h.calls.map(call => call.path), ['/accounts/acc-ds/check']);
     assert.match(h.messages.join(' '), /跳过.*元宝/);
+  });
+  test('batch check skips disabled, pending, expired and cooling accounts, and requires confirmation', async () => {
+    const base = { provider: 'kimi', enabled: true, login_ready: true };
+    const accounts = [{ id: 'disabled', enabled: false }, { id: 'empty', login_ready: false },
+      { id: 'expired', health: 'expired' }, { id: 'cooling' }, { id: 'ok' }].map(row => ({ ...base, ...row }));
+    const h = panel({ state: { accounts, cooldowns: { cooling: 60 } } });
+    h.context.uiConfirm = async () => false;
+    await h.context.checkAllAcc();
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.elements.checkAllBtn.disabled, false);
+    h.context.uiConfirm = async () => true;
+    await h.context.checkAllAcc();
+    assert.deepEqual(h.calls.map(call => call.path), ['/accounts/ok/check']);
   });
   test('Yuanbao-only check-all explains the unsupported operation', async () => {
     const h = panel({ state: { accounts: [{ id: 'acc-yb', name: 'YB', provider: 'yuanbao' }] } });

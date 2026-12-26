@@ -22,10 +22,11 @@ def _default_port() -> int:
     raw = os.environ.get("WEBAI2API_PORT")
     if raw:
         try:
-            return int(raw)
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
         except (TypeError, ValueError):
-            # import 期执行：非法配置直接崩会连报错机会都没有
-            print(f"WEBAI2API_PORT={raw!r} 不是合法端口，回退 8800", file=sys.stderr)
+            pass
     return 8800
 
 
@@ -81,7 +82,7 @@ def _graceful_exit(server=None, worker=None, app=None) -> bool:
 
 def _find_free_port(preferred: int) -> int:
     """优先用 preferred，被占用则往上找一个空闲端口。"""
-    for port in [preferred] + list(range(preferred + 1, preferred + 20)):
+    for port in range(max(1, preferred), min(65536, preferred + 20)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind((HOST, port))
@@ -133,10 +134,16 @@ def _open_log(log_dir: str):
     exe 被装进 Program Files 等普通权限写不了的目录时，必须回退到
     数据目录，否则启动第一步就 PermissionError。
     """
-    candidates = [log_dir]
+    # Sidecar caches are hash-checked on each launch. Even a single extra
+    # log invalidates the cache. Login and relay helpers inherit the override.
+    override = os.environ.get("WAPI_DATA_DIR", "").strip()
+    candidates = [] if override else [log_dir]
     try:
         from webai2api.paths import user_data_dir as _ud
-        candidates.append(str(_ud()))
+        data = _ud()
+        if override:
+            candidates.append(str(data / "logs"))
+        candidates.append(str(data))
     except Exception:
         pass
     candidates.append(os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "webai2api"))
@@ -236,31 +243,49 @@ def _desktop_tray(app, admin_url: str, base_url: str, holder: dict, logger) -> b
     from webai2api.tray import _build_icon
 
     icon = _build_icon(admin_url, base_url, logger)
+    finished = threading.Event()
 
     def _stop_icon():
-        holder["stop"].wait()
-        try:
-            icon.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        while not finished.is_set():
+            if not holder["stop"].wait(0.2):
+                continue
+            # pystray.stop() 在 Win32 消息循环尚未建立时无效。若关闭请求
+            # 早于图标显示，继续通知，直到图标可见或主循环已经返回。
+            visible = getattr(icon, "visible", True)
+            try:
+                icon.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("通知托盘退出失败: %s", type(exc).__name__)
+            else:
+                if visible:
+                    return
+            finished.wait(0.1)
 
     watcher = threading.Thread(target=_stop_icon, name="tray-stop", daemon=True)
     watcher.start()
     try:
         icon.run()
+        holder["stop"].set()
         return True
     finally:
-        holder["stop"].set()
-        icon.stop()
+        # 托盘初始化异常时只回收托盘，不把失败误当作用户要求退出服务。
+        finished.set()
+        try:
+            icon.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("回收托盘失败: %s", type(exc).__name__)
         watcher.join()
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--update-desktop"]:
+        from scripts.desktop_update import main as update
+        raise SystemExit(update())
+
     log_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
     # windowed exe 下 sys.stdout/stderr 为 None，会让 uvicorn / logging 报错。
     log_handler = _open_log(log_dir)
-    log_path = log_handler.baseFilename
-    log_dir = os.path.dirname(log_path)
+    log_path = getattr(log_handler, "baseFilename", None)
     _install_frozen_excepthook()
 
     class _LogSink:
@@ -334,8 +359,13 @@ def main() -> None:
 
     HEADLESS = "--headless" in _args
     _port_arg = _arg_value("--port")
+    if not HEADLESS and any(arg == "--port" or arg.startswith("--port=") for arg in _args):
+        if not (_port_arg.isascii() and _port_arg.isdecimal() and len(_port_arg) <= 5
+                and 1 <= int(_port_arg) <= 65535):
+            logging.getLogger("webai2api").error("无效的桌面端口参数")
+            raise SystemExit(1)
     FIXED_PORT = int(_port_arg) if _port_arg.isdigit() else 0
-    INTERNAL_TOKEN = os.environ.get("WAPI_INTERNAL_TOKEN", "").strip()
+    INTERNAL_TOKEN = ""
     # 内置浏览器登录辅助模式：<exe> --login <account_id>
     # 千问浏览器会话中继：<exe> --relay-qwen <account_id> [--quiet]
     # 元宝浏览器会话中继：<exe> --relay-yuanbao <account_id> [--quiet]
@@ -348,6 +378,7 @@ def main() -> None:
     from webai2api.paths import user_data_dir
 
     app = None
+    store = None
     worker = None
     holder = {"port": FIXED_PORT or _find_free_port(DEFAULT_PORT),
               "ready": False, "failed": "", "stop": threading.Event(),
@@ -356,7 +387,7 @@ def main() -> None:
     old_sigterm = None
     try:
         if (store := _acquire_or_exit(ensure_ready, HEADLESS, BACKGROUND, logger)) is None: return
-        if not INTERNAL_TOKEN:
+        if HEADLESS:
             from webai2api.internal_token import resolve
 
             INTERNAL_TOKEN = resolve()
@@ -365,6 +396,7 @@ def main() -> None:
         # survive a failed restart. Never touch another data directory's file.
         port_path.unlink(missing_ok=True)
         app = create_default_app(headless=HEADLESS, internal_token=INTERNAL_TOKEN, store=store)
+        app.state.log_path = log_path
         app.state.prewarm_relays = not HEADLESS
 
         def _request_stop():
@@ -410,13 +442,12 @@ def main() -> None:
         if not HEADLESS:
             try:
                 if not BACKGROUND:
-                    import webbrowser
+                    from webai2api.tray import open_panel
 
-                    try:
-                        webbrowser.open(admin_url)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    open_panel(admin_url, logger)
                 if _desktop_tray(app, admin_url, base_url, holder, logger):
+                    if holder.get("failed"):
+                        raise SystemExit(1)
                     return
             except Exception as exc:  # noqa: BLE001
                 logger.warning("托盘未启用/不可用: %s", type(exc).__name__)
@@ -443,31 +474,47 @@ def main() -> None:
                     logger.warning("清理端口发布失败: %s", type(exc).__name__)
             _graceful_exit(holder.get("server"), worker, app)
         finally:
-            if published is not None or app is not None:
+            if store is not None:
                 shutdown_ready(logger=logger)
 
 
 def _open_existing_panel(data_dir, logger) -> bool:
-    """尝试探测已在运行的同数据目录实例，若就绪则打开其网页管理面板。"""
+    """快速重复双击时，首次启动可能刚拿到锁，尚未写入端口文件。"""
+    from webai2api.tray import open_panel
+
+    deadline = time.monotonic() + 5.0
+    while True:
+        port = _existing_panel_port(data_dir, logger)
+        if port:
+            open_panel(f"http://{HOST}:{port}/admin", logger)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def _existing_panel_port(data_dir, logger) -> int | None:
     import http.client
     import json
-    import webbrowser
 
     port_file = data_dir / "current_port.txt"
     try:
         first_line = port_file.read_text(encoding="utf-8").splitlines()[0].strip()
         port = int(first_line)
-    except Exception:  # noqa: BLE001
-        return False
+        if not 1 <= port <= 65535:
+            return None
+    except (OSError, ValueError, IndexError):
+        return None
     conn = http.client.HTTPConnection(HOST, port, timeout=1.0)
     try:
         conn.request("GET", "/health")
         resp = conn.getresponse()
         raw = resp.read(65537)
         health = json.loads(raw) if len(raw) <= 65536 else {}
-        if resp.status == 200 and isinstance(health, dict) and health.get("ready") is True:
-            webbrowser.open(f"http://{HOST}:{port}/admin")
-            return True
+        if (resp.status == 200 and isinstance(health, dict) and health.get("ready") is True
+                and health.get("instance_id") and health.get("protocol_version") == 1
+                and "accounts_available" in health):
+            return port
     except Exception as exc:  # noqa: BLE001
         logger.debug("探测已有实例失败: %s", type(exc).__name__)
     finally:
@@ -475,7 +522,7 @@ def _open_existing_panel(data_dir, logger) -> bool:
             conn.close()
         except Exception:  # noqa: BLE001
             pass
-    return False
+    return None
 
 
 def _acquire_or_exit(ensure_ready_fn, headless: bool, background: bool, logger):
@@ -495,6 +542,30 @@ def _acquire_or_exit(ensure_ready_fn, headless: bool, background: bool, logger):
         raise SystemExit(2) from None
 
 
+def _entrypoint():
+    # 只对交互式桌面启动提示，避免后台自启、中继、更新或插件弹出阻塞对话框。
+    if any(arg in ("--headless", "--background", "--login", "--relay-qwen",
+                   "--relay-yuanbao", "--update-desktop") for arg in sys.argv[1:]):
+        return main()
+    try:
+        return main()
+    except (SystemExit, Exception) as exc:
+        from webai2api.tray import desktop_warning
+
+        if isinstance(exc, SystemExit) and exc.code in (None, 0):
+            raise
+        if isinstance(exc, SystemExit) and exc.code == 2:
+            message = "已有实例正在启动或退出，暂时无法打开面板。请稍后重试，或从系统托盘打开。"
+        elif isinstance(exc, SystemExit) and exc.code == 77:
+            message = "无法初始化本机凭据存储。请检查数据目录权限，保留原有数据。"
+        else:
+            message = "服务未能正常运行。请检查端口占用和数据目录写入权限。"
+        path = next((h.baseFilename for h in logging.getLogger().handlers
+                     if hasattr(h, "baseFilename")), "webai2api.log")
+        desktop_warning(f"{message}\n日志：{path}")
+        raise
+
+
 if __name__ == "__main__":
-    main()
+    _entrypoint()
 

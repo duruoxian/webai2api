@@ -29,11 +29,18 @@ First use downloads and verifies the matching sidecar automatically. No Python i
 
 1. Download `webai2api-desktop-0.2.0-win64.zip` from [desktop v0.2.0](https://github.com/duruoxian/webai2api/releases/tag/v0.2.0) and check its accompanying `SHA256SUMS.txt`.
 2. Extract the complete archive, run `webai2api.exe`, and open the local panel at [http://127.0.0.1:8800/](http://127.0.0.1:8800/). No Python or default admin password is required.
-3. Sign in from a platform card and copy your client address and API key from **Connect my tools**. Close the window or choose **Quit** in the tray to stop the service.
+3. Sign in from a platform card and copy your client address and API key from **Connect my tools**. Choose **Quit** in the tray to stop the service.
 
 **Upgrading:** exit the old app, back up its adjacent `data/` directory, extract the new archive into a new location, and copy your original `data/` there. Do not replace only the exe or mix `_internal/` files. The compatibility filename `webai2api-win64.zip` contains the same bytes as the versioned ZIP.
 
 Current Windows binaries are unsigned and may trigger SmartScreen. Verify their source and checksum first. If an organization policy blocks the app, contact the administrator rather than bypassing it. See the [signing policy](CODE_SIGNING.md).
+
+### Standalone desktop on this branch (0.3.0 R6 local build)
+
+- **Start**  Run `start-webai2api.cmd` with dependencies installed in a Python 3.12 environment (`.venv` takes priority over `.venv-p0`). For a packaged build, extract the entire archive and launch `webai2api.exe`. It runs without Python or Magpie.
+- **Open and quit**  The panel defaults to `http://127.0.0.1:8800/admin`. Closing the browser leaves the service running. Launch the app again to reopen the panel. To stop the service, choose **Quit** in the tray or **退出程序** in Settings.
+- **Background tasks**  Periodic account checks, Qwen prewarming and scheduled session cleanup are off by default. Enable each separately in Settings. Manual checks remain available. Prewarming and cleanup changes take effect on the next launch. When enabled, cleanup attempts to delete stale sessions on provider websites every 20 minutes.
+- **Upgrade with an R6 bundle**  Verify the trusted desktop ZIP's SHA-256 and extract it to a new empty directory outside the old installation. Leave the new app closed. Quit the old app and back up its `data/` separately. Run the new `update-desktop.cmd`, select the old `webai2api.exe` and confirm its path. Restart from the original location. The program backup excludes user data. See [recovery instructions in Chinese](scripts/usage.txt). Keep this updater separate from the Magpie plugin.
 
 ## Models (Magpie plugin)
 
@@ -53,7 +60,7 @@ One provider, `webai2api`, routes each model to an account for the corresponding
 
 ## Connect desktop clients
 
-Use **Connect my tools** or the API key page's setup action where possible; there is no need to write a complete config by hand.
+The examples use the default port. If it is busy, copy the actual address from the panel. R6 masks keys by default. Copy the key from the API key page. Configuration previews contain a placeholder.
 
 | Client | Address | Credentials |
 | --- | --- | --- |
@@ -66,7 +73,7 @@ Use **Connect my tools** or the API key page's setup action where possible; ther
 
 - **Accounts:** embedded sign-in uses a separate browser data directory and does not affect your daily browser. Sign in again if a session expires; manual credential extraction is not required.
 - **Features:** multiple accounts and API keys, usage statistics, OpenAI / Anthropic streaming and tool-call adaptation. Actual support depends on the website, model and account.
-- **Branches:** default `main` maintains the plugin; desktop source is on `release/desktop-0.2.0`.
+- **Branches**  `release/desktop-0.2.0` corresponds to the published desktop build. This branch includes both desktop and plugin sources. Each uses its own binaries and data directory.
 - **Development:** [plugin builds and local debugging](plugin/README.md#development) · [project manual](docs/项目说明书.md).
 - **Publication:** CI runs gates, builds and retains review artifacts; it does not create or overwrite Releases. Source changes, published packages and the version loaded locally are separate states.
 - **History:** see [GitHub Releases](https://github.com/duruoxian/webai2api/releases).

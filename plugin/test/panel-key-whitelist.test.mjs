@@ -72,7 +72,7 @@ function panel(initial = state()) {
     },
   };
   const context = vm.createContext({
-    document, LAST_STATE: clone(initial), EDIT_KEY_ID: '', EDIT_KEY_MODELS: [],
+    document, privateDialogs: {}, LAST_STATE: clone(initial), EDIT_KEY_ID: '', EDIT_KEY_MODELS: [],
     setTimeout() {}, refresh() {}, toast() {},
     async api(path, method, body) { calls.push(clone({ path, method, body })); return { ok: true }; },
   });

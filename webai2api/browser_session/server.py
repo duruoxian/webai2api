@@ -106,6 +106,15 @@ class _Handler(BaseHTTPRequestHandler):
             short = self.responses.get(code, ("error", ""))[0]
         except Exception:  # noqa: BLE001
             short = "error"
+        # Windows may reset the connection before the JSON error reaches the
+        # caller if an unsupported method left unread bytes. Bound the wait.
+        if code == 501 and getattr(self, "headers", None):
+            previous = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(0.5)
+                self._drain_body()
+            finally:
+                self.connection.settimeout(previous)
         reason = str(message or short or "error")
         raw = json.dumps({"error": reason}, ensure_ascii=False).encode("utf-8")
         try:

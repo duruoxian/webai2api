@@ -17,6 +17,18 @@ from .ua_hints import add_chromium_hints
 from .web_meta import DEEPSEEK_CLIENT_VERSION
 
 
+DESKTOP_BACKGROUND_DEFAULTS = {
+    "periodic_health_enabled": "false",
+    "qwen_prewarm_enabled": "false",
+    "session_cleanup_enabled": "false",
+}
+
+
+def desktop_option_enabled(store: Store, key: str) -> bool:
+    value = store.get_setting(key, DESKTOP_BACKGROUND_DEFAULTS[key])
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 DEFAULT_DEEPSEEK_UA = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:156.0) Gecko/20100101 Firefox/156.0"
 )
@@ -191,7 +203,7 @@ def _kimi_refresh(account: dict, timeout: int = 15) -> tuple[str, str]:
         with _open_account(account, req, timeout) as r:
             data = json.load(r)
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code == 401:
             # 凭证被拒 → 返回空串，上层走「请重新登录」口径
             return "", ""
         raise RuntimeError(f"kimi refresh 上游失败: HTTP {exc.code}") from exc
@@ -233,11 +245,14 @@ def _kimi_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
     new_access = ""
     new_refresh = ""
     data: dict = {}
-    try:
-        if not usable:
-            raise RuntimeError("no access token")
-        data = _call(usable)
-    except Exception:  # noqa: BLE001
+    if usable:
+        try:
+            data = _call(usable)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            usable = ""
+    if not usable:
         access, refresh = _kimi_refresh(account, timeout)
         if not access:
             raise RuntimeError("accessToken 已过期，且续期失败，请重新登录 Kimi")
@@ -251,7 +266,7 @@ def _kimi_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
         raise RuntimeError(str(data.get("message") or "token 无效"))
     return "ok", {
         "uid": uid,
-        "nickname": str(user.get("name") or user.get("nickname") or ""),
+        "has_nickname": bool(user.get("name") or user.get("nickname")),
     }, new_access, new_refresh
 
 
@@ -275,7 +290,7 @@ def _qwen_refresh(account: dict, timeout: int = 15) -> str:
         with _open_account(account, req, timeout) as r:
             data = json.load(r)
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code == 401:
             return ""
         raise RuntimeError(f"qwen refresh 上游失败: HTTP {exc.code}") from exc
     except Exception as exc:  # noqa: BLE001
@@ -315,16 +330,20 @@ def _qwen_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
     new_token = ""
     try:
         data = _call(token)
-        if data.get("success") is False:
-            raise RuntimeError("unauthorized")
-    except Exception:  # noqa: BLE001
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise
+        data = {"success": False, "data": {"code": "Unauthorized"}}
+    error = data.get("data") or data
+    reason = str(error.get("code") or error.get("details") or "") if isinstance(error, dict) else ""
+    if data.get("success") is False and reason.lower() in ("unauthorized", "401"):
         access = _qwen_refresh(account, timeout)
         if not access:
             raise RuntimeError("access_token 已过期，且续期失败，请重新登录通义千问")
         data = _call(access)
         new_token = access
     if data.get("success") is False:
-        err = (data.get("data") or {})
+        err = data.get("data") if isinstance(data.get("data"), dict) else data
         msg = str(err.get("code") or err.get("details") or "token 无效")
         if "unauth" in msg.lower():
             raise RuntimeError(f"access_token 已过期: {msg}")
@@ -340,6 +359,10 @@ def _qwen_check(account: dict, timeout: int = 15) -> tuple[str, dict, str, str]:
     }, new_token, ""
 
 
+class UnsupportedHealthCheck(ValueError):
+    """A provider without a dedicated check must never use another provider."""
+
+
 def check_account(account: dict) -> tuple[str, dict, str, str]:
     provider = account.get("provider", "")
     if provider == "chatglm":
@@ -348,7 +371,9 @@ def check_account(account: dict) -> tuple[str, dict, str, str]:
         return _kimi_check(account)
     if provider == "qwen":
         return _qwen_check(account)
-    return _deepseek_check(account)
+    if provider == "deepseek":
+        return _deepseek_check(account)
+    raise UnsupportedHealthCheck("此平台不支持独立账号检查")
 
 
 class HealthMonitor:
@@ -367,7 +392,11 @@ class HealthMonitor:
         self.logger = logger
         self.interval = max(300, int(interval))
         self._pool_of = pool_of
+        self.registry = None
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._active: set[str] = set()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -378,6 +407,10 @@ class HealthMonitor:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
+
+    def settings_changed(self) -> None:
+        self._wake.set()
 
     def _periodic_exempt(self, account: dict) -> bool:
         """周期检查豁免守卫：池声明 periodic_health_enabled=False → 跳过。
@@ -406,14 +439,20 @@ class HealthMonitor:
 
     def check_all(self, only_stale: bool = False) -> list[dict]:
         from concurrent.futures import ThreadPoolExecutor
+        from .adapters.base import account_enabled, account_ready
+        from .providers import provider_disabled_set
 
+        if self._stop.is_set() or (only_stale and not self._enabled()):
+            return []
+        disabled = provider_disabled_set(self.store)
+        cooling = self.registry.cooldowns() if self.registry else {}
         eligible = []
         skipped = 0
         for account in self.store.list_accounts():
-            if not account.get("enabled"):
+            if (not account_enabled(account) or account.get("provider") in disabled
+                    or account["id"] in cooling or account.get("provider") == "yuanbao"):
                 continue
             # 占位账号（登录中/无凭证）不发真实上游请求，避免误判过期。
-            from .adapters.base import account_ready
             if not account_ready(account):
                 continue
             if only_stale and time.time() - float(account.get("checked_at") or 0) < self.interval:
@@ -426,7 +465,7 @@ class HealthMonitor:
             eligible.append(account)
         if skipped:
             self.logger.info(
-                "周期健康检查跳过 %d 个录制式账号（防烧站点额度，仅手动检查）", skipped
+                "健康检查跳过 %d 个录制式账号", skipped
             )
         if not eligible:
             return []
@@ -435,22 +474,67 @@ class HealthMonitor:
         workers = min(4, len(eligible))
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="health") as ex:
-            return list(ex.map(self._check_one, eligible))
+            results = ex.map(lambda a: self.check_one(a, periodic=only_stale), eligible)
+            return [r for r in results if r["status"] != "skipped"]
 
-    def _check_one(self, account: dict) -> dict:
+    def _enabled(self) -> bool:
+        return desktop_option_enabled(self.store, "periodic_health_enabled")
+
+    def check_one(self, account: dict, *, periodic: bool = False, manual: bool = False) -> dict:
+        """Share one in-flight guard across the timer, batch and single-account actions."""
+        aid = account["id"]
+
+        def skipped(reason: str, error: str) -> dict:
+            return {"id": aid, "status": "skipped", "health_kept": True,
+                    "reason": reason, "error": error}
+
+        with self._lock:
+            if aid in self._active:
+                return skipped("check_busy", "该账号正在检查中")
+            self._active.add(aid)
+        try:
+            if self._stop.is_set() or (periodic and not self._enabled()):
+                return skipped("check_cancelled", "已停止自动检查")
+            if manual or periodic:
+                from .adapters.base import account_ready
+                from .providers import provider_disabled_set
+
+                if account.get("provider") in provider_disabled_set(self.store) or not account.get("enabled"):
+                    return skipped("account_disabled", "请先启用对应的平台和账号")
+                if account.get("provider") == "yuanbao" or self._periodic_exempt(account):
+                    return skipped("unsupported", "此平台不支持独立账号检查")
+                if account.get("health") == "keys_lost" or not account_ready(account):
+                    return skipped("account_unavailable", "该账号没有可用的登录资料")
+                if manual and self.registry and self.registry.cooldowns().get(aid):
+                    return skipped("pool_cooling", "账号冷却中，请稍后再试")
+            return self._check_one(account, manual=manual)
+        except UnsupportedHealthCheck:
+            return skipped("unsupported", "此平台不支持独立账号检查")
+        finally:
+            with self._lock:
+                self._active.discard(aid)
+
+    def _check_one(self, account: dict, *, manual: bool) -> dict:
         try:
             status, profile, new_token, new_refresh = check_account(account)
-            if profile:
-                self.store.merge_account_profile(account["id"], profile)
-            self.store.set_account_health(
-                account["id"], status, None,
-                new_token or None, new_refresh or None)
-            return {"id": account["id"], "status": status}
+        except UnsupportedHealthCheck:
+            raise
         except urllib.error.HTTPError as exc:
             return self._record_failure(account, exc, f"http_{exc.code}")
         except Exception as exc:  # noqa: BLE001
-            self.logger.warning("健康检查失败 %s: %s", account.get("name"), exc)
+            self.logger.warning("健康检查失败: %s", type(exc).__name__)
             return self._record_failure(account, exc, "error")
+        if profile:
+            self.store.merge_account_profile(account["id"], profile)
+        self.store.set_account_health(
+            account["id"], status, None,
+            new_token or None, new_refresh or None)
+        if self.registry:
+            self.registry.invalidate_accounts(account["provider"])
+        result = {"id": account["id"], "status": status}
+        if manual:
+            result["profile"] = profile
+        return result
 
     def _record_failure(self, account: dict, exc: Exception, fallback: str) -> dict:
         """周期检查的失败落库口径与手动检查对齐（2026-11-02）：
@@ -460,24 +544,40 @@ class HealthMonitor:
         一个检查周期）。与 admin_api 手动检查同款：只有 auth 类才写
         expired，其余保持 health 原状，等下次检查或真实请求再验证。
         """
-        from .gateway import _classify_error
+        from .errors import classify_failure
 
-        if _classify_error(exc) == "auth":
+        # Classify HTTP failures by the actual status, never by site-provided wording.
+        failure = classify_failure(RuntimeError(str(exc.code))
+                                   if isinstance(exc, urllib.error.HTTPError) else exc)
+        expired = failure.reason == "upstream_auth"
+        if expired:
             self.store.set_account_health(account["id"], "expired")
-            return {"id": account["id"], "status": "expired"}
+            if self.registry:
+                self.registry.invalidate_accounts(account["provider"])
         return {
             "id": account["id"],
-            "status": fallback,
-            "health_kept": True,
-            "error": str(exc)[:200],
+            "status": "expired" if expired else fallback,
+            "health_kept": not expired,
+            "reason": failure.reason,
+            "error": failure.template,
         }
 
     def _run(self) -> None:
-        # 启动后稍等，避免和首次登录/初始化抢资源
-        time.sleep(20)
+        # Disabled is an indefinite, interruptible wait. Changing the preference
+        # wakes the worker without a restart. Shutdown also interrupts startup.
+        delay = 20
         while not self._stop.is_set():
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             try:
+                if self._wake.wait(delay if self._enabled() else None):
+                    delay = 20
+                    continue
                 self.check_all(only_stale=True)
             except Exception as exc:  # noqa: BLE001
-                self.logger.warning("健康检查循环异常: %s", exc)
-            self._stop.wait(self.interval)
+                self.logger.warning("健康检查循环异常: %s", type(exc).__name__)
+                self._wake.wait(self.interval)
+                delay = 20
+                continue
+            delay = self.interval

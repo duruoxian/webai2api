@@ -11,9 +11,34 @@ from __future__ import annotations
 import os
 import threading
 import webbrowser
+from contextlib import closing
 from logging import Logger
 
 APP_NAME = "webai2api"
+
+
+def desktop_warning(message: str) -> None:
+    """双击或托盘操作失败时给出可操作提示，不能依赖控制台或已启动的托盘。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x30)
+            return
+        except (AttributeError, OSError):
+            pass
+    from logging import getLogger
+    getLogger(APP_NAME).warning("%s", message)
+
+
+def open_panel(admin_url: str, logger: Logger) -> None:
+    """系统没有可用浏览器时仍告知用户本次服务的实际地址。"""
+    try:
+        if webbrowser.open(admin_url):
+            return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("浏览器打开失败: %s", type(exc).__name__)
+    desktop_warning(f"服务已启动，但未能自动打开浏览器。请在浏览器中访问：\n{admin_url}")
 
 
 def _tray_enabled() -> bool:
@@ -21,9 +46,9 @@ def _tray_enabled() -> bool:
         from webai2api.paths import user_data_dir
         from webai2api.store import Store
 
-        store = Store(user_data_dir() / "webai2api.db")
-        return str(store.get_setting("tray_enabled", "true")).strip().lower() not in (
-            "0", "false", "no", "off")
+        with closing(Store(user_data_dir() / "webai2api.db")) as store:
+            return str(store.get_setting("tray_enabled", "true")).strip().lower() not in (
+                "0", "false", "no", "off")
     except Exception:  # noqa: BLE001
         return True
 
@@ -38,33 +63,33 @@ def _build_icon(admin_url: str, base_url: str, logger: Logger):
 
     icon_path = resource_path("assets", "webai2api.ico")
     try:
-        image = (Image.open(icon_path) if icon_path.exists()
-                 else Image.new("RGBA", (64, 64), (77, 107, 254, 255)))
+        with Image.open(icon_path) as original:
+            image = original.copy()
     except Exception:  # noqa: BLE001
         image = Image.new("RGBA", (64, 64), (77, 107, 254, 255))
 
     def _open(icon=None, item=None):
-        try:
-            webbrowser.open(admin_url)
-        except Exception:  # noqa: BLE001
-            pass
+        open_panel(admin_url, logger)
 
     def _toggle_autostart(icon=None, item=None):
         try:
             res = autostart.toggle()
-            logger.info("开机自启切换: %s", res)
+            if not res.get("ok"):
+                desktop_warning("开机自启未能完成设置，请检查程序路径和 Windows 启动项权限。")
             if icon is not None:
                 icon.menu = _menu()  # 刷新勾选状态
         except Exception as exc:  # noqa: BLE001
-            logger.warning("切换开机自启失败: %s", exc)
+            logger.warning("切换开机自启失败: %s", type(exc).__name__)
+            desktop_warning("无法切换开机自启，请检查 Windows 启动项权限。")
 
     def _quit(icon=None, item=None):
         # 落盘由 run.py 的 _graceful_exit 负责；这里只停托盘循环
         try:
             if icon is not None:
                 icon.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("托盘退出失败: %s", type(exc).__name__)
+            desktop_warning(f"托盘退出失败，请从管理面板退出：\n{admin_url}")
 
     def _menu():
         return pystray.Menu(

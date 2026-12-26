@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
+import threading
 import time
 from logging import Logger
 from typing import Any
@@ -18,6 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .health import DESKTOP_BACKGROUND_DEFAULTS, HealthMonitor
 from .providers import (
     COMPAT_TOOL_PROTOS,
     MAX_LIMITS,
@@ -140,6 +142,19 @@ def create_admin_router(
     # 共存时（测试/热重载）闭包捕获旧 store，先注册先匹配 → 泄漏
     router = APIRouter(prefix="/admin/api")
     toks = _TOKENS
+    network_lock = threading.Lock()
+    network_snapshot = {}
+    network_until = 0.0
+
+    def network_status():
+        # Network diagnostics can spawn PowerShell and wait on local services.
+        # Coalesce concurrent clients, including when the result is empty.
+        nonlocal network_snapshot, network_until
+        with network_lock:
+            if time.monotonic() >= network_until:
+                network_snapshot = _network_status()
+                network_until = time.monotonic() + 30
+            return network_snapshot
 
     def _guard(request: Request):
         # 2026-11-28 用户拍板：面板不再有密码/登录页。/admin/api 全部由
@@ -228,6 +243,7 @@ def create_admin_router(
         key_id: str = "",
         account_id: str = "",
         status: str = "",
+        include_network: bool = True,
     ):
         g = _guard(request)
         if g:
@@ -280,11 +296,11 @@ def create_admin_router(
             "range": range,
             "catalog_empty": bool(model_config.get("catalog_empty")),
             "version": __version__,
-            "accounts": _safe_accounts(accounts),
+            "accounts": await run_in_threadpool(_safe_accounts, accounts),
             "providers": await run_in_threadpool(_provider_cards, store, accounts),
             "login": {a["id"]: login_mgr.state(a["id"]) for a in accounts},
             # Key 明文只走 /keys/{id}/reveal（回环 + no-store）；列表恒掩码
-            "keys": [_safe_key(k) for k in await run_in_threadpool(store.list_keys)],
+            "keys": await run_in_threadpool(_panel_keys, store, catalog),
             "models": [m["id"] for m in catalog],
             "model_providers": {m["id"]: infer_provider(m["id"]) for m in catalog},
             # 面板编辑与 OpenCode 片段使用完整 v2 目录，不改变 models 的既有筛选语义。
@@ -296,7 +312,7 @@ def create_admin_router(
                 store.recent_account_errors
             ),
             "cooldowns": await run_in_threadpool(registry.cooldowns),
-            "network": await run_in_threadpool(_network_status),
+            "network": await run_in_threadpool(network_status) if include_network else {},
             "key_usage": await run_in_threadpool(store.key_usage_map),
             "recent": await run_in_threadpool(
                 store.recent_usage, limit, offset, status, "", key_id, account_id
@@ -341,7 +357,7 @@ def create_admin_router(
             b.get("note", ""),
         )
         await run_in_threadpool(registry.refresh, acc.get("provider"))
-        return {"ok": True, "account": _safe_account(acc)}
+        return {"ok": True, "account": await run_in_threadpool(_safe_account, acc)}
 
     # ── 自定义站点（OpenAI 兼容）──
     @router.post("/providers/custom")
@@ -430,7 +446,7 @@ def create_admin_router(
         return {
             "ok": True,
             "provider": prov,
-            "account": _safe_account(acc),
+            "account": await run_in_threadpool(_safe_account, acc),
             "models": models,
             "probed": probed,
             "tool_support": tool_support,
@@ -690,38 +706,23 @@ def create_admin_router(
         g = _guard(request)
         if g:
             return g
-        from .health import check_account as _check
-
-        acc = await run_in_threadpool(store.get_account, account_id)
-        if not acc:
-            return {"ok": False, "error": "账号不存在"}
+        monitor = getattr(request.app.state, "health_monitor", None)
+        if monitor is None:
+            monitor = HealthMonitor(store, logger)
+            monitor.registry = registry
+            request.app.state.health_monitor = monitor
         try:
-            status, profile, new_token, new_refresh = await run_in_threadpool(
-                _check, acc
-            )
-            if profile:
-                await run_in_threadpool(
-                    store.merge_account_profile, account_id, profile
-                )
-            await run_in_threadpool(
-                store.set_account_health,
-                account_id,
-                status,
-                None,
-                new_token or None,
-                new_refresh or None,
-            )
-            return {"ok": True, "status": status, "profile": profile}
+            acc = await run_in_threadpool(store.get_account, account_id)
+            if not acc:
+                return {"ok": False, "error": "账号不存在"}
+            result = await run_in_threadpool(monitor.check_one, acc, manual=True)
         except Exception as exc:  # noqa: BLE001
-            from .gateway import _classify_error
-
-            # 手动检测的失败≠凭证过期：网络层失败（DNS/代理/超时/TLS）此前
-            # 一律标 expired，两级选号会把好号集体打成兜底号（2026-11-01
-            # 审计）。与网关运行时同口径：只有 auth 类才动 health，其余
-            # 保持原状（账号照常参与轮询，等下次检查/真实请求再验证）。
-            if _classify_error(exc) == "auth":
-                await run_in_threadpool(store.set_account_health, account_id, "expired")
-            return {"ok": False, "error": str(exc)[:300]}
+            logger.warning("本机账号检查异常: %s", type(exc).__name__)
+            return {"ok": False, "error": "检查失败，请核对本地账号资料",
+                    "reason": "internal_error", "health_kept": True}
+        if result["status"] == "ok":
+            return {"ok": True, "status": "ok", "profile": _sanitize_profile(result["profile"])}
+        return {"ok": False, **result}
 
     @router.post("/accounts/check-all")
     async def check_all_accounts(request: Request):
@@ -957,7 +958,7 @@ def create_admin_router(
         # 归属人/到期/额度四字段已退役：不再读取请求值，也不再写入
         if note:
             await run_in_threadpool(store.update_key, k["id"], note=note)
-        return {"ok": True, "key": k}
+        return JSONResponse({"ok": True, "key": k}, headers={"Cache-Control": "no-store"})
 
     @router.put("/keys/{key_id}")
     async def update_key(key_id: str, request: Request):
@@ -1071,6 +1072,9 @@ def create_admin_router(
             return JSONResponse(
                 status_code=404, content={"ok": False, "error": "Key 不存在"}
             )
+        if not raw.get("enabled"):
+            return JSONResponse(status_code=403, content={"ok": False, "error": "Key 已停用"},
+                                headers={"Cache-Control": "no-store"})
         logger.info(
             "key_reveal key_id=%s client=%s request_id=%s",
             key_id, client, getattr(request.state, "request_id", ""),
@@ -1167,6 +1171,18 @@ def create_admin_router(
         b = await _json(request)
         if b is None:
             return {"ok": False, "error": "请求格式错误"}
+        if not isinstance(b, dict):
+            return {"ok": False, "error": "设置须为 JSON 对象"}
+        if "usage_retain_days" in b:
+            days = str(b["usage_retain_days"]).strip()
+            if not (days.isascii() and days.isdecimal() and len(days) <= 16
+                    and int(days) <= 2**53 - 1):
+                return {"ok": False, "error": "保留天数需为非负整数"}
+            b["usage_retain_days"] = str(int(days))
+        for key in DESKTOP_BACKGROUND_DEFAULTS:
+            if key in b and str(b[key]).strip().lower() not in (
+                    "0", "1", "false", "true", "yes", "no", "on", "off"):
+                return {"ok": False, "error": "后台任务开关必须是布尔值"}
         for k in (
             "deepseek_wasm_path",
             "admin_password",
@@ -1247,15 +1263,20 @@ def create_admin_router(
             "qwen_search",
             "qwen_session_cache",
             "tray_enabled",
+            *DESKTOP_BACKGROUND_DEFAULTS,
         ):
             if bk in b:
                 await run_in_threadpool(
                     store.set_setting, bk, "true" if _to_bool(b[bk]) else "false"
                 )
-        try:
-            await run_in_threadpool(registry.refresh)
-        except Exception:
-            pass
+        monitor = getattr(request.app.state, "health_monitor", None)
+        if monitor is not None and "periodic_health_enabled" in b:
+            monitor.settings_changed()
+        if set(b).difference(DESKTOP_BACKGROUND_DEFAULTS, {"tray_enabled", "usage_retain_days"}):
+            try:
+                await run_in_threadpool(registry.refresh)
+            except Exception:
+                pass
         return {"ok": True}
 
     # ── opencode 接入 ──
@@ -1290,7 +1311,10 @@ def create_admin_router(
             res = await run_in_threadpool(_write_opencode_config, snippet)
         except Exception as exc:
             logger.warning("写入 opencode 配置失败: %s", exc)
-            return {"ok": False, "error": f"自动写入失败：{exc}", "snippet": snippet}
+            return JSONResponse(
+                {"ok": False, "error": f"自动写入失败：{exc}", "snippet": snippet},
+                headers={"Cache-Control": "no-store"},
+            )
         return {"ok": True, "config_path": res.get("path"), "provider": "webai2api"}
 
     @router.post("/keys/{key_id}/opencode/disconnect")
@@ -1409,6 +1433,7 @@ def create_admin_router(
 
 # ── 签发记录（仅作者本机） ──────────────────────────
 STATE_SETTING_DEFAULTS = {
+    **DESKTOP_BACKGROUND_DEFAULTS,
     "deepseek_wasm_path": "",
     "deepseek_session_cache": "true",
     "deepseek_default_model": "deepseek-chat",
@@ -1634,6 +1659,24 @@ def _mask_key(value: str) -> str:
     return f"{v[:8]}…{v[-4:]}"
 
 
+def _panel_keys(store, catalog: list[dict]) -> list[dict]:
+    """Scope the local catalog exactly like /v1/models, without triggering discovery."""
+    from .gateway import _key_scope, _model_scope_allows
+
+    keys = []
+    scoped = {}
+    for row in store.list_keys():
+        key = _safe_key(row)
+        _, allowed = _key_scope(row)
+        if allowed:
+            scope = frozenset(allowed)
+            if scope not in scoped:
+                scoped[scope] = [m["id"] for m in catalog if _model_scope_allows(m["id"], scope)]
+            key["visible_models"] = scoped[scope]
+        keys.append(key)
+    return keys
+
+
 def _safe_key(row: dict) -> dict:
     """列表/state 用：key 只回掩码；内部流程仍用 store.list_keys() 的明文。"""
     out = dict(row)
@@ -1667,6 +1710,7 @@ def _sanitize_profile(profile: dict) -> dict:
 def _safe_account(a: dict) -> dict:
     """返回账号（凭证脱敏）。"""
     import json as _json
+    from .adapters.base import account_ready
 
     try:
         profile = _json.loads(a.get("profile") or "{}")
@@ -1680,6 +1724,7 @@ def _safe_account(a: dict) -> dict:
         "provider": a["provider"],
         "name": a["name"],
         "enabled": a["enabled"],
+        "login_ready": account_ready(a),
         "note": a["note"],
         "has_token": bool(a.get("auth_token")),
         "has_device": bool(a.get("device_id")),

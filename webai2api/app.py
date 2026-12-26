@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .admin_api import create_admin_router
 from .gateway import create_gateway_router
-from .health import HealthMonitor
+from .health import HealthMonitor, desktop_option_enabled
 from .login import LoginManager
 from .paths import default_wasm_path, resource_path, user_data_dir
 from .providers import ProviderRegistry
@@ -65,12 +65,15 @@ SESSION_CLEAN_INTERVAL = 20 * 60
 
 def start_session_cleaner(registry: ProviderRegistry, logger: logging.Logger,
                           interval: float = SESSION_CLEAN_INTERVAL, *,
-                          stop_event: threading.Event | None = None) -> threading.Thread:
+                          stop_event: threading.Event | None = None,
+                          enabled: bool = True) -> threading.Thread | None:
     """后台线程：定期让各账号客户端清理上游已废弃的会话。
 
-    只调用实现了 cleanup_stale_sessions 的客户端（目前是 DeepSeek），
+    只调用实现了 cleanup_stale_sessions 的客户端，
     其它 provider 直接跳过；单个账号失败只记 warning，不影响其它账号。
     """
+    if not enabled:
+        return None
     stop = stop_event if stop_event is not None else threading.Event()
 
     def _run() -> None:
@@ -97,13 +100,17 @@ def start_session_cleaner(registry: ProviderRegistry, logger: logging.Logger,
 
 
 def _prewarm_relays(store, logger, stop_event) -> None:
+    from .adapters.base import account_enabled
+    from .providers import provider_disabled_set
     from .qwen_relay import RelayManager
 
     try:
+        if stop_event.is_set() or "qwen" in provider_disabled_set(store):
+            return
         for account in store.list_accounts("qwen"):
-            if stop_event.is_set():
+            if stop_event.is_set() or not desktop_option_enabled(store, "qwen_prewarm_enabled"):
                 break
-            if not (account.get("enabled") and (account.get("auth_token") or "").strip()):
+            if not (account_enabled(account) and (account.get("auth_token") or "").strip()):
                 continue
             try:
                 RelayManager(str(account["id"]), logger).ensure(
@@ -154,11 +161,14 @@ async def _app_lifespan(app: FastAPI):
     state = app.state
     try:
         if state.start_background:
-            for start, arguments in (
-                (start_usage_cleaner, (state.store, state.logger)),
-                (start_session_cleaner, (state.registry, state.logger)),
-            ):
-                state.background_threads.append(start(*arguments, stop_event=state.stop_event))
+            state.background_threads.append(start_usage_cleaner(
+                state.store, state.logger, stop_event=state.stop_event))
+            cleaner = start_session_cleaner(
+                state.registry, state.logger, stop_event=state.stop_event,
+                enabled=state.headless or desktop_option_enabled(state.store, "session_cleanup_enabled"),
+            )
+            if cleaner is not None:
+                state.background_threads.append(cleaner)
             try:
                 from .qwen_relay import start_memory_guard
 
@@ -169,9 +179,11 @@ async def _app_lifespan(app: FastAPI):
                 state.logger.warning("内存看护启动失败: %s", type(exc).__name__)
             if not state.headless:
                 monitor = HealthMonitor(state.store, state.logger)
+                monitor.registry = state.registry
                 state.health_monitor = monitor
                 monitor.start()
-            if getattr(state, "prewarm_relays", False):
+            if (not state.headless and getattr(state, "prewarm_relays", False)
+                    and desktop_option_enabled(state.store, "qwen_prewarm_enabled")):
                 prewarm = threading.Thread(target=_prewarm_relays,
                     args=(state.store, state.logger, state.stop_event),
                     name="qwen-prewarm", daemon=True)
@@ -481,7 +493,7 @@ def create_default_app(*, headless: bool = False, internal_token: str = "",
             not in ("0", "false", "no", "off")
         )
         if hasattr(app.state, "login_mgr"):
-            app.state.login_mgr.auto_discover = True
+            app.state.login_mgr.auto_discover = app.state.auto_discover_models
         logger.info("webai2api %s 初始化完成，数据库: %s", __version__, store.db_path)
         return app
     except BaseException:

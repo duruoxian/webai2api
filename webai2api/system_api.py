@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from logging import Logger
 
 from fastapi import APIRouter, Request
@@ -91,9 +90,15 @@ def create_system_router(store: Store, logger: Logger) -> APIRouter:
         if g:
             return g
         body = await request.json()
-        enabled = bool(body.get("enabled"))
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return {"ok": False, "error": "开机自启需要指定开启或关闭"}
+        enabled = body["enabled"]
         ok = await run_in_threadpool(set_autostart, enabled)
-        return {"ok": True, "autostart": autostart_enabled() if ok or not enabled else False}
+        actual = autostart_enabled()
+        if not ok or actual != enabled:
+            return {"ok": False, "autostart": actual,
+                    "error": "开机自启未能完成设置，请检查程序路径和 Windows 启动项权限。"}
+        return {"ok": True, "autostart": actual}
 
     @router.post("/system/backup")
     async def make_backup(request: Request):
@@ -127,9 +132,17 @@ def create_system_router(store: Store, logger: Logger) -> APIRouter:
         g = _guard(request)
         if g:
             return g
-        base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__)))
-        path = os.path.join(base, "webai2api.log")
+        # run.py records the actual file after any permissions fallback.
+        path = getattr(request.app.state, "log_path", None)
+        if not path:
+            override = os.environ.get("WAPI_DATA_DIR", "").strip()
+            if override:
+                base = os.path.join(os.path.expanduser(override), "logs")
+            elif getattr(sys, "frozen", False):
+                base = os.path.dirname(sys.executable)
+            else:
+                base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            path = os.path.join(base, "webai2api.log")
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 tail = f.readlines()[-max(1, min(int(lines or 200), 2000)):]
@@ -150,14 +163,12 @@ def create_system_router(store: Store, logger: Logger) -> APIRouter:
         g = _guard(request)
         if g:
             return g
+        callback = getattr(request.app.state, "shutdown_callback", None)
+        if not callable(callback):
+            return {"ok": False, "error": "当前启动方式不支持从面板退出，请在启动程序中关闭服务。"}
         logger.info("收到面板退出请求，正在退出")
-        import threading
-
-        def _exit():
-            time.sleep(0.3)
-            os._exit(0)
-
-        threading.Thread(target=_exit, daemon=True).start()
+        # 主入口会通知托盘、等待 HTTP 响应发送完毕，再关闭数据库并撤销端口文件。
+        callback()
         return {"ok": True}
 
     return router

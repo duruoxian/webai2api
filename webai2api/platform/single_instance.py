@@ -42,6 +42,9 @@ def _try_lock(path: Path):
         if os.name == "nt":
             import msvcrt
 
+            # a+ opens at EOF. Match the desktop updater's byte-zero lock
+            # even if an older installation left content in the file.
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl

@@ -183,9 +183,10 @@ def test_health_detail_is_eleven_key_whitelist_without_identity(relay):
     assert headers.get("X-Content-Type-Options") == "nosniff"
 
 
-def test_unknown_method_uses_json_send_error_with_fixed_headers(relay):
+@pytest.mark.parametrize("body", [{}, {"sample": "x" * 65536}, None])
+def test_unknown_method_uses_json_send_error_with_fixed_headers(relay, body):
     port, _runtime, _driver = relay
-    status, headers, text = call(port, "PUT", "/health", {}, token=TOKEN)
+    status, headers, text = call(port, "PUT", "/health", body, token=TOKEN)
     assert status == 501
     assert headers.get("Server") == "wapi-relay"
     assert headers.get("Cache-Control") == "no-store"

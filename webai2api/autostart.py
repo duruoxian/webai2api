@@ -26,22 +26,27 @@ def _supported() -> bool:
 def _exe_command() -> str:
     """自启命令：打包后为 exe 路径；源码运行用 pythonw + run.py。"""
     if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).resolve()
+        exe = Path(sys.executable).resolve(strict=True)
         return f'"{exe}" {BACKGROUND_FLAG}'
     pyw = Path(sys.executable).with_name("pythonw.exe")
-    python = str(pyw if pyw.exists() else sys.executable)
+    python = pyw if pyw.is_file() else Path(sys.executable)
     script = Path(__file__).resolve().parent.parent / "run.py"
+    if not script.is_file() or not python.is_file():
+        raise FileNotFoundError("找不到源码启动脚本或 Python 解释器")
     return f'"{python}" "{script}" {BACKGROUND_FLAG}'
 
 
-def _legacy_lnk() -> Path:
+def _legacy_lnk() -> Path | None:
     startup = os.environ.get("APPDATA", "")
+    if not startup or not Path(startup).is_absolute():
+        return None
     return Path(startup) / r"Microsoft\Windows\Start Menu\Programs\Startup" / "webai2api.lnk"
 
 
 def _legacy_enabled() -> bool:
     try:
-        return _legacy_lnk().exists()
+        lnk = _legacy_lnk()
+        return lnk is not None and lnk.is_file()
     except Exception:  # noqa: BLE001
         return False
 
@@ -53,8 +58,11 @@ def _registry_enabled() -> bool:
         import winreg
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, VALUE_NAME)
-            return bool(value)
+            value, kind = winreg.QueryValueEx(key, VALUE_NAME)
+            # 便携版移动后，旧路径仍可能留在 Run 中。允许用户直接重新开启，
+            # 不要把旧目录或另一份副本的注册项当成本程序已正确设置。
+            return (kind == winreg.REG_SZ and isinstance(value, str)
+                    and value.strip().casefold() == _exe_command().casefold())
     except OSError:
         return False
     except Exception:  # noqa: BLE001
@@ -62,7 +70,7 @@ def _registry_enabled() -> bool:
 
 
 def is_enabled() -> bool:
-    return _registry_enabled() or _legacy_enabled()
+    return _supported() and (_registry_enabled() or _legacy_enabled())
 
 
 def enable() -> dict:
@@ -72,16 +80,15 @@ def enable() -> dict:
         import winreg
 
         cmd = _exe_command()
+        if len(cmd.encode("utf-16-le")) > 260 * 2:
+            return {"ok": False, "error": "开机自启命令过长，请将程序移到较短路径"}
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
                                 winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, cmd)
         # 迁移：清掉旧版启动文件夹快捷方式（否则开机仍会弹浏览器）
-        try:
-            lnk = _legacy_lnk()
-            if lnk.exists():
-                lnk.unlink()
-        except Exception:  # noqa: BLE001
-            pass
+        lnk = _legacy_lnk()
+        if lnk is not None:
+            lnk.unlink(missing_ok=True)
         return {"ok": True, "command": cmd}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
@@ -103,8 +110,8 @@ def disable() -> dict:
         errs.append(str(exc))
     try:
         lnk = _legacy_lnk()
-        if lnk.exists():
-            lnk.unlink()
+        if lnk is not None:
+            lnk.unlink(missing_ok=True)
     except Exception as exc:  # noqa: BLE001
         errs.append(str(exc))
     if errs:

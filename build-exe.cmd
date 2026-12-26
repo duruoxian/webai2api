@@ -13,6 +13,9 @@ mkdir "%out%" || exit /b 1
 "%python%" -m PyInstaller webai2api.spec --distpath "%out%\dist" --workpath "%out%\build" || exit /b 1
 set "app=%out%\dist\webai2api"
 "%python%" -c "import shutil,sys; shutil.copyfile('scripts/usage.txt',sys.argv[1]+'/'+'\u4f7f\u7528\u8bf4\u660e.txt')" "%app%" || exit /b 1
+copy /y "scripts\update-desktop.cmd" "%app%\update-desktop.cmd" >nul || exit /b 1
+"%python%" scripts\gen_bundle.py --dir "%app%" --archive-root webai2api || exit /b 1
+"%python%" scripts\gen_bundle.py --dir "%app%" --verify || exit /b 1
 echo Built "%app%\webai2api.exe"
 if /i not "%~1"=="release" exit /b 0
 set "zip=%out%\webai2api-win64.zip"

@@ -39,7 +39,7 @@ def main() -> None:
         app = None
         try:
             store = ensure_ready()
-            app = create_default_app(headless=args.headless, internal_token=resolve(), store=store)
+            app = create_default_app(headless=args.headless, internal_token=resolve() if args.headless else "", store=store)
             server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
             app.state.shutdown_callback = lambda: setattr(server, "should_exit", True)
             server.run()
