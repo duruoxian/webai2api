@@ -6,7 +6,7 @@ Use AI website accounts in Magpie, or run a standalone desktop app with OpenAI- 
 
 | How you want to use it | Published version | Download |
 | --- | --- | --- |
-| Manage accounts and models in Magpie | Plugin **0.5.0** / sidecar **0.3.0** | [Plugin Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) · [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.0) |
+| Manage accounts and models in Magpie | Plugin **0.5.1** / sidecar **0.3.0** | [Plugin Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) · [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.1) |
 | Run an app without Magpie | Desktop **0.2.0** | [Desktop Release](https://github.com/duruoxian/webai2api/releases/tag/v0.2.0) |
 
 Complete binaries currently cover **Windows x64**. The two products are maintained separately: do not mix their runtime directories. macOS / Linux binaries have not been validated.

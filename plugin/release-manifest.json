@@ -2860,7 +2860,7 @@
     "max": 1,
     "min": 1
   },
-  "plugin_version": "0.5.0",
+  "plugin_version": "0.5.1",
   "protocol_version": 1,
   "schema_version": 1,
   "sidecar_release": "plugin-v0.3.0",
