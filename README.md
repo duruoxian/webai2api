@@ -6,7 +6,7 @@
 
 | 你想怎么用 | 当前已发布版本 | 下载 |
 | --- | --- | --- |
-| 在 Magpie 里管理账号和模型 | 插件 **0.5.0** / sidecar **0.3.0** | [插件 Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) · [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.0) |
+| 在 Magpie 里管理账号和模型 | 插件 **0.5.1** / sidecar **0.3.0** | [插件 Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) · [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.1) |
 | 不用 Magpie，双击程序使用 | 桌面版 **0.2.0** | [桌面 Release](https://github.com/duruoxian/webai2api/releases/tag/v0.2.0) |
 
 当前提供 **Windows x64** 完整包。两个版本分别维护，不要混用运行目录；macOS / Linux 二进制尚未验收。

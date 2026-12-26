@@ -8,8 +8,8 @@ Use DeepSeek, GLM, Kimi, Qwen and Tencent Yuanbao web accounts in [Magpie](https
 
 ## Install & sign in
 
-**Published: plugin 0.5.0 / sidecar 0.3.0 / protocol 1.**
-Available from [GitHub Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) and [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.0). Complete sidecar downloads currently cover **Windows x64** only; macOS/Linux binaries are not validated.
+**Published: plugin 0.5.1 / sidecar 0.3.0 / protocol 1.**
+Available from [GitHub Release](https://github.com/duruoxian/webai2api/releases/tag/plugin-v0.3.0) and [npm](https://www.npmjs.com/package/magpie-webai2api/v/0.5.1). Complete sidecar downloads currently cover **Windows x64** only; macOS/Linux binaries are not validated.
 
 1. Install [Magpie](https://usemagpie.ai), then add the plugin:
    ```bash

@@ -14,7 +14,7 @@ import {
   isRetiredBuiltinModel,
 } from "./src/providers.mjs";
 import { sidecarFetch } from "./src/http.mjs";
-import { ensureSidecar } from "./src/sidecar.mjs";
+import { ensureSidecar, hasSidecarCache } from "./src/sidecar.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -26,9 +26,46 @@ const isSidecarDown = (err) =>
     String(err?.message || err)
   );
 const SIDECAR_DOWN_TEXT = "本地服务正在启动，请稍后重试（无需操作）";
+// sidecar 起不来时，登录窗口/推理请求只能看到这里返回的文案；把真实原因
+// （下载被网络中断、安装包校验失败、进程提前退出、端口被占……）如实说出来，
+// 不能一律伪装成「正在启动，请稍后重试」让人干等。
+const sidecarStartErrorText = (err) => {
+  const reason = String(err?.message || err || "").trim();
+  if (!reason || /ECONNREFUSED|Connection refused/i.test(reason)) return SIDECAR_DOWN_TEXT;
+  // doEnsure 自己给出的结论（进程提前退出、端口被占、校验失败……）原样带上，
+  // 免得 stderr 里碰巧出现 timeout 等字样时被误判成下载失败。
+  const concluded = /^(?:找不到 sidecar|无效的 sidecar 端口|sidecar 端口已占用|sidecar 进程提前退出|sidecar 启动超时|sidecar 下载失败|sidecar integrity|没有可用的 spawn)/;
+  if (!concluded.test(reason) &&
+      /ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|fetch failed|Unable to connect|socket hang up|aborted|timeout|timed out/i.test(reason)) {
+    return "本地服务启动失败：无法下载 sidecar（网络连接中断或超时）。请检查网络或代理后重试";
+  }
+  const short = reason.length > 300 ? `${reason.slice(0, 300)}…` : reason;
+  return `本地服务启动失败：${short}`;
+};
 const isConnectionRefused = (err) =>
   err?.code === "ECONNREFUSED" || err?.cause?.code === "ECONNREFUSED" ||
   /ECONNREFUSED|Connection refused/i.test(String(err?.message || err));
+
+// 在 ms 内等 promise 落定；超时/取消只返回结果标记，不会取消原 promise
+//（sidecar 下载/启动继续在后台跑）。Magpie 给 authorize 的预算只有 1 分钟，
+// 下载 43 MB 的 sidecar 可能更久，所以 authorize 不能干等，慢准备要交给
+// callback（Magpie 给 Finish 10 分钟）。
+const waitAtMost = (promise, ms, signal) =>
+  new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = () => done({ aborted: true });
+    const timer = setTimeout(() => done({ timeout: true }), ms);
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    promise.then((value) => done({ value }), (error) => done({ error }));
+  });
 
 // 一个 sidecar 服务全部平台：模块级 promise，避免并发启动多个进程。
 const sharedSidecars = new Map();
@@ -38,7 +75,9 @@ function sharedSidecar(key, factory) {
   if (!p) {
     p = factory();
     sharedSidecars.set(key, p);
-    p.catch(() => sharedSidecars.delete(key));
+    // 只清理自己这一份：旧 promise 失败时可能已经换成了新的（例如 callback
+    // 里 resetSidecar 重新拉起的），不能把新的也删掉。
+    p.catch(() => { if (sharedSidecars.get(key) === p) sharedSidecars.delete(key); });
   }
   return p;
 }
@@ -95,8 +134,11 @@ function makeRuntime(input, options = {}) {
       })
     );
   };
-  // 插件宿主启动就把 sidecar 拉起来（只开 Magpie 即可用）。
-  getSidecar().catch(() => {});
+  // 插件宿主启动就把 sidecar 拉起来（只开 Magpie 即可用）。这个预热在插件
+  // 加载上下文里发起（不绑定任何登录的 signInSignal），authorize 超时返回
+  // 后不会被取消；deferredLogin 的 callback 优先复用它。
+  let warmPromise = getSidecar();
+  warmPromise.catch(() => { warmPromise = null; });
 
   // sidecar 掉线（被外部 kill / 崩溃）后丢掉缓存的实例，下次调用重新拉起。
   const resetSidecar = () => {
@@ -111,15 +153,19 @@ function makeRuntime(input, options = {}) {
     log,
     getSidecar,
     resetSidecar,
+    warmSidecar: () => warmPromise,
     pollIntervalMs: clampInt(opt("pollIntervalMs", 500), 500, 0, 60000),
     // 插件等待登录的上限；sidecar 的登录窗能独立存活 30 分钟，超时也不会被杀。
     loginTimeoutMs: clampInt(opt("loginTimeoutMs", 600000), 600000, 10000, 600000),
+    // authorize 里最多等 sidecar 就绪多久（必须远小于 Magpie 的 1 分钟预算）；
+    // 超过就先返回「正在准备」说明，剩下的准备与轮询交给 callback。
+    authorizeWaitMs: clampInt(opt("authorizeWaitMs", 15000), 15000, 0, 45000),
   };
 }
 
 function makeHooks(input, options = {}) {
   const rt = makeRuntime(input, options);
-  const { opt, log, getSidecar, resetSidecar, pollIntervalMs, loginTimeoutMs } = rt;
+  const { opt, log, getSidecar, resetSidecar, warmSidecar, pollIntervalMs, loginTimeoutMs, authorizeWaitMs } = rt;
   // host 在插件工厂返回后才注册 auth.options，且选项可随后更新，不能缓存初始 false。
   const poolMode = () => Boolean(opt("poolMode", false));
   // 新 sidecar 由网关统一执行模型降级；旧 sidecar 没有能力位时继续使用
@@ -255,8 +301,7 @@ function makeHooks(input, options = {}) {
     return reconcileInflight;
   };
 
-  const pollLogin = async (sc, session, platform, signal) => {
-    const deadline = Date.now() + loginTimeoutMs;
+  const pollLogin = async (sc, session, platform, signal, deadline = Date.now() + loginTimeoutMs) => {
     let result = null;
     let message = "";
     let aborted = false;
@@ -382,60 +427,117 @@ function makeHooks(input, options = {}) {
     return result;
   };
 
-  // 登录窗口由 sidecar 自己打开（内嵌 WebView2），opened:true 告诉 Magpie 不要再开浏览器标签页。
-  const startLogin = async (platform, signal) => {
-    let sc;
-    try {
-      sc = await getSidecar();
-    } catch (err) {
-      log(`[webai2api] 登录失败（sidecar 未就绪）: ${err?.message || err}`);
-      return { type: "failed", error: SIDECAR_DOWN_TEXT };
-    }
+  // authorize 里 sidecar 没在预算内就绪时的说明：讲清正在准备什么、要多久、
+  // 完成后会发生什么，别让用户只看到「正在准备」四个字不知道在等什么。
+  // 按状态分支：缓存缺失 = 首次要下载 43 MB；缓存已在 = 只是校验/启动慢。
+  const loginPreparingText = (platform) => {
+    const cached = hasSidecarCache(input?.directory || process.cwd());
+    const why = cached
+      ? "本地 sidecar 已就位，正在做完整性校验并启动服务（通常几十秒）"
+      : "本机还没有 sidecar，首次使用需要从 GitHub Releases 下载约 43 MB 的安装包并逐个文件核对 sha256，网络慢时可能要一两分钟";
+    return `正在准备「${PLATFORMS[platform].name}」登录窗口：${why}。` +
+      "完成后登录窗口会自动弹出，请保持 Magpie 打开并稍候，不必重复点击登录；" +
+      "若下载失败（连不上 GitHub），界面上的错误会写明原因。";
+  };
+
+  const postLoginStart = (sc, platform, signal) =>
+    sidecarFetch({
+      baseUrl: sc.baseUrl,
+      token: sc.token,
+      path: "/internal/login/start",
+      method: "POST",
+      body: { platform, name: PLATFORMS[platform].name },
+      fetchImpl: options.fetchImpl,
+      signal,
+    });
+
+  // 让 sidecar 打开登录窗口。返回 { sc, session } 或 { error: 可读文案 }；
+  // 模糊断线（可能已经开窗）原样抛出，由调用方决定不重放。
+  const startLoginWindow = async (platform, sc, signal) => {
     let res;
     try {
-      res = await sidecarFetch({
-        baseUrl: sc.baseUrl,
-        token: sc.token,
-        path: "/internal/login/start",
-        method: "POST",
-        body: { platform, name: PLATFORMS[platform].name },
-        fetchImpl: options.fetchImpl,
-        signal,
-      });
+      res = await postLoginStart(sc, platform, signal);
     } catch (err) {
       // 仅明确拒连且未取消时重试；模糊断线可能已开出登录窗口，不能重放。
       if (signal?.aborted || !isConnectionRefused(err)) throw err;
       log(`[webai2api] sidecar 掉线，重启后重试登录：${err?.message || err}`);
       try {
         sc = await resetSidecar();
-        res = await sidecarFetch({
-          baseUrl: sc.baseUrl,
-          token: sc.token,
-          path: "/internal/login/start",
-          method: "POST",
-          body: { platform, name: PLATFORMS[platform].name },
-          fetchImpl: options.fetchImpl,
-          signal,
-        });
+        res = await postLoginStart(sc, platform, signal);
       } catch (retryErr) {
         log(`[webai2api] 登录启动失败: ${retryErr?.message || retryErr}`);
-        return { type: "failed", error: SIDECAR_DOWN_TEXT };
+        return { error: sidecarStartErrorText(retryErr) };
       }
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      return { type: "failed", error: data.error || SIDECAR_DOWN_TEXT };
+      return { error: data.error || `本地服务没有返回登录会话（HTTP ${res.status}）` };
     }
-    const session = String(data.session);
+    return { sc, session: String(data.session) };
+  };
+
+  // authorize 60 秒预算内 sidecar 没准备好：先返回可读的等待状态，真正的
+  // 下载/启动/开窗/轮询放进 callback —— Magpie 对 method:"auto" 的 callback
+  // 给 10 分钟（signInTimeout），且宿主把 fetch 绑在 callback 自己的 signal 上，
+  // 不会被 authorize 的 1 分钟取消砍断。
+  const deferredLogin = (platform, overallDeadline) => ({
+    url: "",
+    instructions: loginPreparingText(platform),
+    method: "auto",
+    opened: true,
+    async callback(_code, { signal: cbSignal } = {}) {
+      const cancelled = "登录已取消（Magpie 关闭了等待窗口）";
+      if (cbSignal?.aborted) return { type: "failed", error: cancelled };
+      let sc;
+      try {
+        // authorize 里发起的启动绑定在 authorize 的取消信号上：Go 一拿到
+        // authorize 结果就会 cancel，宿主会把它的 fetch 一起中止。所以这里
+        // 只复用插件加载时的预热（不绑定登录信号），否则在 callback 自己的
+        // 10 分钟上下文里重新拉起。
+        const warm = warmSidecar();
+        sc = warm ? await warm : await resetSidecar();
+      } catch (err) {
+        log(`[webai2api] 登录失败（sidecar 不可用）: ${err?.message || err}`);
+        return { type: "failed", error: sidecarStartErrorText(err) };
+      }
+      if (cbSignal?.aborted) return { type: "failed", error: cancelled };
+      let started;
+      try {
+        started = await startLoginWindow(platform, sc, cbSignal);
+      } catch (err) {
+        if (cbSignal?.aborted) return { type: "failed", error: cancelled };
+        log(`[webai2api] 登录启动失败: ${err?.message || err}`);
+        return { type: "failed", error: "本地服务未能开始登录（连接中断），请重新点一次登录" };
+      }
+      if (started.error) return { type: "failed", error: started.error };
+      return pollLogin(started.sc, started.session, platform, cbSignal, overallDeadline);
+    },
+  });
+
+  // 登录窗口由 sidecar 自己打开（内嵌 WebView2），opened:true 告诉 Magpie 不要再开浏览器标签页。
+  const startLogin = async (platform, signal) => {
+    const overallDeadline = Date.now() + loginTimeoutMs;
+    const ready = await waitAtMost(Promise.resolve(getSidecar()), authorizeWaitMs, signal);
+    if (ready.aborted) return { type: "failed", error: "登录已取消（Magpie 关闭了等待窗口）" };
+    if (ready.error) {
+      log(`[webai2api] 登录失败（sidecar 不可用）: ${ready.error?.message || ready.error}`);
+      return { type: "failed", error: sidecarStartErrorText(ready.error) };
+    }
+    if (ready.timeout) {
+      log(`[webai2api] sidecar 尚未在 ${authorizeWaitMs}ms 内就绪，先返回准备说明，由 callback 继续`);
+      return deferredLogin(platform, overallDeadline);
+    }
+    const started = await startLoginWindow(platform, ready.value, signal);
+    if (started.error) return { type: "failed", error: started.error };
     return {
       // 给 Magpie 一个可展示的地址，让它保留等待窗口；opened:true 表示
       // 页面已由 sidecar 的内嵌 WebView2 打开，宿主不要再开浏览器标签页。
-      url: `${sc.baseUrl}/internal/login/${encodeURIComponent(session)}`,
+      url: `${started.sc.baseUrl}/internal/login/${encodeURIComponent(started.session)}`,
       instructions: `已打开 ${PLATFORMS[platform].name} 登录窗口，完成登录后回到 Magpie。`,
       method: "auto",
       opened: true,
       async callback(_code, { signal: cbSignal } = {}) {
-        return pollLogin(sc, session, platform, cbSignal);
+        return pollLogin(started.sc, started.session, platform, cbSignal, overallDeadline);
       },
     };
   };
@@ -533,7 +635,7 @@ function makeHooks(input, options = {}) {
                 sc = await getSidecar();
               } catch (err) {
                 log(`[webai2api] sidecar unavailable: ${err?.message || err}`);
-                throw new Error(SIDECAR_DOWN_TEXT);
+                throw new Error(sidecarStartErrorText(err));
               }
             }
             // 没登录、且没开账号池：直接说清楚，别悄悄用 sidecar 里的旧账号

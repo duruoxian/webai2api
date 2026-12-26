@@ -10,6 +10,17 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // unauthenticated remote manifest alongside the executable it is meant to pin.
 const RELEASE_MANIFEST = JSON.parse(readFileSync(path.join(here, "..", "release-manifest.json"), "utf8"));
 export const SIDECAR_RELEASE = RELEASE_MANIFEST.sidecar_release;
+
+// 给上层（登录说明文案）区分两种"还没就绪"：缓存已存在只是启动慢（几十秒），
+// 还是要首次从 GitHub 下载 43 MB（一两分钟）。只看缓存目录在不在，不跑校验
+//（校验由 ensureSidecar 负责，这里只给文案一个粗判）。
+export function hasSidecarCache(directory) {
+  try {
+    return existsSync(path.join(directory || process.cwd(), "webai2api", "sidecar", SIDECAR_RELEASE));
+  } catch {
+    return false;
+  }
+}
 const bundledBin = path.join(here, "..", "bin", process.platform === "win32" ? "webai2api.exe" : "webai2api");
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
@@ -105,6 +116,12 @@ function fileHash(file) {
   return state.digest("hex");
 }
 
+// 冻结版 sidecar（webai2api.exe）把运行日志 webai2api.log 及轮转文件写在
+// exe 同级；headless 下 exe 就在校验缓存里。日志不是安装内容，纳入文件集合
+// 校验会让缓存每次运行后都被判损坏并整份重下。只放过这些日志名，其余多文件 /
+// 少文件 / 内容改动仍然判失败，保持严格完整性。
+const runtimeLog = (name) => /(?:^|\/)webai2api\.log(?:\.\d+)?$/i.test(name);
+
 function verifyDirectory(directory, asset) {
   if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) throw failure("cache root is not a real directory");
   const actual = new Map();
@@ -113,8 +130,9 @@ function verifyDirectory(directory, asset) {
       const name = prefix + entry, local = path.join(folder, entry), info = lstatSync(local);
       if (!safeName(name) || info.isSymbolicLink()) throw failure("unsafe cache path / symlink");
       if (info.isDirectory()) visit(local, name + "/");
-      else if (info.isFile() && info.nlink === 1) actual.set(name, info);
-      else throw failure("cache contains a non-regular file");
+      else if (info.isFile() && info.nlink === 1) {
+        if (!runtimeLog(name)) actual.set(name, info);
+      } else throw failure("cache contains a non-regular file");
     }
   }
   visit(directory);
@@ -216,36 +234,78 @@ function extractPinnedZip(bytes, directory, asset) {
   }
 }
 
-async function downloadTo(url, zipPath, asset, fetchImpl) {
+// 下载总超时（首次拉 43 MB）与停滞超时（连接挂着但不再传数据）。参考
+// magpie-gemini-web 的 downloadBinaryViaFetch：光有 300 s 总超时，遇到
+// "连接建了又不传数据" 会干等满 5 分钟；每收到一段就重置一个 stallMs 的
+// 计时器，超时即中止并报可读原因。用「读一段 vs 计时器」竞速实现，既能打断
+// 真实 fetch 的挂起流，也能在 fetch 未把 signal 接到流上时（自造 Response）生效。
+const DOWNLOAD_TOTAL_MS = 300000;
+const DOWNLOAD_STALL_MS = 60000;
+
+async function downloadTo(url, zipPath, asset, fetchImpl, { totalMs = DOWNLOAD_TOTAL_MS, stallMs = DOWNLOAD_STALL_MS } = {}) {
   const parsed = new URL(url);
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw failure("download URL must use HTTPS");
-  const res = await fetchImpl(url, { redirect: "follow", signal: AbortSignal.timeout(300000) });
-  if (!res.ok) { await res.body?.cancel(); throw new Error(`sidecar 下载失败: HTTP ${res.status}`); }
-  const chunks = [], reader = res.body?.getReader();
-  if (!reader) throw failure("missing download body");
-  let size = 0;
+  const deadline = Date.now() + totalMs;
+  const timeoutError = () => new Error(`sidecar 下载超时（超过 ${Math.round(totalMs / 1000)}s）`);
+  const readWithStall = async (read, message) => {
+    let timer;
+    try {
+      return await Promise.race([read, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), stallMs);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  let res;
   try {
+    res = await readWithStall(
+      fetchImpl(url, { redirect: "follow" }),
+      `sidecar 下载停滞：${Math.round(stallMs / 1000)}s 未收到响应（连接不稳定或被中断）`
+    );
+  } catch (err) {
+    if (Date.now() >= deadline) throw timeoutError();
+    throw err;
+  }
+  if (!res.ok) { await res.body?.cancel?.().catch?.(() => {}); throw new Error(`sidecar 下载失败: HTTP ${res.status}`); }
+  const reader = res.body?.getReader?.();
+  if (!reader) throw failure("missing download body");
+  try {
+    const chunks = [];
+    let size = 0;
     while (true) {
-      const part = await reader.read();
+      if (Date.now() >= deadline) throw timeoutError();
+      const part = await readWithStall(
+        reader.read(),
+        `sidecar 下载停滞：${Math.round(stallMs / 1000)}s 没有新数据（网络不稳定或被中断）`
+      );
       if (part.done) break;
       size += part.value.length;
       if (size > asset.size) throw failure("archive size mismatch");
       chunks.push(Buffer.from(part.value));
     }
-  } finally { await reader.cancel(); }
-  const bytes = Buffer.concat(chunks);
-  if (size !== asset.size || hash(bytes) !== asset.sha256) throw failure("archive sha256 / size mismatch");
-  writeFileSync(zipPath, bytes, { flag: "wx", mode: 0o600 });
+    const bytes = Buffer.concat(chunks);
+    if (size !== asset.size || hash(bytes) !== asset.sha256) throw failure("archive sha256 / size mismatch");
+    writeFileSync(zipPath, bytes, { flag: "wx", mode: 0o600 });
+  } finally {
+    // 读循环里 read() 已让流进入 error/close 时再 cancel 会抛「locked」盖掉真因；
+    // cancel 失败吞掉，保留原始抛出的错误。
+    await Promise.resolve(reader.cancel?.()).catch?.(() => {});
+  }
 }
 
 const installing = new Map();
-async function downloadSidecar({ dataDir, fetchImpl, log, manifest, asset }) {
+async function downloadSidecar({ dataDir, fetchImpl, log, manifest, asset, downloadTimeouts }) {
   const parent = path.join(dataDir, "sidecar"), cacheDir = path.join(parent, manifest.sidecar_release);
   mkdirSync(parent, { recursive: true });
   if (lstatSync(parent).isSymbolicLink()) throw failure("cache parent is a symlink");
   if (existsSync(cacheDir)) {
     try { return verifyDirectory(cacheDir, asset); }
-    catch { rmSync(cacheDir, { recursive: true, force: true }); }
+    catch (err) {
+      // 不能静默删缓存：真实校验原因必须留在日志里，否则“又去下载”无从解释。
+      log(`[webai2api] sidecar 缓存校验失败，将重新下载: ${err?.message || err}`);
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   }
   const key = path.resolve(cacheDir) + ":" + asset.bundle_sha256;
   if (installing.has(key)) return installing.get(key);
@@ -255,7 +315,7 @@ async function downloadSidecar({ dataDir, fetchImpl, log, manifest, asset }) {
     try {
       log(`[webai2api] 获取并核验 sidecar ${manifest.sidecar_release}`);
       // A mirror URL may change transport only; it never changes the trusted digest.
-      await downloadTo(process.env.WEBAI2API_SIDECAR_URL || asset.url, part, asset, fetchImpl);
+      await downloadTo(process.env.WEBAI2API_SIDECAR_URL || asset.url, part, asset, fetchImpl, downloadTimeouts);
       mkdirSync(tree);
       extractPinnedZip(readFileSync(part), tree, asset);
       verifyDirectory(tree, asset);
@@ -276,7 +336,7 @@ async function downloadSidecar({ dataDir, fetchImpl, log, manifest, asset }) {
 
 export async function resolveCmd({
   options = {}, port, dataDir, fetchImpl = fetch, log = () => {},
-  bundled = bundledBin, releaseManifest = RELEASE_MANIFEST,
+  bundled = bundledBin, releaseManifest = RELEASE_MANIFEST, downloadTimeouts,
 }) {
   const args = ["--headless", "--port", String(port)];
   // Explicit local executables are user-controlled development overrides, not
@@ -290,7 +350,7 @@ export async function resolveCmd({
   }
   const manifest = structuredClone(releaseManifest), asset = pinnedAsset(manifest);
   if (existsSync(bundled)) return [verifyDirectory(path.dirname(bundled), asset), ...args];
-  const bin = await downloadSidecar({ dataDir, fetchImpl, log, manifest, asset });
+  const bin = await downloadSidecar({ dataDir, fetchImpl, log, manifest, asset, downloadTimeouts });
   return [bin, ...args];
 }
 
@@ -371,6 +431,7 @@ async function doEnsure({
   healthTimeoutMs = 15000,
   pollIntervalMs = 250,
   releaseManifest = RELEASE_MANIFEST,
+  downloadTimeouts,
 }) {
   validateReleaseManifest(releaseManifest);
   const port = Number(options.port) || 18321;
@@ -423,7 +484,7 @@ async function doEnsure({
   }
   if (await isUsableSidecar(baseUrl, token, fetchImpl, releaseManifest, log)) return { baseUrl, token };
 
-  const cmd = await resolveCmd({ options, port, dataDir, fetchImpl, log, releaseManifest });
+  const cmd = await resolveCmd({ options, port, dataDir, fetchImpl, log, releaseManifest, downloadTimeouts });
   const env = {
     ...process.env,
     WAPI_INTERNAL_TOKEN: token,
